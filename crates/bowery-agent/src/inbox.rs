@@ -20,11 +20,13 @@
 //!   shared ring and let access control happen at the Subscribe-verify
 //!   step (sender must be a configured operator).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bowery_proto::Alert;
+use bowery_crypto::Fingerprint;
+use bowery_proto::{Alert, AlertConfirmation};
+use tokio::sync::mpsc;
 use tracing::debug;
 
 /// Default ring capacity — matches the DESIGN doc's per-operator size
@@ -149,6 +151,9 @@ fn inherit_confirmation(items: &VecDeque<Alert>, mut alert: Alert) -> Alert {
 #[derive(Debug)]
 pub struct AlertInbox {
     inner: Mutex<Inner>,
+    /// Optional non-blocking tap notified whenever an alert is stored or
+    /// refined on an `[edge]` host so it streams off-host immediately.
+    append_tap: Mutex<Option<mpsc::Sender<Alert>>>,
     /// Operator judgements about which findings are benign. `None` means
     /// nothing is ever suppressed, which is what a test agent and a
     /// freshly installed one both want.
@@ -162,6 +167,9 @@ pub struct AlertInbox {
 #[derive(Debug)]
 struct Inner {
     items: VecDeque<Alert>,
+    /// Per-sender quota-isolated rings for untrusted edge hosts ingested by a
+    /// bridge, so a flooded edge host can never evict local or sibling rings.
+    edge_rings: HashMap<Fingerprint, VecDeque<Alert>>,
     capacity: usize,
     retention: Duration,
 }
@@ -171,11 +179,29 @@ impl AlertInbox {
         Self {
             inner: Mutex::new(Inner {
                 items: VecDeque::with_capacity(capacity.min(1024)),
+                edge_rings: HashMap::new(),
                 capacity: capacity.max(1),
                 retention,
             }),
+            append_tap: Mutex::new(None),
             silences: None,
             alert_threshold: 0.0,
+        }
+    }
+
+    /// Install a non-blocking tap receiving a clone of every locally stored
+    /// alert. Used by `[edge]` mode to push findings off-host in `0ms`.
+    pub fn install_append_tap(&self, tx: mpsc::Sender<Alert>) {
+        if let Ok(mut slot) = self.append_tap.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    fn notify_tap(&self, alert: &Alert) {
+        if let Ok(slot) = self.append_tap.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            let _ = tx.try_send(alert.clone());
         }
     }
 
@@ -238,11 +264,79 @@ impl AlertInbox {
         // already does it, for the same reason: this is the one place
         // every alert passes through.
         let alert = damp_for_recognition(alert);
+        let for_tap = alert.clone();
         if g.items.len() >= g.capacity {
             g.items.pop_front();
         }
         g.items.push_back(alert);
+        drop(g);
+        self.notify_tap(&for_tap);
         Appended::Stored
+    }
+
+    /// Ingest an alert originating from an untrusted edge host into that host's
+    /// isolated ring partition (`per_edge_capacity`), pinning attribution to
+    /// the verified `originator` and stripping terminal control characters.
+    pub fn append_edge(
+        &self,
+        originator: Fingerprint,
+        mut alert: Alert,
+        per_edge_capacity: usize,
+    ) -> Appended {
+        alert.originator_fp = originator.as_bytes().to_vec();
+        sanitize_alert_fields(&mut alert);
+        if alert.rule_id.is_empty() {
+            alert.rule_id = "edge.unclassified".to_string();
+        }
+        let alert = match self.apply_silences(alert) {
+            Ok(alert) => alert,
+            Err(silence_id) => return Appended::Suppressed { silence_id },
+        };
+        let cap = per_edge_capacity.max(1);
+        let mut g = self.inner.lock().expect("inbox poisoned");
+        let ring = g
+            .edge_rings
+            .entry(originator)
+            .or_insert_with(|| VecDeque::with_capacity(cap.min(256)));
+        let alert = inherit_confirmation(ring, alert);
+        let alert = damp_for_recognition(alert);
+        while ring.len() >= cap {
+            ring.pop_front();
+        }
+        ring.push_back(alert);
+        Appended::Stored
+    }
+
+    /// Attach a bridge-computed proxy corroboration verdict onto standing
+    /// alerts in `originator`'s isolated edge ring for `episode_id`.
+    pub fn attach_edge_confirmation(
+        &self,
+        originator: Fingerprint,
+        episode_id: &str,
+        confirmation: AlertConfirmation,
+        confirmed_note: Option<&str>,
+    ) -> usize {
+        if episode_id.is_empty() {
+            return 0;
+        }
+        let mut g = self.inner.lock().expect("inbox poisoned");
+        let Some(ring) = g.edge_rings.get_mut(&originator) else {
+            return 0;
+        };
+        let mut updated = 0usize;
+        for slot in ring.iter_mut().filter(|a| a.episode_id == episode_id) {
+            slot.confirmation = Some(confirmation);
+            if confirmation.confirmed
+                && let Some(note) = confirmed_note
+                && !slot.rationale.contains(note)
+            {
+                slot.rationale = format!("{} | {note}", slot.rationale);
+            }
+            let damped = damp_for_recognition(slot.clone());
+            *slot = damped;
+            updated += 1;
+        }
+        updated
     }
 
     /// Attach the local model's verdict to the alerts already standing
@@ -330,6 +424,18 @@ impl AlertInbox {
                 alert.rationale, alert.suspicion
             );
         }
+        let updated_for_tap: Vec<Alert> = g
+            .items
+            .iter()
+            .filter(|a| a.episode_id == episode_id)
+            .cloned()
+            .collect();
+        drop(g);
+        if damped > 0
+            && let Some(latest) = updated_for_tap.last()
+        {
+            self.notify_tap(latest);
+        }
         damped
     }
 
@@ -401,38 +507,50 @@ impl AlertInbox {
         {
             g.items.pop_front();
         }
+        for ring in g.edge_rings.values_mut() {
+            while let Some(front) = ring.front()
+                && front.ts_unix_ms < cutoff
+            {
+                ring.pop_front();
+            }
+        }
 
         let cap = if max_items == 0 {
             usize::MAX
         } else {
             max_items
         };
-        let mut out = Vec::new();
-        let mut max_ts = since_unix_ms;
-        for alert in &g.items {
-            if alert.ts_unix_ms < since_unix_ms {
-                continue;
-            }
-            if alert.ts_unix_ms > max_ts {
-                max_ts = alert.ts_unix_ms;
-            }
-            out.push(alert.clone());
-            if out.len() >= cap {
-                break;
-            }
+        let mut eligible: Vec<Alert> = g
+            .items
+            .iter()
+            .chain(g.edge_rings.values().flat_map(|r| r.iter()))
+            .filter(|a| a.ts_unix_ms >= since_unix_ms)
+            .cloned()
+            .collect();
+        if !g.edge_rings.is_empty() {
+            eligible.sort_by_key(|a| a.ts_unix_ms);
         }
-        let cursor = if out.is_empty() {
+        if eligible.len() > cap {
+            eligible.truncate(cap);
+        }
+        let max_ts = eligible
+            .iter()
+            .map(|a| a.ts_unix_ms)
+            .max()
+            .unwrap_or(since_unix_ms);
+        let cursor = if eligible.is_empty() {
             since_unix_ms
         } else {
             max_ts.saturating_add(1)
         };
-        (out, cursor)
+        (eligible, cursor)
     }
 
-    /// Number of alerts currently buffered. Test-only.
+    /// Number of alerts currently buffered across local and edge rings. Test-only.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("inbox poisoned").items.len()
+        let g = self.inner.lock().expect("inbox poisoned");
+        g.items.len() + g.edge_rings.values().map(VecDeque::len).sum::<usize>()
     }
 
     /// Whether the inbox is empty. Test-only.
@@ -450,6 +568,69 @@ pub fn current_unix_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// Strip terminal escape / control characters (including ANSI CSI and OSC 52
+/// sequences) and enforce a hard character cap on text received from untrusted
+/// edge hosts.
+#[must_use]
+pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if ch == '\x1b' {
+            // Skip ANSI CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL` / `ESC \`).
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() && ch != '\t' && ch != '\n' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_alert_fields(alert: &mut Alert) {
+    alert.episode_id = sanitize_untrusted_text(&alert.episode_id, 128);
+    alert.exe_sha256_hex = sanitize_untrusted_text(&alert.exe_sha256_hex, 64);
+    alert.exe_path = sanitize_untrusted_text(&alert.exe_path, 512);
+    alert.rationale = sanitize_untrusted_text(&alert.rationale, 2048);
+    alert.backend = sanitize_untrusted_text(&alert.backend, 64);
+    alert.rule_id = sanitize_untrusted_text(&alert.rule_id, 128);
+    alert.model_explanation = sanitize_untrusted_text(&alert.model_explanation, 512);
+    for act in &mut alert.suggested_actions {
+        *act = sanitize_untrusted_text(act, 64);
+    }
+    for attr in &mut alert.context {
+        attr.key = sanitize_untrusted_text(&attr.key, 64);
+        attr.value = sanitize_untrusted_text(&attr.value, 512);
+    }
 }
 
 /// Lowercase hex, for comparing a fingerprint against a silence's host
@@ -1094,5 +1275,42 @@ mod tests {
         let (items, _) = inbox.read_since(0, 0);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].episode_id, "fresh");
+    }
+
+    #[test]
+    fn flooding_one_edge_ring_never_evicts_local_or_sibling_edge_alerts() {
+        use bowery_crypto::Identity;
+
+        let inbox = AlertInbox::new(16, DEFAULT_RETENTION);
+        let now = current_unix_ms();
+        let _ = inbox.append(alert_at(now, "local-1"));
+
+        let quiet_edge = Identity::generate().fingerprint();
+        let noisy_edge = Identity::generate().fingerprint();
+        let _ = inbox.append_edge(quiet_edge, alert_at(now + 1, "quiet-1"), 4);
+
+        for i in 0..200u64 {
+            let mut forged = alert_at(now + 2 + i, &format!("noisy-{i}"));
+            // Attempt to spoof attribution to quiet_edge; append_edge must pin it.
+            forged.originator_fp = quiet_edge.as_bytes().to_vec();
+            let _ = inbox.append_edge(noisy_edge, forged, 4);
+        }
+
+        let (all, _) = inbox.read_since(0, 0);
+        assert_eq!(all.len(), 1 + 1 + 4);
+        assert!(all.iter().any(|a| a.episode_id == "local-1"));
+        assert!(
+            all.iter()
+                .any(|a| a.episode_id == "quiet-1" && a.originator_fp == quiet_edge.as_bytes())
+        );
+        for a in all.iter().filter(|a| a.episode_id.starts_with("noisy-")) {
+            assert_eq!(a.originator_fp, noisy_edge.as_bytes());
+        }
+    }
+
+    #[test]
+    fn sanitize_untrusted_text_strips_ansi_csi_osc_and_control_bytes() {
+        let raw = "normal \x1b[31mred\x1b[0m \x1b]52;c;cHduZWR=\x07\x00\x08clean";
+        assert_eq!(sanitize_untrusted_text(raw, 256), "normal red clean");
     }
 }

@@ -197,6 +197,29 @@ pub struct AccessHabit {
     pub last_unix_ms: u64,
 }
 
+/// Pre-encoded wide-table row for [`EventLog::append_raw_rows`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawEventRow {
+    pub ts_unix_ms: i64,
+    pub kind: String,
+    pub pid: Option<u32>,
+    pub ppid: Option<u32>,
+    pub uid: Option<u32>,
+    pub comm: Option<String>,
+    pub exe_path: Option<String>,
+    pub args: Option<String>,
+    pub exit_code: Option<i32>,
+    pub net_family: Option<String>,
+    pub dst_addr: Option<String>,
+    pub dst_port: Option<u16>,
+    pub local_port: Option<u16>,
+    pub local_addr: Option<String>,
+    pub direction: Option<String>,
+    pub path: Option<String>,
+    pub file_op: Option<String>,
+    pub open_flags: Option<i32>,
+}
+
 /// Append-only event store.
 #[derive(Debug)]
 pub struct EventLog {
@@ -356,6 +379,50 @@ impl EventLog {
         }
         tx.commit()?;
         Ok(events.len())
+    }
+
+    /// Append pre-encoded [`RawEventRow`] observations (for example mirrored
+    /// edge-host batches on a trusted bridge) in a single transaction.
+    pub fn append_raw_rows(&self, rows: &[RawEventRow]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.inner.lock().expect("event log mutex poisoned");
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO events
+                    (ts_unix_ms, kind, pid, ppid, uid, comm, exe_path, args,
+                     exit_code, net_family, dst_addr, dst_port, local_port, local_addr,
+                     direction, path, file_op, open_flags)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18)",
+            )?;
+            for r in rows {
+                stmt.execute(params![
+                    r.ts_unix_ms,
+                    r.kind,
+                    r.pid,
+                    r.ppid,
+                    r.uid,
+                    r.comm,
+                    r.exe_path,
+                    r.args,
+                    r.exit_code,
+                    r.net_family,
+                    r.dst_addr,
+                    r.dst_port,
+                    r.local_port,
+                    r.local_addr,
+                    r.direction,
+                    r.path,
+                    r.file_op,
+                    r.open_flags,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
     }
 
     /// Enforce `retention`, dropping oldest-first. Returns how many rows

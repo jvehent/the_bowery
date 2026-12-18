@@ -92,6 +92,8 @@ fn build_config(dir: &Path, mesh_addr: SocketAddr, seeds: Vec<String>, quorum: u
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

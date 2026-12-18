@@ -1593,6 +1593,14 @@ pub struct DropboxItem {
     pub edge_seq: u64,
     #[prost(bytes = "vec", tag = "6")]
     pub sealed_box: Vec<u8>,
+    /// Raw 32-byte Ed25519 verifying key from the edge sender's TLS leaf cert.
+    #[prost(bytes = "vec", tag = "7")]
+    pub sender_pubkey: Vec<u8>,
+    /// Prost-encoded [`MembershipGrant`] (`GrantRole::EdgeIngress`) from the
+    /// edge sender's TLS leaf cert, allowing the bridge to verify operator
+    /// admission end-to-end without trusting `bowery-dropbox`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub sender_grant: Vec<u8>,
 }
 
 /// Chunked response stream for [`DropboxDrainRequest`].

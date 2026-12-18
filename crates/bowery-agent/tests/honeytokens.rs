@@ -109,6 +109,8 @@ fn build_ht_config(
             ..YaraConfig::default()
         },
         honeytokens,
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: DetectionConfig::default(),
         eventlog: EventLogConfig {
             enabled: enable_eventlog,

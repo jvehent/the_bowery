@@ -85,6 +85,8 @@ fn build_config(
         monitor: bowery_agent::config::MonitorConfig::default(),
         yara: bowery_agent::config::YaraConfig::default(),
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: EventLogConfig {
             enabled: false,

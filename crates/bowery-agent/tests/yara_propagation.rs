@@ -90,6 +90,8 @@ fn build_config(
         sql: bowery_agent::config::SqlConfig::default(),
         monitor: MonitorConfig::default(),
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

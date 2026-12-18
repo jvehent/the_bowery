@@ -70,6 +70,10 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default)]
     pub honeytokens: HoneytokensConfig,
+    #[serde(default)]
+    pub edge: EdgeConfig,
+    #[serde(default)]
+    pub bridge: BridgeConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1554,6 +1558,172 @@ impl Config {
     }
 }
 
+/// Untrusted edge-host diode mode (`[edge]`).
+///
+/// When `enabled = true`, the agent binds **no** `chitchat` UDP gossip socket
+/// (`9901`) and **no** inbound QUIC server (`9902`). Instead, it opens a
+/// client-only QUIC connection to `dropbox_addr` (`UDP/443`) using an
+/// operator-signed `EdgeIngress` grant and streams X25519-sealed,
+/// forward-ratcheted batches of alerts, whisper candidates, and high-signal
+/// `bowery-eventlog` events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dropbox_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub dropbox_fp: Option<String>,
+    #[serde(default)]
+    pub dropbox_pubkey_b64: Option<String>,
+    /// Path to the base64 `GrantRole::EdgeIngress` `MembershipGrant`.
+    #[serde(default)]
+    pub grant_path: Option<PathBuf>,
+    /// 64-hex fingerprint of the target trusted bridge.
+    #[serde(default)]
+    pub bridge_fp: Option<String>,
+    /// Base64 static X25519 [`bowery_crypto::SealPublicKey`] of the bridge.
+    #[serde(default)]
+    pub bridge_seal_pubkey_b64: Option<String>,
+    /// TLS SNI sent on outbound `UDP/443` QUIC connections.
+    #[serde(default = "default_edge_sni")]
+    pub sni: String,
+    /// Micro-batch linger ceiling for routine high-signal events (`Alert`s and
+    /// critical events flush immediately in `0ms`).
+    #[serde(with = "humantime_serde", default = "default_edge_flush_interval")]
+    pub flush_interval: Duration,
+    #[serde(default = "default_edge_max_batch_events")]
+    pub max_batch_events: usize,
+    #[serde(default = "default_edge_queue_capacity")]
+    pub queue_capacity: usize,
+    /// Event kinds mirrored off-host into the bridge's `edge-logs/<fp>.db`.
+    #[serde(default = "default_edge_stream_kinds")]
+    pub stream_kinds: Vec<String>,
+    /// Opt-in single-target reverse SQL over the existing outbound connection.
+    /// Off by default (`0` inbound QUIC stream credit).
+    #[serde(default)]
+    pub allow_reverse_sql: bool,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dropbox_addr: None,
+            dropbox_fp: None,
+            dropbox_pubkey_b64: None,
+            grant_path: None,
+            bridge_fp: None,
+            bridge_seal_pubkey_b64: None,
+            sni: default_edge_sni(),
+            flush_interval: default_edge_flush_interval(),
+            max_batch_events: default_edge_max_batch_events(),
+            queue_capacity: default_edge_queue_capacity(),
+            stream_kinds: default_edge_stream_kinds(),
+            allow_reverse_sql: false,
+        }
+    }
+}
+
+fn default_edge_sni() -> String {
+    "bowery.local".to_string()
+}
+
+fn default_edge_flush_interval() -> Duration {
+    Duration::from_millis(250)
+}
+
+fn default_edge_max_batch_events() -> usize {
+    64
+}
+
+fn default_edge_queue_capacity() -> usize {
+    4096
+}
+
+fn default_edge_stream_kinds() -> Vec<String> {
+    vec![
+        "exec".to_string(),
+        "connect".to_string(),
+        "file_access".to_string(),
+        "file_change".to_string(),
+        "module_load".to_string(),
+        "ptrace".to_string(),
+    ]
+}
+
+/// Trusted mesh bridge puller (`[bridge]`).
+///
+/// Dials `dropbox_addr` outbound from inside the protected network, drains
+/// X25519-sealed `EdgeBatch`es, verifies operator `EdgeIngress` grants plus
+/// per-host hash/ratchet chains, mirrors high-signal events into
+/// `edge_logs_dir/<edge_fp>.db`, and executes proxy `whisper_qa` rounds against
+/// the trusted mesh on the edge host's behalf.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dropbox_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub dropbox_fp: Option<String>,
+    #[serde(default)]
+    pub dropbox_pubkey_b64: Option<String>,
+    #[serde(default = "default_bridge_seal_key_path")]
+    pub seal_key_path: PathBuf,
+    #[serde(default = "default_bridge_edge_logs_dir")]
+    pub edge_logs_dir: PathBuf,
+    #[serde(with = "humantime_serde", default = "default_bridge_poll_interval")]
+    pub poll_interval: Duration,
+    #[serde(default = "default_bridge_drain_batch_size")]
+    pub drain_batch_size: u32,
+    #[serde(default = "default_bridge_per_edge_inbox_capacity")]
+    pub per_edge_inbox_capacity: usize,
+    /// Optional explicit Ed25519 verifying keys for edge hosts (in addition to
+    /// operator-signed `EdgeIngress` grants verified end-to-end).
+    #[serde(default)]
+    pub edge_pubkeys_b64: Vec<String>,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dropbox_addr: None,
+            dropbox_fp: None,
+            dropbox_pubkey_b64: None,
+            seal_key_path: default_bridge_seal_key_path(),
+            edge_logs_dir: default_bridge_edge_logs_dir(),
+            poll_interval: default_bridge_poll_interval(),
+            drain_batch_size: default_bridge_drain_batch_size(),
+            per_edge_inbox_capacity: default_bridge_per_edge_inbox_capacity(),
+            edge_pubkeys_b64: Vec::new(),
+        }
+    }
+}
+
+fn default_bridge_seal_key_path() -> PathBuf {
+    PathBuf::from("/var/lib/bowery/bridge-seal.key")
+}
+
+fn default_bridge_edge_logs_dir() -> PathBuf {
+    PathBuf::from("/var/lib/bowery/edge-logs")
+}
+
+fn default_bridge_poll_interval() -> Duration {
+    Duration::from_millis(500)
+}
+
+fn default_bridge_drain_batch_size() -> u32 {
+    128
+}
+
+fn default_bridge_per_edge_inbox_capacity() -> usize {
+    1024
+}
+
 // Tiny inline `humantime_serde` shim — accepts strings like "30s" or "7d".
 mod humantime_serde {
     use std::time::Duration;
@@ -1564,7 +1734,11 @@ mod humantime_serde {
     where
         S: Serializer,
     {
-        ser.serialize_str(&format!("{}s", d.as_secs()))
+        if d.subsec_millis() == 0 {
+            ser.serialize_str(&format!("{}s", d.as_secs()))
+        } else {
+            ser.serialize_str(&format!("{}ms", d.as_millis()))
+        }
     }
 
     pub(super) fn deserialize<'de, D>(de: D) -> Result<Duration, D::Error>
@@ -1579,6 +1753,12 @@ mod humantime_serde {
         let s = s.trim();
         if s.is_empty() {
             return Err("empty duration".into());
+        }
+        if let Some(num) = s.strip_suffix("ms") {
+            let n: u64 = num
+                .parse()
+                .map_err(|e| format!("invalid duration `{s}`: {e}"))?;
+            return Ok(Duration::from_millis(n));
         }
         let (num, suffix) = s.split_at(s.len() - 1);
         let n: u64 = num

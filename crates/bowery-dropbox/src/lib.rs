@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::DropboxConfig;
-use crate::store::{DropboxStore, EdgeRateLimiter, MAX_SEALED_BOX_BYTES};
+use crate::store::{DropboxStore, EdgeRateLimiter, MAX_SEALED_BOX_BYTES, SenderCredentials};
 
 /// Byte budget per `DropboxDrainChunk` envelope, keeping serialized envelopes
 /// safely below `bowery_whisper`'s 64 KiB `MAX_FRAME_BYTES` ceiling.
@@ -321,6 +321,20 @@ async fn handle_edge_connection(
         g.insert(edge_fp, session.clone());
     }
 
+    let grant_bytes = conn
+        .peer_cert()
+        .and_then(|c| {
+            bowery_whisper::tls::extract_membership_grant(&c)
+                .ok()
+                .flatten()
+        })
+        .map(|g| g.encode_to_vec())
+        .unwrap_or_default();
+    let creds = SenderCredentials {
+        pubkey_bytes: edge_vk.as_bytes().to_vec(),
+        grant_bytes,
+    };
+
     let mut single_peer_resolver = StaticResolver::new();
     single_peer_resolver.insert(edge_vk);
     let dropbox_verifier = Verifier::new(single_peer_resolver.clone(), ctx.dropbox_fp);
@@ -333,7 +347,7 @@ async fn handle_edge_connection(
         match dropbox_verifier.open(&raw_bytes) {
             Ok(env) => match env.payload.body {
                 Some(Body::DropboxPush(push)) => {
-                    handle_dropbox_push(&ctx, &session, edge_fp, push);
+                    handle_dropbox_push(&ctx, &session, edge_fp, &creds, push);
                 }
                 Some(Body::Heartbeat(_)) => {}
                 other => {
@@ -370,6 +384,7 @@ fn handle_dropbox_push(
     ctx: &BrokerContext,
     session: &ActiveEdgeSession,
     edge_fp: Fingerprint,
+    creds: &SenderCredentials,
     push: DropboxPush,
 ) {
     session
@@ -383,9 +398,9 @@ fn handle_dropbox_push(
         // Pure registration / capability advertisement frame with no payload.
         return;
     }
-    if let Err(reason) = ctx
-        .store
-        .push(edge_fp, push.recipient_fp, push.seq, push.sealed_box)
+    if let Err(reason) =
+        ctx.store
+            .push(edge_fp, creds, push.recipient_fp, push.seq, push.sealed_box)
     {
         warn!(edge = %edge_fp, ?reason, "dropbox store rejected edge push");
     }

@@ -204,12 +204,12 @@ pub struct Agent {
     packages: Arc<bowery_analysis::provenance::ProvenanceCache>,
     analyzer: Arc<Analyzer>,
     endpoint: BoweryEndpoint,
-    mesh: Arc<Mesh>,
+    mesh: Option<Arc<Mesh>>,
     shutdown_tx: watch::Sender<bool>,
     events_tx: broadcast::Sender<AgentEvent>,
-    pin_task: JoinHandle<()>,
-    accept_task: JoinHandle<()>,
-    heartbeat_task: JoinHandle<()>,
+    pin_task: Option<JoinHandle<()>>,
+    accept_task: Option<JoinHandle<()>>,
+    heartbeat_task: Option<JoinHandle<()>>,
     pipeline_task: JoinHandle<()>,
     /// `None` when the event log is disabled or failed to open.
     eventlog_tasks: Option<(JoinHandle<()>, JoinHandle<()>)>,
@@ -227,11 +227,13 @@ pub struct Agent {
     probe_watchdog_task: JoinHandle<()>,
     peer_watchdog_task: Option<JoinHandle<()>>,
     action_release_task: JoinHandle<()>,
-    role_publisher_task: JoinHandle<()>,
-    log_witness_task: JoinHandle<()>,
-    bloom_publisher_task: JoinHandle<()>,
+    role_publisher_task: Option<JoinHandle<()>>,
+    log_witness_task: Option<JoinHandle<()>>,
+    bloom_publisher_task: Option<JoinHandle<()>>,
     llm_outcomes_task: JoinHandle<()>,
-    whisper_qa_task: JoinHandle<()>,
+    whisper_qa_task: Option<JoinHandle<()>>,
+    edge_streamer_task: Option<JoinHandle<()>>,
+    bridge_puller_task: Option<JoinHandle<()>>,
     llm_queue: Option<InferenceQueue>,
     #[allow(dead_code)] // exposed via inbox() accessor; held alive at agent scope
     inbox: Arc<AlertInbox>,
@@ -274,6 +276,25 @@ impl Agent {
     ) -> Result<Self, AgentError> {
         let fingerprint = identity.fingerprint();
         info!(fingerprint = %fingerprint, "starting agent");
+
+        if config.edge.enabled && config.bridge.enabled {
+            return Err(AgentError::Config(
+                "[edge] and [bridge] cannot both be enabled on the same agent".into(),
+            ));
+        }
+        let edge_material = if config.edge.enabled {
+            Some(crate::edge::validate_edge_config(&config.edge).map_err(AgentError::Config)?)
+        } else {
+            None
+        };
+        let bridge_material = if config.bridge.enabled {
+            Some(
+                crate::bridge::validate_bridge_config(&config.bridge)
+                    .map_err(AgentError::Config)?,
+            )
+        } else {
+            None
+        };
 
         // Taken before `start` consumes the source, and before the SQL
         // surface is assembled so `bowery_probe_status` can read it.
@@ -506,105 +527,110 @@ impl Agent {
             None => Arc::new(NoopSink),
         };
 
-        let accept_verifier = Arc::new(PinnedCertVerifier::new(resolver.clone()));
-        let endpoint =
-            BoweryEndpoint::bind(identity.clone(), accept_verifier, config.whisper.bind_addr)?;
-        let sealer = Arc::new(Sealer::new(identity.clone()));
-        // The whisper address gossiped to peers (their fan-out dial target).
-        // When the socket binds a wildcard like 0.0.0.0:9902 — which we want
-        // for boot robustness, since binding a specific tailnet IP fails if
-        // the agent starts before Tailscale assigns it — `local_addr()`
-        // returns that unroutable 0.0.0.0. `whisper.advertise_addr` lets a
-        // node bind the wildcard yet advertise its routable 100.x:9902 so
-        // peers can actually dial it for relay fan-out.
-        let whisper_addr = match config.whisper.advertise_addr {
-            Some(addr) => addr,
-            None => endpoint
-                .local_addr()
-                .map_err(|e| AgentError::Config(format!("local_addr: {e}")))?,
-        };
-
-        let mut mesh_cfg = MeshConfig::new(
-            identity.clone(),
-            config.mesh.listen_addr,
-            whisper_addr,
-            AGENT_VERSION,
-        );
-        // Same source as the whisper answer's platform, so what the
-        // mesh advertises and what a round compares can never disagree.
-        mesh_cfg.platform = bowery_proto::platform_key();
-        if let Some(advertise) = config.mesh.advertise_addr {
-            mesh_cfg.advertise_addr = advertise;
-        } else {
-            mesh_cfg.advertise_addr = config.mesh.listen_addr;
-        }
-        mesh_cfg.seed_nodes = config.mesh.seeds.clone();
-        if let Some(cluster) = config.mesh.cluster_id.as_ref() {
-            mesh_cfg.cluster_id = cluster.clone();
-        }
-        let mesh = Arc::new(Mesh::start(mesh_cfg).await?);
-
-        // Publish our own grant so peers running `enrollment = "grant"`
-        // can pin us. Set once rather than on a timer: chitchat KV is
-        // replicated state, not a heartbeat, and a grant doesn't change.
-        if let Some(path) = &config.known_neighbors.grant_path {
-            match load_grant_b64(path) {
-                Ok(encoded) => {
-                    if let Err(e) = mesh
-                        .set_state(bowery_mesh::KEY_MEMBERSHIP_GRANT, encoded)
-                        .await
-                    {
-                        warn!(error = %e, "failed to publish membership grant");
-                    } else {
-                        info!(path = %path.display(), "published membership grant");
-                    }
-                }
-                // Non-fatal: an agent with an unreadable grant still runs
-                // and still detects. It just won't be pinned by peers
-                // enforcing `grant`, which `bowery peers check` surfaces.
-                Err(e) => warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "could not load membership grant; peers enforcing enrollment=grant will not pin this agent"
-                ),
-            }
-        }
-
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let sealer = Arc::new(Sealer::new(identity.clone()));
 
-        let enrollment = Arc::new(EnrollmentContext {
-            policy: config.known_neighbors.enrollment,
-            cluster_id: config
-                .mesh
-                .cluster_id
-                .clone()
-                .unwrap_or_else(|| bowery_mesh::DEFAULT_CLUSTER_ID.to_string()),
-            operators: operators.clone(),
-            revocations: revocations.clone(),
-        });
-        // Evict anything revoked while this agent was down: a revocation
-        // that only applied to peers we meet *after* a restart would let
-        // containment lapse across a reboot.
-        for fp in known_neighbors.fingerprints() {
-            if revocations.is_revoked(&fp) && known_neighbors.unpin(&fp).unwrap_or(false) {
-                warn!(peer = %fp, "evicted revoked peer at startup");
+        let (endpoint, whisper_addr, mesh, peers_watcher, pin_task, relay_ctx) = if let Some(
+            ref edge_mat,
+        ) =
+            edge_material
+        {
+            let mut opts = bowery_whisper::transport::TransportOptions::edge_client(
+                edge_mat.allow_reverse_sql,
+                edge_mat.grant_bytes.clone(),
+            );
+            opts.sni.clone_from(&edge_mat.sni);
+            let ep = BoweryEndpoint::bind_client_only(
+                identity.clone(),
+                "0.0.0.0:0".parse().expect("wildcard parses"),
+                opts,
+            )?;
+            let addr = ep
+                .local_addr()
+                .map_err(|e| AgentError::Config(format!("local_addr: {e}")))?;
+            let (_empty_tx, empty_rx) = watch::channel(Vec::<PeerInfo>::new());
+            (ep, addr, None, empty_rx, None, None)
+        } else {
+            let accept_verifier = Arc::new(PinnedCertVerifier::new(resolver.clone()));
+            let ep =
+                BoweryEndpoint::bind(identity.clone(), accept_verifier, config.whisper.bind_addr)?;
+            let w_addr = match config.whisper.advertise_addr {
+                Some(addr) => addr,
+                None => ep
+                    .local_addr()
+                    .map_err(|e| AgentError::Config(format!("local_addr: {e}")))?,
+            };
+
+            let mut mesh_cfg = MeshConfig::new(
+                identity.clone(),
+                config.mesh.listen_addr,
+                w_addr,
+                AGENT_VERSION,
+            );
+            mesh_cfg.platform = bowery_proto::platform_key();
+            if let Some(advertise) = config.mesh.advertise_addr {
+                mesh_cfg.advertise_addr = advertise;
+            } else {
+                mesh_cfg.advertise_addr = config.mesh.listen_addr;
             }
-        }
+            mesh_cfg.seed_nodes = config.mesh.seeds.clone();
+            if let Some(cluster) = config.mesh.cluster_id.as_ref() {
+                mesh_cfg.cluster_id = cluster.clone();
+            }
+            let m = Arc::new(Mesh::start(mesh_cfg).await?);
 
-        let pin_task = spawn_pin_task(
-            mesh.peers_watcher(),
-            known_neighbors.clone(),
-            enrollment,
-            events_tx.clone(),
-            shutdown_rx.clone(),
-        );
+            if let Some(path) = &config.known_neighbors.grant_path {
+                match load_grant_b64(path) {
+                    Ok(encoded) => {
+                        if let Err(e) = m
+                            .set_state(bowery_mesh::KEY_MEMBERSHIP_GRANT, encoded)
+                            .await
+                        {
+                            warn!(error = %e, "failed to publish membership grant");
+                        } else {
+                            info!(path = %path.display(), "published membership grant");
+                        }
+                    }
+                    Err(e) => warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "could not load membership grant; peers enforcing enrollment=grant will not pin this agent"
+                    ),
+                }
+            }
 
-        let relay_ctx = Arc::new(RelayContext {
-            endpoint: endpoint.clone(),
-            known_neighbors: known_neighbors.clone(),
-            peers_watcher: mesh.peers_watcher(),
-        });
+            let enrollment = Arc::new(EnrollmentContext {
+                policy: config.known_neighbors.enrollment,
+                cluster_id: config
+                    .mesh
+                    .cluster_id
+                    .clone()
+                    .unwrap_or_else(|| bowery_mesh::DEFAULT_CLUSTER_ID.to_string()),
+                operators: operators.clone(),
+                revocations: revocations.clone(),
+            });
+            for fp in known_neighbors.fingerprints() {
+                if revocations.is_revoked(&fp) && known_neighbors.unpin(&fp).unwrap_or(false) {
+                    warn!(peer = %fp, "evicted revoked peer at startup");
+                }
+            }
+
+            let p_watcher = m.peers_watcher();
+            let pin = spawn_pin_task(
+                p_watcher.clone(),
+                known_neighbors.clone(),
+                enrollment,
+                events_tx.clone(),
+                shutdown_rx.clone(),
+            );
+            let relay = Arc::new(RelayContext {
+                endpoint: ep.clone(),
+                known_neighbors: known_neighbors.clone(),
+                peers_watcher: p_watcher.clone(),
+            });
+            (ep, w_addr, Some(m), p_watcher, Some(pin), Some(relay))
+        };
         // Bonus tables (Phase-9 slice 8) — Bowery-internal state
         // exposed as SQL views. Each table holds an Arc to its
         // data source and re-reads on every query.
@@ -660,11 +686,13 @@ impl Agent {
         // anyway would manufacture evidence. An unregistered kind is
         // refused, which is exactly the right answer.
         let mut responders = crate::corroboration::ResponderRegistry::new();
-        if let Some(log) = eventlog_store.as_ref() {
+        if mesh.is_some()
+            && let Some(log) = eventlog_store.as_ref()
+        {
             responders = responders.with(Arc::new(
                 crate::corroboration::net_inbound::InboundConnectResponder::new(
                     log.clone(),
-                    mesh.peers_watcher(),
+                    peers_watcher.clone(),
                 ),
             ));
             // Same reasoning, same dependency: "no binary reads that
@@ -761,7 +789,7 @@ impl Agent {
             )))
             .with_extra_table(Arc::new(
                 crate::sql_tables::BoweryMeshPeersTable::new(
-                    mesh.peers_watcher(),
+                    peers_watcher.clone(),
                     known_neighbors.clone(),
                 )
                 .with_enrollment(crate::sql_tables::GrantCheck {
@@ -808,6 +836,12 @@ impl Agent {
             .with_extra_table(Arc::new(crate::sql_tables::BoweryEventsTable::new(
                 eventlog_store.clone(),
             )))
+            .with_extra_table(Arc::new(crate::sql_tables::BoweryEdgeEventsTable::new(
+                config
+                    .bridge
+                    .enabled
+                    .then(|| config.bridge.edge_logs_dir.clone()),
+            )))
             .with_extra_table(Arc::new(
                 crate::sql_tables::BoweryCorroborationStatusTable::new(Some(
                     corroboration_stats.clone(),
@@ -830,9 +864,10 @@ impl Agent {
                     None => status,
                 }
             }));
+        let sql_engine = Arc::new(sql_engine);
         let op_router = Arc::new(OperatorCommandRouter {
-            sql: Some(Arc::new(sql_engine)),
-            relay: Some(relay_ctx),
+            sql: Some(sql_engine.clone()),
+            relay: relay_ctx,
             fanout_rate_limit: Arc::new(RateLimit::fanout()),
             max_timeout: config.sql.max_timeout,
             revocation: Some(Arc::new(RevocationContext {
@@ -901,19 +936,13 @@ impl Agent {
             coverage_bar,
         };
 
-        let peer_connections = {
+        let peer_connections = if edge_material.is_some() {
+            PeerConnections::new(endpoint.clone())
+        } else {
             let envelope_verifier = Arc::new(Verifier::new(resolver.clone(), sealer.fingerprint()));
             let ctx_for_handler = server_ctx.clone();
-            let sealer_for_handler = sealer.clone();
-            let inbox_for_handler = inbox.clone();
-            let events_for_handler = events_tx.clone();
-            let responders_for_handler = responders.clone();
             let handler: bowery_whisper::pool::InboundHandler = Arc::new(move |peer_fp, conn| {
                 let verifier = envelope_verifier.clone();
-                let _sealer = sealer_for_handler.clone();
-                let _inbox = inbox_for_handler.clone();
-                let _events = events_for_handler.clone();
-                let _responders = responders_for_handler.clone();
                 debug!(
                     peer = %peer_fp,
                     conn_id = conn.stable_id(),
@@ -928,22 +957,26 @@ impl Agent {
             PeerConnections::with_handler(endpoint.clone(), handler)
         };
 
-        let accept_task = crate::operator::spawn_accept_task(
-            endpoint.clone(),
-            resolver.clone(),
-            server_ctx.clone(),
-            shutdown_rx.clone(),
-        );
+        let accept_task = mesh.as_ref().map(|_| {
+            crate::operator::spawn_accept_task(
+                endpoint.clone(),
+                resolver.clone(),
+                server_ctx.clone(),
+                shutdown_rx.clone(),
+            )
+        });
 
-        let heartbeat_task = spawn_heartbeat_task(
-            peer_connections.clone(),
-            mesh.peers_watcher(),
-            known_neighbors.clone(),
-            sealer.clone(),
-            config.heartbeat.interval,
-            events_tx.clone(),
-            shutdown_rx.clone(),
-        );
+        let heartbeat_task = mesh.as_ref().map(|_| {
+            spawn_heartbeat_task(
+                peer_connections.clone(),
+                peers_watcher.clone(),
+                known_neighbors.clone(),
+                sealer.clone(),
+                config.heartbeat.interval,
+                events_tx.clone(),
+                shutdown_rx.clone(),
+            )
+        });
 
         // LLM queue + outcomes bridge
         let queue_cfg = QueueConfig {
@@ -985,28 +1018,87 @@ impl Agent {
         );
 
         let (whisper_qa_tx, whisper_qa_rx) = mpsc::channel::<WhisperQaTrigger>(64);
-        let whisper_qa_task = spawn_whisper_qa_task(
-            whisper_qa_rx,
-            peer_connections.clone(),
-            known_neighbors.clone(),
-            sealer.clone(),
-            mesh.clone(),
-            baseline.clone(),
-            config.whisper.qa.clone(),
-            llm_submitter.clone(),
-            config.llm.invocation_threshold,
-            events_tx.clone(),
-            crate::whisper_qa::ConfirmSink {
-                pending: pending_actions.clone(),
-                release_tx: Some(release_tx.clone()),
-                inbox: inbox.clone(),
-                originator_fp: fingerprint,
-                alert_threshold: config.alerts.threshold,
-                backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
-                quorum: config.whisper.qa.quorum,
-            },
-            shutdown_rx.clone(),
-        );
+        let (whisper_qa_task, edge_tap, edge_streamer_task) = if let Some(edge_mat) = edge_material
+        {
+            let (alert_tap_tx, alert_tap_rx) = mpsc::channel(256);
+            inbox.install_append_tap(alert_tap_tx);
+            let (tap, edge_event_rx, edge_dropped) = crate::edge::EdgeEventTap::new(
+                config.edge.queue_capacity,
+                &config.edge.stream_kinds,
+            );
+            let streamer = crate::edge::spawn_edge_streamer(crate::edge::EdgeStreamerDeps {
+                material: edge_mat,
+                endpoint: endpoint.clone(),
+                sealer: sealer.clone(),
+                baseline: baseline.clone(),
+                operators: operators.clone(),
+                sql_engine: sql_engine.clone(),
+                sql_max_timeout: config.sql.max_timeout,
+                alert_rx: alert_tap_rx,
+                event_rx: edge_event_rx,
+                whisper_rx: whisper_qa_rx,
+                dropped_counter: edge_dropped,
+                shutdown_rx: shutdown_rx.clone(),
+            });
+            (None, Some(tap), Some(streamer))
+        } else {
+            let mesh_ref = mesh
+                .as_ref()
+                .expect("non-edge agent always starts chitchat mesh")
+                .clone();
+            let qa_task = spawn_whisper_qa_task(
+                whisper_qa_rx,
+                peer_connections.clone(),
+                known_neighbors.clone(),
+                sealer.clone(),
+                mesh_ref,
+                baseline.clone(),
+                config.whisper.qa.clone(),
+                llm_submitter.clone(),
+                config.llm.invocation_threshold,
+                events_tx.clone(),
+                crate::whisper_qa::ConfirmSink {
+                    pending: pending_actions.clone(),
+                    release_tx: Some(release_tx.clone()),
+                    inbox: inbox.clone(),
+                    originator_fp: fingerprint,
+                    alert_threshold: config.alerts.threshold,
+                    backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
+                    quorum: config.whisper.qa.quorum,
+                },
+                shutdown_rx.clone(),
+            );
+            (Some(qa_task), None, None)
+        };
+
+        let bridge_puller_task = if let Some(bridge_mat) = bridge_material {
+            Some(
+                crate::bridge::spawn_bridge_puller(crate::bridge::BridgePullerDeps {
+                    material: bridge_mat,
+                    identity: identity.clone(),
+                    cluster_id: cluster_id_for_trust.clone(),
+                    operators: operators.clone(),
+                    revocations: revocations.clone(),
+                    inbox: inbox.clone(),
+                    detections: detection_stats.clone(),
+                    events_tx: events_tx.clone(),
+                    proxy_whisper: crate::whisper_qa::ProxyWhisperDeps {
+                        baseline: baseline.clone(),
+                        packages: packages.clone(),
+                        coverage_bar,
+                        pool: peer_connections.clone(),
+                        known_neighbors: known_neighbors.clone(),
+                        sealer: sealer.clone(),
+                        mesh: mesh.clone(),
+                        qa_cfg: config.whisper.qa.clone(),
+                    },
+                    shutdown_rx: shutdown_rx.clone(),
+                })
+                .map_err(AgentError::Config)?,
+            )
+        } else {
+            None
+        };
 
         // Package provenance, loaded in the background and never
         // awaited. Reading dpkg's metadata took five seconds on a runner
@@ -1097,14 +1189,15 @@ impl Agent {
         // it is started once and every present and future detection
         // shares it.
         //
-        let (claims, corroboration_task) = if config.whisper.corroboration.enabled {
+        let (claims, corroboration_task) = if mesh.is_some() && config.whisper.corroboration.enabled
+        {
             let (sink, task) = crate::corroboration::spawn(
                 crate::corroboration::CorroborationContext {
                     stats: corroboration_stats.clone(),
                     pool: peer_connections.clone(),
                     known_neighbors: known_neighbors.clone(),
                     sealer: sealer.clone(),
-                    peers: mesh.peers_watcher(),
+                    peers: peers_watcher.clone(),
                     inbox: inbox.clone(),
                     originator_fp: fingerprint,
                     backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
@@ -1116,7 +1209,7 @@ impl Agent {
             );
             (Some(sink), Some(task))
         } else {
-            info!("cross-host corroboration disabled by config");
+            info!("cross-host corroboration disabled (edge mode or config)");
             (None, None)
         };
 
@@ -1199,6 +1292,7 @@ impl Agent {
                 ))
             }),
             honeytokens: honeytokens.clone(),
+            edge_tap,
         };
         let pipeline_task = crate::pipeline::spawn(
             pipeline_ctx,
@@ -1210,9 +1304,9 @@ impl Agent {
         // A neighbour that stops talking is a finding here, because it
         // cannot be one there. Started after the pipeline so this
         // agent's own startup is already past.
-        let peer_watchdog_task = config.detection.peer_liveness.then(|| {
+        let peer_watchdog_task = (mesh.is_some() && config.detection.peer_liveness).then(|| {
             crate::peer_watchdog::spawn(
-                mesh.peers_watcher(),
+                peers_watcher.clone(),
                 inbox.clone(),
                 fingerprint,
                 llm.name().to_string(),
@@ -1234,37 +1328,43 @@ impl Agent {
             shutdown_rx.clone(),
         );
 
-        let role_publisher_task = spawn_role_publisher_task(
-            mesh.clone(),
-            baseline.clone(),
-            config.role.publish_interval,
-            events_tx.clone(),
-            shutdown_rx.clone(),
-        );
+        let role_publisher_task = mesh.as_ref().map(|m| {
+            spawn_role_publisher_task(
+                m.clone(),
+                baseline.clone(),
+                config.role.publish_interval,
+                events_tx.clone(),
+                shutdown_rx.clone(),
+            )
+        });
 
         // Peers remember how much history this host had, and this host
         // remembers theirs. Shares the role publisher's cadence: it is
         // the same kind of slow, self-describing gossip.
-        let log_witness_task = spawn_log_witness_task(
-            mesh.clone(),
-            identity.clone(),
-            eventlog_store.clone(),
-            detection_stats.clone(),
-            inbox.clone(),
-            identity.fingerprint(),
-            llm.name().to_string(),
-            events_tx.clone(),
-            config.role.publish_interval,
-            shutdown_rx.clone(),
-        );
+        let log_witness_task = mesh.as_ref().map(|m| {
+            spawn_log_witness_task(
+                m.clone(),
+                identity.clone(),
+                eventlog_store.clone(),
+                detection_stats.clone(),
+                inbox.clone(),
+                identity.fingerprint(),
+                llm.name().to_string(),
+                events_tx.clone(),
+                config.role.publish_interval,
+                shutdown_rx.clone(),
+            )
+        });
 
-        let bloom_publisher_task = bloom_publisher::spawn_bloom_publisher_task(
-            mesh.clone(),
-            baseline.clone(),
-            config.bloom.clone(),
-            events_tx.clone(),
-            shutdown_rx,
-        );
+        let bloom_publisher_task = mesh.as_ref().map(|m| {
+            bloom_publisher::spawn_bloom_publisher_task(
+                m.clone(),
+                baseline.clone(),
+                config.bloom.clone(),
+                events_tx.clone(),
+                shutdown_rx,
+            )
+        });
 
         info!(
             fingerprint = %fingerprint,
@@ -1308,6 +1408,8 @@ impl Agent {
             bloom_publisher_task,
             llm_outcomes_task,
             whisper_qa_task,
+            edge_streamer_task,
+            bridge_puller_task,
             llm_queue: Some(llm_queue),
             response_engine,
         })
@@ -1355,7 +1457,19 @@ impl Agent {
     }
 
     pub fn mesh(&self) -> &Arc<Mesh> {
-        &self.mesh
+        self.mesh
+            .as_ref()
+            .expect("Agent::mesh() called on an edge-mode agent with chitchat disabled")
+    }
+
+    #[must_use]
+    pub fn try_mesh(&self) -> Option<&Arc<Mesh>> {
+        self.mesh.as_ref()
+    }
+
+    #[must_use]
+    pub fn is_edge_mode(&self) -> bool {
+        self.mesh.is_none()
     }
 
     /// The package provenance index this agent scores against.
@@ -1403,10 +1517,15 @@ impl Agent {
 
     pub async fn shutdown(mut self) -> Result<(), AgentError> {
         let _ = self.shutdown_tx.send(true);
-        self.endpoint.close().await;
-        let _ = self.pin_task.await;
-        let _ = self.accept_task.await;
-        let _ = self.heartbeat_task.await;
+        if let Some(t) = self.pin_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.accept_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.heartbeat_task.take() {
+            let _ = t.await;
+        }
         let _ = self.pipeline_task.await;
         // The writer exits when the pipeline drops the last handle, so
         // it must be joined after the pipeline, not alongside it.
@@ -1431,23 +1550,37 @@ impl Agent {
         let _ = self.detection_flush_task.await;
         let _ = self.probe_watchdog_task.await;
         let _ = self.action_release_task.await;
-        if let Some(t) = self.peer_watchdog_task {
+        if let Some(t) = self.peer_watchdog_task.take() {
             let _ = t.await;
         }
-        let _ = self.role_publisher_task.await;
-        let _ = self.log_witness_task.await;
-        let _ = self.bloom_publisher_task.await;
+        if let Some(t) = self.role_publisher_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.log_witness_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.bloom_publisher_task.take() {
+            let _ = t.await;
+        }
         let _ = self.llm_outcomes_task.await;
-        let _ = self.whisper_qa_task.await;
+        if let Some(t) = self.whisper_qa_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.edge_streamer_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.bridge_puller_task.take() {
+            let _ = t.await;
+        }
+        self.endpoint.close().await;
         if let Some(llm_queue) = self.llm_queue.take() {
             llm_queue.shutdown().await;
         }
-        if let Ok(mesh) = Arc::try_unwrap(self.mesh) {
+        if let Some(mesh_arc) = self.mesh.take()
+            && let Ok(mesh) = Arc::try_unwrap(mesh_arc)
+        {
             mesh.shutdown().await?;
         }
-        // Otherwise the mesh is still referenced (e.g. by an inflight task)
-        // and will drop when those references do; chitchat handles its own
-        // cleanup on Drop.
         Ok(())
     }
 }
@@ -1548,6 +1681,13 @@ impl EnrollmentContext {
             SystemTime::now(),
         ) {
             Ok(()) => Admission::Granted,
+            Err(bowery_whisper::mesh_trust::GrantError::RoleMismatch) => {
+                warn!(
+                    peer = %peer.fingerprint,
+                    "refusing to pin EdgeIngress grant into the gossip mesh"
+                );
+                Admission::Refused
+            }
             Err(e) => {
                 warn!(peer = %peer.fingerprint, error = %e, "membership grant rejected");
                 // A bad grant under tofu is not itself disqualifying —

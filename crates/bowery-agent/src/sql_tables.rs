@@ -1325,6 +1325,134 @@ impl BoweryTable for BoweryEventsTable {
 }
 
 // ---------------------------------------------------------------------------
+// bowery_edge_events — off-host mirrored high-signal events on a bridge.
+// ---------------------------------------------------------------------------
+
+/// `bowery_edge_events` — unified SQL view over `<edge_logs_dir>/<edge_fp>.db`
+/// `SQLite` files written by a `[bridge]` agent, remaining queryable even after
+/// an untrusted edge host has been disconnected, revoked, or destroyed.
+#[derive(Debug)]
+pub struct BoweryEdgeEventsTable {
+    edge_logs_dir: Option<PathBuf>,
+}
+
+const MAX_MIRRORED_ROWS_PER_EDGE: i64 = 10_000;
+
+impl BoweryEdgeEventsTable {
+    #[must_use]
+    pub fn new(edge_logs_dir: Option<PathBuf>) -> Self {
+        Self { edge_logs_dir }
+    }
+}
+
+impl BoweryTable for BoweryEdgeEventsTable {
+    fn name(&self) -> &'static str {
+        "bowery_edge_events"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_edge_events (
+                edge_fp      TEXT,
+                seq          INTEGER,
+                ts_unix_ms   INTEGER,
+                kind         TEXT,
+                pid          INTEGER,
+                ppid         INTEGER,
+                uid          INTEGER,
+                comm         TEXT,
+                exe_path     TEXT,
+                args         TEXT,
+                exit_code    INTEGER,
+                net_family   TEXT,
+                dst_addr     TEXT,
+                dst_port     INTEGER,
+                local_port   INTEGER,
+                local_addr   TEXT,
+                direction    TEXT,
+                path         TEXT,
+                file_op      TEXT,
+                open_flags   INTEGER
+            );",
+        )?;
+
+        let Some(dir) = self.edge_logs_dir.as_ref() else {
+            return Ok(());
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        let mut db_files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) != Some("db") {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?.to_string();
+                if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                Some((stem, path))
+            })
+            .collect();
+        db_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut ins = conn.prepare(
+            "INSERT INTO bowery_edge_events (
+                edge_fp, seq, ts_unix_ms, kind, pid, ppid, uid, comm, exe_path, args,
+                exit_code, net_family, dst_addr, dst_port, local_port, local_addr,
+                direction, path, file_op, open_flags
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                       ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        )?;
+
+        for (edge_fp, db_path) in db_files {
+            let Ok(src) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                continue;
+            };
+            let Ok(mut sel) = src.prepare(&format!(
+                "SELECT {EVENTS_COLUMNS} FROM events ORDER BY seq DESC LIMIT ?1"
+            )) else {
+                continue;
+            };
+            let Ok(mut rows) = sel.query(params![MAX_MIRRORED_ROWS_PER_EDGE]) else {
+                continue;
+            };
+            while let Ok(Some(r)) = rows.next() {
+                let _ = ins.execute(params![
+                    &edge_fp,
+                    r.get::<_, Option<i64>>(0).unwrap_or(None),
+                    r.get::<_, Option<i64>>(1).unwrap_or(None),
+                    r.get::<_, Option<String>>(2).unwrap_or(None),
+                    r.get::<_, Option<i64>>(3).unwrap_or(None),
+                    r.get::<_, Option<i64>>(4).unwrap_or(None),
+                    r.get::<_, Option<i64>>(5).unwrap_or(None),
+                    r.get::<_, Option<String>>(6).unwrap_or(None),
+                    r.get::<_, Option<String>>(7).unwrap_or(None),
+                    r.get::<_, Option<String>>(8).unwrap_or(None),
+                    r.get::<_, Option<i64>>(9).unwrap_or(None),
+                    r.get::<_, Option<String>>(10).unwrap_or(None),
+                    r.get::<_, Option<String>>(11).unwrap_or(None),
+                    r.get::<_, Option<i64>>(12).unwrap_or(None),
+                    r.get::<_, Option<i64>>(13).unwrap_or(None),
+                    r.get::<_, Option<String>>(14).unwrap_or(None),
+                    r.get::<_, Option<String>>(15).unwrap_or(None),
+                    r.get::<_, Option<String>>(16).unwrap_or(None),
+                    r.get::<_, Option<String>>(17).unwrap_or(None),
+                    r.get::<_, Option<i64>>(18).unwrap_or(None),
+                ]);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // bowery_eventlog_status — coverage telemetry for the history itself.
 // ---------------------------------------------------------------------------
 

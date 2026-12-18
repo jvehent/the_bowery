@@ -9,9 +9,11 @@
 pub mod agent;
 pub mod alert_builder;
 mod bloom_publisher;
+pub mod bridge;
 pub mod config;
 pub mod corroboration;
 pub mod detection_stats;
+pub mod edge;
 mod eventlog_writer;
 pub mod honeytokens;
 pub mod inbox;

@@ -92,6 +92,7 @@ pub(crate) struct PipelineContext {
     pub mass_writes: Option<Arc<MassWriteTracker>>,
     pub beacons: Option<Arc<bowery_analysis::BeaconTracker>>,
     pub honeytokens: Option<Arc<crate::honeytokens::HoneytokenManager>>,
+    pub edge_tap: Option<crate::edge::EdgeEventTap>,
 }
 
 impl std::fmt::Debug for PipelineContext {
@@ -178,6 +179,9 @@ async fn process_event(ctx: &PipelineContext, mut event: Event) {
     // pipeline still has no scoring path for.
     if let Some(log) = ctx.eventlog.as_ref() {
         log.record(event.clone());
+    }
+    if let Some(edge_tap) = ctx.edge_tap.as_ref() {
+        edge_tap.record_event(&event);
     }
 
     // Remember pid → exe *before* dispatching, so a file access by a
@@ -845,6 +849,16 @@ async fn process_file_open(
     {
         debug!(error = %e, "recording attributed file access failed");
     }
+    if let (Some(edge_tap), Some(exe)) = (ctx.edge_tap.as_ref(), exe_str.as_deref()) {
+        edge_tap.record_file_access(
+            open.pid,
+            &open.comm,
+            exe,
+            &path,
+            open.sensitive_read,
+            open.ts,
+        );
+    }
 
     if bowery_analysis::file_watch::reader_is_sanctioned(&hit, exe_str.as_deref(), provenance) {
         debug!(
@@ -1182,6 +1196,9 @@ async fn process_honeytoken_file_open(
 
     if let (Some(log), Some(exe_s)) = (ctx.eventlog_store.as_ref(), exe_str.as_deref()) {
         let _ = log.record_file_access(open.pid, &open.comm, exe_s, &path_str, is_read, open.ts);
+    }
+    if let (Some(edge_tap), Some(exe_s)) = (ctx.edge_tap.as_ref(), exe_str.as_deref()) {
+        edge_tap.record_file_access(open.pid, &open.comm, exe_s, &path_str, is_read, open.ts);
     }
 
     let folded = match ctx.suppressor.observe(

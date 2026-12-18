@@ -258,6 +258,7 @@ pub const TECHNIQUES: &[Technique] = &[
             "defense_evasion.security_service_stopped",
             "defense_evasion.mac_disabled",
             "evade.event_log_rollback",
+            "evade.edge_chain_anomaly",
             "evade.watchdog_disarm",
             "evade.bowery_config",
             "recon.read_bowery_config",
@@ -734,6 +735,8 @@ pub const NON_TABLE_RULES: &[&str] = &[
     "probe.sensor_blind",
     // The peer-liveness watchdog: a neighbour that stops gossiping.
     "peer.silent",
+    // The bridge-side edge stream hash-chain / ratchet verifier.
+    "evade.edge_chain_anomaly",
     // The corroboration engine's claim kinds.
     "corroborate.net_inbound_connect",
     // "does this binary touch this file on your host too?" — a

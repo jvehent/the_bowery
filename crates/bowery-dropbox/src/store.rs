@@ -45,6 +45,12 @@ pub struct DropboxStore {
     inner: Mutex<Inner>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SenderCredentials {
+    pub pubkey_bytes: Vec<u8>,
+    pub grant_bytes: Vec<u8>,
+}
+
 impl DropboxStore {
     #[must_use]
     pub fn new(
@@ -67,6 +73,7 @@ impl DropboxStore {
     pub fn push(
         &self,
         sender: Fingerprint,
+        creds: &SenderCredentials,
         recipient_fp: Vec<u8>,
         edge_seq: u64,
         sealed_box: Vec<u8>,
@@ -111,6 +118,8 @@ impl DropboxStore {
             recipient_fp,
             edge_seq,
             sealed_box,
+            sender_pubkey: creds.pubkey_bytes.clone(),
+            sender_grant: creds.grant_bytes.clone(),
         };
 
         let ring = g.rings.entry(sender).or_insert_with(|| SenderRing {
@@ -253,13 +262,26 @@ mod tests {
         let noisy_edge = Identity::generate().fingerprint();
         let bridge = Identity::generate().fingerprint();
 
+        let creds = SenderCredentials::default();
         let quiet_seq = store
-            .push(quiet_edge, bridge.as_bytes().to_vec(), 0, vec![0x11; 128])
+            .push(
+                quiet_edge,
+                &creds,
+                bridge.as_bytes().to_vec(),
+                0,
+                vec![0x11; 128],
+            )
             .unwrap();
 
         for i in 0..50u64 {
             store
-                .push(noisy_edge, bridge.as_bytes().to_vec(), i, vec![0x22; 128])
+                .push(
+                    noisy_edge,
+                    &creds,
+                    bridge.as_bytes().to_vec(),
+                    i,
+                    vec![0x22; 128],
+                )
                 .unwrap();
         }
 
@@ -278,10 +300,12 @@ mod tests {
         let edge = Identity::generate().fingerprint();
         let bridge = Identity::generate().fingerprint();
 
+        let creds = SenderCredentials::default();
         for i in 0..7u64 {
             store
                 .push(
                     edge,
+                    &creds,
                     bridge.as_bytes().to_vec(),
                     i,
                     vec![u8::try_from(i).unwrap(); 64],

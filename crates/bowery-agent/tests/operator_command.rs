@@ -85,6 +85,8 @@ fn build_agent_config(dir: &Path, mesh_addr: SocketAddr, operator_pubkey_b64: St
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,
@@ -453,6 +455,8 @@ async fn fanout_streams_rows_from_relay_and_peer() {
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,
@@ -506,6 +510,8 @@ async fn fanout_streams_rows_from_relay_and_peer() {
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
+        edge: bowery_agent::config::EdgeConfig::default(),
+        bridge: bowery_agent::config::BridgeConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

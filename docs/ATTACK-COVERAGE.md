@@ -193,7 +193,7 @@ not, because the exec sensor does not capture the environment.
 
 **Coverage: partial**
 
-Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.watchdog_disarm`, `evade.bowery_config`, `recon.read_bowery_config`
+Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.edge_chain_anomaly`, `evade.watchdog_disarm`, `evade.bowery_config`, `recon.read_bowery_config`
 
 Gap: the agent reports its own blindness, its neighbours report it going silent
 altogether, and stopping another host defence — the audit daemon, AppArmor, SELinux
@@ -391,5 +391,6 @@ entry in the analyzer's rule lists:
 - `yara.match`
 - `probe.sensor_blind`
 - `peer.silent`
+- `evade.edge_chain_anomaly`
 - `corroborate.net_inbound_connect`
 - `corroborate.file_access`

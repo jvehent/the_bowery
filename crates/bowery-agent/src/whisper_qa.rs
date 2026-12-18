@@ -1309,6 +1309,215 @@ fn bloom_says_definitely_no(peer: &PeerInfo, tier1: Tier1Fingerprint) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Bridge-side proxy corroboration for untrusted edge candidates
+// ---------------------------------------------------------------------------
+
+/// Dependencies for [`corroborate_edge_candidate`].
+#[derive(Clone)]
+pub(crate) struct ProxyWhisperDeps {
+    pub baseline: Arc<Baseline>,
+    pub packages: Arc<bowery_analysis::provenance::ProvenanceCache>,
+    pub coverage_bar: CoverageBar,
+    pub pool: PeerConnections,
+    pub known_neighbors: Arc<KnownNeighbors>,
+    pub sealer: Arc<Sealer>,
+    pub mesh: Option<Arc<Mesh>>,
+    pub qa_cfg: WhisperQaConfig,
+}
+
+/// Evaluate an [`bowery_proto::EdgeWhisperCandidate`] on a trusted bridge
+/// against the bridge's own baseline/provenance plus up to `qa_cfg.fanout`
+/// pinned mesh peers, returning the resulting [`AlertConfirmation`] and
+/// rationale note without transmitting anything back to the edge host.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn corroborate_edge_candidate(
+    deps: &ProxyWhisperDeps,
+    candidate: &bowery_proto::EdgeWhisperCandidate,
+) -> Option<(AlertConfirmation, String)> {
+    use bowery_whisper::fingerprint::TIER1_LEN;
+
+    let tier1 = if let Ok(arr) = <[u8; TIER1_LEN]>::try_from(candidate.tier1_fp.as_slice()) {
+        Tier1Fingerprint::from_bytes(arr)
+    } else if let Ok(sha) = <[u8; 32]>::try_from(candidate.exe_sha256.as_slice()) {
+        Tier1Fingerprint::derive(&sha)
+    } else {
+        return None;
+    };
+
+    let subject = Arc::new(ProgramSubject {
+        pkg: crate::inbox::sanitize_untrusted_text(&candidate.pkg, 128),
+        exe_path: crate::inbox::sanitize_untrusted_text(&candidate.exe_path, 512),
+    });
+    let asker_platform = crate::inbox::sanitize_untrusted_text(&candidate.platform, 64);
+    let bridge_fp = deps.sealer.fingerprint();
+    let bridge_platform = bowery_proto::platform_key();
+
+    let mut sightings = Vec::new();
+
+    // 1. Evaluate the bridge's own baseline and package index directly.
+    {
+        let baseline = deps.baseline.clone();
+        let packages = deps.packages.clone();
+        let bar = deps.coverage_bar;
+        let subj = subject.clone();
+        if let Ok((k, p)) = tokio::task::spawn_blocking(move || {
+            let k = local_knowledge(&baseline, tier1, bar);
+            let p = program_knowledge(&baseline, &packages, &subj.pkg, &subj.exe_path);
+            (k, p)
+        })
+        .await
+        {
+            let reply = match k {
+                LocalKnowledge::Observed(s) if s.seen_count > 0 => PeerReply::Observed(s),
+                _ if p.pkg_match || p.path_match => PeerReply::Familiar {
+                    pkg_builds: p.pkg_builds,
+                    by_path_only: !p.pkg_match,
+                },
+                _ if !comparable(&asker_platform, &bridge_platform) => PeerReply::Incomparable {
+                    platform: bridge_platform,
+                },
+                LocalKnowledge::Insufficient { binaries, age } => PeerReply::Refused(format!(
+                    "bridge baseline insufficient ({binaries} binaries, {}s old)",
+                    age.as_secs()
+                )),
+                LocalKnowledge::Observed(s) => PeerReply::Observed(s),
+            };
+            sightings.push(PeerSighting {
+                peer: bridge_fp,
+                similarity: 1.0,
+                reply,
+                note: "bridge-local".to_string(),
+            });
+        }
+    }
+
+    // 2. Query pinned mesh peers if this bridge also participates in a mesh.
+    if let Some(mesh) = deps.mesh.as_ref() {
+        let local_role = RoleFeatures::from_baseline(&deps.baseline)
+            .ok()
+            .map(|f| RoleVector::from_features(&f));
+        let raw_peers: Vec<PeerInfo> = mesh
+            .peers()
+            .into_iter()
+            .filter(|p| {
+                p.fingerprint != bridge_fp && deps.known_neighbors.has_pinned(&p.fingerprint)
+            })
+            .collect();
+
+        let selected: Vec<(PeerInfo, f32)> = if let Some(role) = local_role {
+            let with_rv: Vec<(PeerInfo, RoleVector)> = raw_peers
+                .iter()
+                .filter_map(|p| {
+                    let rv = RoleVector::from_base64(p.role_vector.as_deref()?)?;
+                    Some((p.clone(), rv))
+                })
+                .collect();
+            if with_rv.is_empty() {
+                raw_peers
+                    .into_iter()
+                    .take(deps.qa_cfg.fanout)
+                    .map(|p| (p, 1.0))
+                    .collect()
+            } else {
+                peer_select::rank_by_similarity(
+                    &role,
+                    with_rv,
+                    deps.qa_cfg.fanout,
+                    deps.qa_cfg.min_similarity,
+                )
+            }
+        } else {
+            raw_peers
+                .into_iter()
+                .take(deps.qa_cfg.fanout)
+                .map(|p| (p, 1.0))
+                .collect()
+        };
+
+        if !selected.is_empty() {
+            let envelope_verifier =
+                Arc::new(Verifier::new(deps.known_neighbors.clone(), bridge_fp));
+            let asks = selected.into_iter().map(|(peer, sim)| {
+                let subj = subject.clone();
+                let pool = deps.pool.clone();
+                let kn = deps.known_neighbors.clone();
+                let sealer = deps.sealer.clone();
+                let verifier = envelope_verifier.clone();
+                let timeout = deps.qa_cfg.timeout;
+                async move {
+                    let res = ask_one(
+                        AskCtx {
+                            pool: &pool,
+                            kn,
+                            sealer: &sealer,
+                            envelope_verifier: &verifier,
+                            tier1,
+                            subject: subj.as_ref(),
+                            timeout,
+                        },
+                        &peer,
+                    )
+                    .await;
+                    (peer, sim, res)
+                }
+            });
+            for (peer, similarity, outcome) in join_all(asks).await {
+                let (reply, note) = match outcome {
+                    Ok(a) if !a.refused.is_empty() => (PeerReply::Refused(a.refused), a.note),
+                    Ok(a) if a.seen_count > 0 => (
+                        PeerReply::Observed(LocalSighting {
+                            seen_count: a.seen_count,
+                            first_seen_unix_ms: a.first_seen_unix_ms,
+                            last_seen_unix_ms: a.last_seen_unix_ms,
+                        }),
+                        a.note,
+                    ),
+                    Ok(a) if a.pkg_match || a.path_match => (
+                        PeerReply::Familiar {
+                            pkg_builds: a.pkg_builds,
+                            by_path_only: !a.pkg_match,
+                        },
+                        a.note,
+                    ),
+                    Ok(a) if !comparable(&asker_platform, &a.platform) => (
+                        PeerReply::Incomparable {
+                            platform: if a.platform.is_empty() {
+                                "unknown".into()
+                            } else {
+                                a.platform
+                            },
+                        },
+                        a.note,
+                    ),
+                    Ok(a) => (
+                        PeerReply::Observed(LocalSighting {
+                            seen_count: 0,
+                            first_seen_unix_ms: a.first_seen_unix_ms,
+                            last_seen_unix_ms: a.last_seen_unix_ms,
+                        }),
+                        a.note,
+                    ),
+                    Err(_) => (PeerReply::Silent, String::new()),
+                };
+                sightings.push(PeerSighting {
+                    peer: peer.fingerprint,
+                    similarity,
+                    reply,
+                    note,
+                });
+            }
+        }
+    }
+
+    if sightings.is_empty() {
+        return None;
+    }
+    let verdict = quorum_verdict(&sightings, deps.qa_cfg.quorum);
+    let note = confirmation_rationale(&verdict);
+    Some((verdict, note))
+}
+
+// ---------------------------------------------------------------------------
 // Helper: KnownNeighbors lookup wrapper.
 // ---------------------------------------------------------------------------
 
