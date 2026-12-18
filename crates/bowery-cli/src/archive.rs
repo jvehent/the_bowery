@@ -41,7 +41,7 @@
 //! usually the interesting part. "Raised at 0.9, downgraded to 0.3 when
 //! four peers said they all do that" is a different story from "0.3",
 //! and only one of them is recoverable if the archive stores the last
-//! write. [`LATEST_VIEW`] does the collapsing for normal browsing.
+//! write. `LATEST_VIEW` does the collapsing for normal browsing.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

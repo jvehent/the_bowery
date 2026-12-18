@@ -244,6 +244,7 @@ fn missing_alert(
             grace.as_secs() / 60
         ),
     )
+    .subject(format!("peer:{peer}"))
     .context(vec![
         Attribute::new("peer_fp", peer.to_string()),
         Attribute::new("peers_still_visible", still_visible.to_string()),
@@ -268,6 +269,7 @@ fn isolated_alert(originator_fp: Fingerprint, backend_label: &str, known: usize)
              no neighbourhood evidence"
         ),
     )
+    .subject("mesh:isolated")
     .context(vec![Attribute::new("peers_known", known.to_string())])
     .build()
 }
@@ -490,6 +492,7 @@ mod tests {
     fn the_alert_says_which_peer_and_what_else_was_visible() {
         let fp = peer(7).fingerprint;
         let a = missing_alert(peer(1).fingerprint, "test", fp, 2, GRACE);
+        assert_eq!(a.exe_path, format!("peer:{fp}"));
         assert!(a.rationale.contains(&fp.to_string()));
         assert!(a.rationale.contains("2 other peer(s) remain visible"));
         assert!(a.context.iter().any(|c| c.key == "peers_still_visible"));
@@ -499,6 +502,7 @@ mod tests {
     #[test]
     fn the_isolation_alert_is_about_this_host() {
         let a = isolated_alert(peer(1).fingerprint, "test", 3);
+        assert_eq!(a.exe_path, "mesh:isolated");
         assert!(a.rationale.contains("this agent"));
         assert!(
             a.rationale.contains("3 false findings"),

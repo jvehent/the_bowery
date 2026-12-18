@@ -2,13 +2,13 @@
 //!
 //! Two pieces:
 //!
-//! - [`spawn_whisper_qa_task`]: receives high-suspicion triggers from the
+//! - `spawn_whisper_qa_task`: receives high-suspicion triggers from the
 //!   pipeline, computes the local role vector, picks the top-K most
 //!   role-similar pinned peers, asks each in parallel, aggregates
 //!   answers, and emits [`AgentEvent::WhisperContextReady`].
 //! - [`aggregate_local_sighting`]: scans the baseline for binaries
 //!   whose tier-1 fingerprint matches a question, used by the responder
-//!   side (in [`crate::agent::handle_connection`]) to build replies.
+//!   side (in `crate::agent::handle_connection`) to build replies.
 //!
 //! What this layer does not own:
 //! - Q&A protocol framing (see `bowery_whisper::qa`)
@@ -1036,20 +1036,21 @@ fn finish_round(
     // never carried out is exactly what an operator reads the audit
     // trail to find, so "the fleet did not agree" must never look the
     // same as "nothing was ever decided".
-    if let Some(tx) = confirm.release_tx.as_ref() {
-        let now = std::time::Instant::now();
-        let (actions, dropped) = if verdict.confirmed {
-            (confirm.pending.release(&context.episode_id, now), None)
+    let now = std::time::Instant::now();
+    let (actions, dropped) = if verdict.confirmed {
+        (confirm.pending.confirm(&context.episode_id, now), None)
+    } else {
+        let why = if nothing_comparable {
+            crate::pending_actions::Dropped::NotComparable
         } else {
-            (
-                confirm.pending.discard(&context.episode_id),
-                Some(if nothing_comparable {
-                    crate::pending_actions::Dropped::NotComparable
-                } else {
-                    crate::pending_actions::Dropped::NotCorroborated
-                }),
-            )
+            crate::pending_actions::Dropped::NotCorroborated
         };
+        (
+            confirm.pending.reject(&context.episode_id, why, now),
+            Some(why),
+        )
+    };
+    if let Some(tx) = confirm.release_tx.as_ref() {
         for action in actions {
             if dropped.is_none() {
                 info!(

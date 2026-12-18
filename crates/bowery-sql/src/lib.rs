@@ -232,7 +232,7 @@ fn run_blocking(
     overrides: &[&'static str],
     cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<Row>, SqlError> {
-    let conn = Connection::open_in_memory()?;
+    let mut conn = Connection::open_in_memory()?;
     // Phase-9 final-7: scalar file functions, registered before
     // the authorizer goes up so callers can use them via SELECT.
     bowery_tables::file_funcs::register_file_functions(&conn)?;
@@ -247,13 +247,13 @@ fn run_blocking(
     for extra in extras {
         extra.register(&conn)?;
     }
-    install_select_only_authorizer(&conn);
+    install_select_only_authorizer(&mut conn);
     // Phase-9 final-6 / F-14: cooperative cancellation. The
     // closure returns `true` to interrupt; SQLite calls it every
     // ~1024 VDBE ops, so even a pathological CTE notices the
     // cancel within a few ms.
     let cancel_for_handler = cancel_flag.clone();
-    conn.progress_handler(
+    let _ = conn.progress_handler(
         1024,
         Some(move || cancel_for_handler.load(std::sync::atomic::Ordering::Relaxed)),
     );
@@ -263,11 +263,7 @@ fn run_blocking(
     );
 
     let mut stmt = conn.prepare(sql)?;
-    let column_names: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let column_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -289,7 +285,7 @@ fn run_blocking(
 /// other op so an operator-supplied `ATTACH`, `PRAGMA
 /// writable_schema = ON`, `DROP`, `INSERT`, etc. cannot escape
 /// the in-memory connection or modify Bowery state.
-fn install_select_only_authorizer(conn: &Connection) {
+fn install_select_only_authorizer(conn: &mut Connection) {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     /// Pragmas that are read-only / inspection-only and don't
@@ -304,7 +300,7 @@ fn install_select_only_authorizer(conn: &Connection) {
         "encoding",
     ];
 
-    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+    let _ = conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         // Operator queries: SELECT, recursive CTE, and read-row
         // operations against any registered table. Function calls
         // are allowed too (e.g. `length(x)`, aggregates) — SQLite

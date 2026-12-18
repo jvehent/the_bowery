@@ -89,6 +89,7 @@ fn build_config(
         response: ResponseConfig::default(),
         sql: bowery_agent::config::SqlConfig::default(),
         monitor: MonitorConfig::default(),
+        honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

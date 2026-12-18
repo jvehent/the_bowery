@@ -85,6 +85,7 @@ fn build_config_with_log(
         yara: bowery_agent::config::YaraConfig::default(),
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
+        honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: with_log,

@@ -10,11 +10,12 @@ ExecStart=/usr/bin/bowery-agent --config /etc/bowery/agent.toml
 Restart=on-failure
 RestartSec=5s
 
-# Resource isolation. Phase 0 ships a deliberately tight envelope; later phases
-# raise these for the LLM analyzer (see DESIGN.md §6.4).
+# Resource isolation (DESIGN.md §6.4). Sized for ~0.6B–1.5B quantized
+# models and SQLite WAL; hosts running ≥2B GGUF models via llama.cpp
+# should override to MemoryHigh=4G / MemoryMax=5G in a drop-in.
 Slice=bowery.slice
-MemoryHigh=512M
-MemoryMax=1G
+MemoryHigh=2G
+MemoryMax=3G
 CPUWeight=100
 TasksMax=256
 
@@ -72,8 +73,12 @@ PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=/var/lib/bowery /var/log/bowery
 ConfigurationDirectory=bowery
+ConfigurationDirectoryMode=0750
 StateDirectory=bowery
+StateDirectoryMode=0700
 LogsDirectory=bowery
+LogsDirectoryMode=0700
+UMask=0077
 
 # Network. Allow IPv4/IPv6 + Unix; later phases may tighten.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
@@ -99,7 +104,7 @@ SystemCallFilter=@chown
 # the instant it finds the BPF object at /usr/local/lib/bowery/bowery-ebpf
 # (same class of failure as the fchown one). Hosts without the object run
 # NoopEventSource and never hit these — the allowance is harmless there.
-SystemCallFilter=bpf perf_event_open
+SystemCallFilter=bpf perf_event_open pidfd_open pidfd_send_signal
 
 [Install]
 WantedBy=multi-user.target

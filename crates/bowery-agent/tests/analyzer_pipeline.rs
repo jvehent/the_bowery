@@ -83,6 +83,7 @@ fn build_config(dir: &Path, mesh_addr: SocketAddr, role_interval: Duration) -> C
         yara: bowery_agent::config::YaraConfig::default(),
         // Disabled: these fixtures predate the event log and don't
         // need a writer task (the default path isn't writable in CI).
+        honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,
@@ -652,6 +653,58 @@ async fn a_modified_packaged_binary_alerts_as_an_integrity_finding() {
         "and must explain itself, got: {}",
         alert.rationale
     );
+
+    agent.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memfd_or_deleted_exec_is_analyzed_and_alerted_rather_than_dropped() {
+    let workdir = TempDir::new().unwrap();
+    let (source, gate) = MockEventSource::new(vec![Event::ProcessExec(ProcessExec {
+        // Non-existent pid + unlinked memfd path: previously returned
+        // early at sha256_file(&exe_path) before Analyzer::analyze ran.
+        pid: u32::MAX - 7,
+        ppid: 1,
+        parent_comm: "nginx".into(),
+        uid: 0,
+        comm: "memfd-dropper".into(),
+        exe_path: Some("/memfd:stage2 (deleted)".into()),
+        args: vec!["bash".into(), "-i".into()],
+        ts: SystemTime::now(),
+    })])
+    .gated();
+
+    let identity = Arc::new(Identity::generate());
+    let cfg = build_config(workdir.path(), reserve_udp_port(), Duration::from_hours(1));
+    let agent = Agent::start(cfg, identity, Box::new(source))
+        .await
+        .expect("start");
+
+    let mut events = agent.subscribe();
+    gate.open();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let episode = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for memfd exec alert");
+        if let Ok(Ok(AgentEvent::AlertEmitted { episode_id, .. })) =
+            tokio::time::timeout(left, events.recv()).await
+        {
+            break episode_id;
+        }
+    };
+
+    let (alerts, _) = agent.inbox().read_since(0, 100);
+    let alert = alerts
+        .iter()
+        .find(|a| a.episode_id == episode)
+        .expect("memfd exec alert in inbox");
+    assert!(
+        alert.suspicion >= 0.9,
+        "memfd/deleted exec must score High, got {}",
+        alert.suspicion
+    );
+    assert_eq!(alert.rule_id, "exec_missing_exe_path");
 
     agent.shutdown().await.expect("shutdown");
 }

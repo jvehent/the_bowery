@@ -63,6 +63,27 @@ impl Analyzer {
             rule_hits,
         }
     }
+
+    /// Evaluate all pre-filter rules for an episode whose binary hash
+    /// could not be read (e.g. a short-lived process that exited before
+    /// `/proc/<pid>/exe` opened, or an unlinked binary after exit) so
+    /// rule, privilege-transition, discovery, defense-tampering, and
+    /// lineage detections cannot be bypassed by unlinking or exiting
+    /// quickly.
+    pub fn analyze_without_hash(&self, episode: &Episode) -> Verdict {
+        let rule_hits = evaluate_all(&self.rules, episode);
+        let suspicion = rule_hits_weight(&rule_hits);
+        Verdict {
+            episode_id: episode.id.clone(),
+            suspicion,
+            score: BinaryScore {
+                value: 0.0,
+                baseline_seen_count: 0,
+                reason: "binary hash unavailable (process exited or unlinked before read)".into(),
+            },
+            rule_hits,
+        }
+    }
 }
 
 fn rule_hits_weight(hits: &[RuleHit]) -> f32 {

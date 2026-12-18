@@ -109,6 +109,28 @@ impl MonitorRules {
     pub fn is_empty(&self) -> bool {
         self.file_rules.is_empty() && self.process_rules.is_empty()
     }
+
+    /// Construct internal file-integrity watch rules (`Modify`, `Attrib`,
+    /// `Delete`, `Move`) for deployed honeytoken lure paths so `inotify`
+    /// detects `unlink`, `rename`, `chmod`, and out-of-band modifications.
+    #[must_use]
+    pub fn for_honeytokens(lures: &[(String, PathBuf)]) -> Self {
+        let ops = vec![FileOp::Modify, FileOp::Attrib, FileOp::Delete, FileOp::Move];
+        let file_rules = lures
+            .iter()
+            .filter(|(_, path)| path.parent().is_some())
+            .map(|(id, path)| FileRuleSpec {
+                id: format!("honeytoken:{id}"),
+                path: path.clone(),
+                ops: ops.clone(),
+                severity: RuleSeverity::High,
+            })
+            .collect();
+        Self {
+            file_rules,
+            process_rules: Vec::new(),
+        }
+    }
 }
 
 fn resolve_file_id(r: &FileRule, i: usize) -> String {
@@ -277,10 +299,9 @@ pub fn spawn_file_monitor_task(
     );
 
     Some(tokio::spawn(async move {
-        // AsyncFd lets us await readability on the inotify fd instead of
-        // blocking a runtime worker. nix's `Inotify` implements `AsFd` but
-        // not `AsRawFd` (which AsyncFd requires), so wrap it.
-        let async_fd = match AsyncFd::new(InotifyFd(inotify)) {
+        // AsyncFd::register awaits readability on the owned inotify fd
+        // without blocking a runtime worker.
+        let async_fd = match register_inotify_fd(inotify) {
             Ok(fd) => fd,
             Err(e) => {
                 warn!(error = %e, "inotify AsyncFd registration failed; file monitoring disabled");
@@ -334,9 +355,7 @@ pub fn spawn_file_monitor_task(
     }))
 }
 
-/// Newtype giving nix's `Inotify` an `AsRawFd` impl, which `AsyncFd`
-/// requires (nix only provides `AsFd`). Owns the instance so the fd stays
-/// alive for the lifetime of the registration.
+/// Newtype giving `nix`'s `Inotify` an `AsRawFd` impl for `AsyncFd`.
 #[derive(Debug)]
 struct InotifyFd(Inotify);
 
@@ -345,6 +364,13 @@ impl std::os::fd::AsRawFd for InotifyFd {
         use std::os::fd::AsFd;
         self.0.as_fd().as_raw_fd()
     }
+}
+
+#[allow(unsafe_code)]
+fn register_inotify_fd(inotify: Inotify) -> std::io::Result<AsyncFd<InotifyFd>> {
+    // SAFETY: `InotifyFd` owns `Inotify`'s `OwnedFd` for the lifetime of
+    // `AsyncFd` and `as_raw_fd()` stably returns that descriptor.
+    unsafe { AsyncFd::register(InotifyFd(inotify)) }.map_err(std::io::Error::from)
 }
 
 /// True when an inotify entry name + classified op satisfy this rule.

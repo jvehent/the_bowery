@@ -159,13 +159,22 @@ impl<R> std::fmt::Debug for PinnedCertVerifier<R> {
     }
 }
 
+/// `ring`-backed `rustls` crypto provider.
+///
+/// Bowery deliberately selects `ring` rather than `aws-lc-rs` so static
+/// `aarch64-unknown-linux-musl` builds stay free of a C/CMake TLS
+/// dependency (`Cargo.toml`).
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 impl<R> PinnedCertVerifier<R> {
     pub fn new(resolver: R) -> Self {
         Self {
             resolver,
             expected: None,
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: ring_crypto_provider().signature_verification_algorithms,
         }
     }
 

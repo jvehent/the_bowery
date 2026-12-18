@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-bowery-analysis = { path = "../bowery-analysis" }
+bowery-analysis = { workspace = true }
 libc = { workspace = true }
 
 [lints]

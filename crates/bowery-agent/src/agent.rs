@@ -219,6 +219,9 @@ pub struct Agent {
     silences: Arc<crate::silence_store::SilenceStore>,
     /// `None` when no file rules are configured (or inotify is unavailable).
     file_monitor_task: Option<JoinHandle<()>>,
+    honeytokens: Option<Arc<crate::honeytokens::HoneytokenManager>>,
+    honeytoken_tasks: Vec<JoinHandle<()>>,
+    honeytoken_monitor_task: Option<JoinHandle<()>>,
     detection_stats: Arc<crate::detection_stats::DetectionStats>,
     detection_flush_task: JoinHandle<()>,
     probe_watchdog_task: JoinHandle<()>,
@@ -278,6 +281,7 @@ impl Agent {
         // missing information, but the finding itself: it is not
         // watching.
         let probe_health = event_source.health();
+        let honeytoken_watch = event_source.honeytoken_watch();
         if probe_health.is_none() {
             warn!(
                 "no health-reporting event source; this agent observes no kernel events \
@@ -722,6 +726,30 @@ impl Agent {
             Arc::new(crate::corroboration::stats::CorroborationStats::with_kinds(
                 crate::corroboration::KINDS,
             ));
+
+        let (honeytokens, honeytoken_tasks) = if config.honeytokens.enabled {
+            let (mgr, tasks) = crate::honeytokens::HoneytokenManager::start(
+                crate::honeytokens::HoneytokenStartDeps {
+                    config: config.honeytokens.clone(),
+                    host_fp: fingerprint,
+                    identity: identity.clone(),
+                    baseline: baseline.clone(),
+                    kernel_watch: honeytoken_watch,
+                    inbox: inbox.clone(),
+                    detections: detection_stats.clone(),
+                    audit_sink: audit_sink.clone(),
+                    events_tx: events_tx.clone(),
+                    backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
+                    shutdown_rx: shutdown_rx.clone(),
+                },
+            )
+            .await
+            .map_err(AgentError::Config)?;
+            (Some(mgr), tasks)
+        } else {
+            (None, Vec::new())
+        };
+
         let sql_engine = bowery_sql::Sql::new()
             .with_concurrency_cap(config.sql.max_concurrent_queries)
             .override_default_table("processes")
@@ -772,6 +800,10 @@ impl Agent {
             )))
             .with_extra_table(Arc::new(crate::sql_tables::BoweryYaraRulesTable::new(
                 yara_store.clone(),
+            )))
+            .with_extra_table(Arc::new(crate::sql_tables::BoweryHoneytokensTable::new(
+                honeytokens.clone(),
+                baseline.clone(),
             )))
             .with_extra_table(Arc::new(crate::sql_tables::BoweryEventsTable::new(
                 eventlog_store.clone(),
@@ -1094,9 +1126,18 @@ impl Agent {
         let (file_events_tx, file_events_rx) = mpsc::channel::<Event>(FILE_EVENT_CHANNEL_CAPACITY);
         let file_monitor_task = crate::monitor::spawn_file_monitor_task(
             &monitor_rules,
-            file_events_tx,
+            file_events_tx.clone(),
             shutdown_rx.clone(),
         );
+        let honeytoken_monitor_task = honeytokens.as_ref().and_then(|ht| {
+            let ht_rules = MonitorRules::for_honeytokens(&ht.deployed_lures_for_watch());
+            crate::monitor::spawn_file_monitor_task(
+                &ht_rules,
+                file_events_tx.clone(),
+                shutdown_rx.clone(),
+            )
+        });
+        drop(file_events_tx);
 
         // One struct rather than 27 positional arguments. Adding a
         // detection used to mean editing four parameter lists and six
@@ -1157,6 +1198,7 @@ impl Agent {
                     config.detection.mass_write_min_dirs,
                 ))
             }),
+            honeytokens: honeytokens.clone(),
         };
         let pipeline_task = crate::pipeline::spawn(
             pipeline_ctx,
@@ -1253,6 +1295,9 @@ impl Agent {
             revocations,
             silences,
             file_monitor_task,
+            honeytokens,
+            honeytoken_tasks,
+            honeytoken_monitor_task,
             detection_stats,
             detection_flush_task,
             probe_watchdog_task,
@@ -1352,6 +1397,10 @@ impl Agent {
         &self.known_neighbors
     }
 
+    pub fn honeytokens(&self) -> Option<&Arc<crate::honeytokens::HoneytokenManager>> {
+        self.honeytokens.as_ref()
+    }
+
     pub async fn shutdown(mut self) -> Result<(), AgentError> {
         let _ = self.shutdown_tx.send(true);
         self.endpoint.close().await;
@@ -1371,6 +1420,12 @@ impl Agent {
             let _ = task.await;
         }
         if let Some(task) = self.file_monitor_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.honeytoken_monitor_task.take() {
+            let _ = task.await;
+        }
+        for task in self.honeytoken_tasks.drain(..) {
             let _ = task.await;
         }
         let _ = self.detection_flush_task.await;
@@ -2525,89 +2580,132 @@ fn handle_llm_outcome(
                 }
             }
             // Phase 7: route every suggested action through the
-            // response engine. The engine is policy-gated (defaults
-            // deny-all), so on a freshly-installed agent this only
-            // generates AlertEmitted-style observability and never
-            // touches the host. Operators turn enforcement on by
-            // editing the policy file, not by recompiling.
-            for action_id in &verdict.suggested_actions {
-                let Some(action) =
-                    action::from_id(action_id, &episode_id, ctx.exe_pid, ctx.exe_comm.as_deref())
-                else {
-                    debug!(action_id, episode = %episode_id, "unknown action id; skipping");
-                    continue;
-                };
-                // Hard actions can be made to wait for the fleet.
-                //
-                // Parked rather than gated inside the engine, because
-                // the two facts arrive at different times: the action is
-                // decided here, with the whisper round only just fired
-                // and the alert still carrying no confirmation. An
-                // engine asked "is this corroborated?" now would always
-                // answer no and deny everything forever.
-                //
-                // `finish_round` releases it if the neighbourhood
-                // confirms, and drops it — with a recorded reason — if
-                // it does not. Nothing is ever silently forgotten.
-                if response_engine.policy().needs_corroboration(action.id()) {
-                    info!(
-                        action_id = action.id(),
-                        episode = %episode_id,
-                        "action held pending neighbourhood corroboration"
-                    );
-                    pending_actions.park(&episode_id, vec![action], std::time::Instant::now());
-                    continue;
-                }
-                let engine = response_engine.clone();
-                let audit_sink = audit_sink.clone();
-                let identity = identity.clone();
-                let events_tx_inner = events_tx.clone();
-                let episode = episode_id.clone();
-                let id = action.id();
-                let engine_name = engine.name();
-                tokio::spawn(async move {
-                    let outcome_to_audit = match engine.execute(&action).await {
-                        Ok(outcome) => {
-                            let _ = events_tx_inner.send(AgentEvent::ActionAttempted {
-                                episode_id: episode.clone(),
-                                action_id: id,
-                                outcome: outcome.clone(),
-                            });
-                            outcome
-                        }
-                        Err(e) => {
-                            // A genuine enforcement FAILURE (e.g. kill(2)
-                            // EPERM — the agent lacks CAP_KILL). Record it as
-                            // `Failed`, NOT `Suppressed`: containment did not
-                            // happen, and the operator must see that in the
-                            // audit trail (`bowery_audit` outcome_kind =
-                            // "failed") rather than mistaking it for a
-                            // deliberate policy suppression.
-                            error!(
-                                action_id = id,
-                                episode = %episode,
-                                error = %e,
-                                "response engine FAILED to enforce action"
-                            );
-                            let outcome = ActionOutcome::failed(e.to_string());
-                            let _ = events_tx_inner.send(AgentEvent::ActionAttempted {
-                                episode_id: episode.clone(),
-                                action_id: id,
-                                outcome: outcome.clone(),
-                            });
-                            outcome
-                        }
+            // response engine, gated on `verdict.suspicion >= alert_threshold`
+            // so a verdict where the model judged the episode benign
+            // never kills a process or blocks a binary.
+            if verdict.suspicion >= alert_threshold {
+                for action_id in &verdict.suggested_actions {
+                    let Some(action) = materialise_action(action_id, &episode_id, &ctx) else {
+                        debug!(
+                            action_id,
+                            episode = %episode_id,
+                            "action could not be materialised (unknown id, missing target, or protected binary); skipping"
+                        );
+                        continue;
                     };
-                    audit::record(
-                        &audit_sink,
-                        &identity,
-                        engine_name,
-                        &episode,
-                        action,
-                        outcome_to_audit,
-                    )
-                    .await;
-                });
+                    let action = if response_engine.policy().needs_corroboration(action.id()) {
+                        match pending_actions.park_or_resolve(
+                            &episode_id,
+                            vec![action],
+                            std::time::Instant::now(),
+                        ) {
+                            crate::pending_actions::ParkOutcome::Parked => {
+                                info!(
+                                    action_id = action_id.as_str(),
+                                    episode = %episode_id,
+                                    "action held pending neighbourhood corroboration"
+                                );
+                                continue;
+                            }
+                            crate::pending_actions::ParkOutcome::Confirmed(mut ready) => {
+                                info!(
+                                    action_id = action_id.as_str(),
+                                    episode = %episode_id,
+                                    "neighbourhood already corroborated episode; releasing action"
+                                );
+                                ready
+                                    .pop()
+                                    .expect("single action passed to park_or_resolve")
+                            }
+                            crate::pending_actions::ParkOutcome::Rejected(mut held, why) => {
+                                let dropped_action =
+                                    held.pop().expect("single action passed to park_or_resolve");
+                                let id = dropped_action.id();
+                                let outcome = ActionOutcome::suppressed(why.reason());
+                                warn!(
+                                    action_id = id,
+                                    episode = %episode_id,
+                                    reason = why.reason(),
+                                    "held action abandoned (round completed before LLM verdict)"
+                                );
+                                let _ = events_tx.send(AgentEvent::ActionAttempted {
+                                    episode_id: episode_id.clone(),
+                                    action_id: id,
+                                    outcome: outcome.clone(),
+                                });
+                                let audit_sink = audit_sink.clone();
+                                let identity = identity.clone();
+                                let engine_name = response_engine.name();
+                                let episode = episode_id.clone();
+                                tokio::spawn(async move {
+                                    audit::record(
+                                        &audit_sink,
+                                        &identity,
+                                        engine_name,
+                                        &episode,
+                                        dropped_action,
+                                        outcome,
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        action
+                    };
+                    let engine = response_engine.clone();
+                    let audit_sink = audit_sink.clone();
+                    let identity = identity.clone();
+                    let events_tx_inner = events_tx.clone();
+                    let episode = episode_id.clone();
+                    let id = action.id();
+                    let engine_name = engine.name();
+                    tokio::spawn(async move {
+                        let outcome_to_audit = match engine.execute(&action).await {
+                            Ok(outcome) => {
+                                let _ = events_tx_inner.send(AgentEvent::ActionAttempted {
+                                    episode_id: episode.clone(),
+                                    action_id: id,
+                                    outcome: outcome.clone(),
+                                });
+                                outcome
+                            }
+                            Err(e) => {
+                                error!(
+                                    action_id = id,
+                                    episode = %episode,
+                                    error = %e,
+                                    "response engine FAILED to enforce action"
+                                );
+                                let outcome = ActionOutcome::failed(e.to_string());
+                                let _ = events_tx_inner.send(AgentEvent::ActionAttempted {
+                                    episode_id: episode.clone(),
+                                    action_id: id,
+                                    outcome: outcome.clone(),
+                                });
+                                outcome
+                            }
+                        };
+                        audit::record(
+                            &audit_sink,
+                            &identity,
+                            engine_name,
+                            &episode,
+                            action,
+                            outcome_to_audit,
+                        )
+                        .await;
+                    });
+                }
+            } else if !verdict.suggested_actions.is_empty() {
+                debug!(
+                    episode = %episode_id,
+                    suspicion = verdict.suspicion,
+                    alert_threshold,
+                    actions = ?verdict.suggested_actions,
+                    "ignoring suggested_actions on verdict below alert_threshold"
+                );
             }
 
             let _ = events_tx.send(AgentEvent::LlmVerdict {
@@ -2628,6 +2726,36 @@ fn handle_llm_outcome(
                 reason: reason.into(),
             });
         }
+    }
+}
+
+fn materialise_action(
+    action_id: &str,
+    episode_id: &str,
+    ctx: &bowery_llm::AnalysisContext,
+) -> Option<bowery_response::Action> {
+    match action_id {
+        "kill_process" => Some(bowery_response::Action::kill_process_verified(
+            ctx.exe_pid?,
+            episode_id,
+            ctx.exe_start_ticks,
+            ctx.exe_proc_inode,
+        )),
+        "block_exec_by_inode" => {
+            let path_str = ctx
+                .exe_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if let Some((kernel_dev, ino)) = ctx.exe_file_inode {
+                action::block_exec_by_resolved_inode(kernel_dev, ino, &path_str, episode_id)
+            } else if !path_str.is_empty() {
+                action::block_exec_by_inode_for(&path_str, episode_id)
+            } else {
+                None
+            }
+        }
+        _ => action::from_id(action_id, episode_id, ctx.exe_pid, ctx.exe_comm.as_deref()),
     }
 }
 
@@ -2985,9 +3113,12 @@ mod remembered_parent_tests {
     const GONE: u32 = 4_194_300;
 
     fn a_real_helper() -> Option<std::path::PathBuf> {
+        // Canonicalise so `update-alternatives` symlinks (e.g. Ubuntu's
+        // `/usr/bin/sudo -> /etc/alternatives/sudo -> /usr/lib/cargo/bin/sudo`)
+        // match the resolved target path `/proc/<pid>/exe` records at runtime.
         ["/usr/bin/sudo", "/usr/bin/pkexec", "/bin/su", "/usr/bin/su"]
             .iter()
-            .map(std::path::PathBuf::from)
+            .filter_map(|p| std::fs::canonicalize(p).ok())
             .find(|p| {
                 p.is_file()
                     && bowery_analysis::provenance::setid_bits(p).is_some_and(|(setuid, _)| setuid)
@@ -3435,6 +3566,119 @@ mod llm_outcome_tests {
             !alert.rationale.contains("unattended-upgrade"),
             "not blended into the agent's own voice: {}",
             alert.rationale
+        );
+    }
+
+    #[tokio::test]
+    async fn below_threshold_verdict_suppresses_suggested_actions_and_inode_action_wires_through() {
+        let inbox = Arc::new(AlertInbox::new(64, Duration::from_hours(72)));
+        let identity = Arc::new(Identity::generate());
+        let fp = identity.fingerprint();
+        let (events_tx, mut rx) = broadcast::channel(16);
+        let policy = ResponsePolicy {
+            allowed_actions: vec!["kill_process".into(), "block_exec_by_inode".into()],
+            disabled: false,
+            block_exec_deny_list: Vec::new(),
+            require_corroboration: vec!["block_exec_by_inode".into()],
+        };
+        let engine: Arc<dyn ResponseEngine> = Arc::new(NoopEngine::new(policy));
+        let audit_sink: Arc<dyn AuditSink> = Arc::new(NoopSink);
+        let pending = Arc::new(crate::pending_actions::PendingActions::new(
+            Duration::from_mins(5),
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("dropper.bin");
+        std::fs::write(&payload, b"malicious").unwrap();
+
+        let pre = bowery_analysis::Verdict {
+            episode_id: "ep-benign".into(),
+            suspicion: 0.9,
+            score: bowery_analysis::BinaryScore {
+                value: 0.9,
+                baseline_seen_count: 0,
+                reason: "never seen".into(),
+            },
+            rule_hits: Vec::new(),
+        };
+
+        // 1. Verdict below alert_threshold (0.7) must NOT fire suggested_actions.
+        handle_llm_outcome(
+            &events_tx,
+            &inbox,
+            fp,
+            0.7,
+            &engine,
+            &audit_sink,
+            &identity,
+            &pending,
+            InferenceOutcome::Verdict {
+                episode_id: "ep-benign".into(),
+                ctx: Box::new(
+                    bowery_llm::AnalysisContext::new(pre.clone())
+                        .with_exe_pid(4242)
+                        .with_exe_path(payload.clone()),
+                ),
+                verdict: Box::new(LlmVerdict {
+                    suspicion: 0.1,
+                    rationale: "benign".into(),
+                    suggested_actions: vec!["kill_process".into()],
+                    whisper_query: String::new(),
+                    backend: "test".into(),
+                }),
+            },
+        );
+
+        // 2. Whisper round confirms `ep-malicious` BEFORE LLM finishes;
+        //    `block_exec_by_inode` requiring corroboration must resolve
+        //    immediately without deadlocking.
+        pending.confirm("ep-malicious", std::time::Instant::now());
+        let mut pre_mal = pre;
+        pre_mal.episode_id = "ep-malicious".into();
+        handle_llm_outcome(
+            &events_tx,
+            &inbox,
+            fp,
+            0.7,
+            &engine,
+            &audit_sink,
+            &identity,
+            &pending,
+            InferenceOutcome::Verdict {
+                episode_id: "ep-malicious".into(),
+                ctx: Box::new(
+                    bowery_llm::AnalysisContext::new(pre_mal)
+                        .with_exe_pid(4242)
+                        .with_exe_path(payload),
+                ),
+                verdict: Box::new(LlmVerdict {
+                    suspicion: 0.95,
+                    rationale: "confirmed dropper".into(),
+                    suggested_actions: vec!["block_exec_by_inode".into()],
+                    whisper_query: String::new(),
+                    backend: "test".into(),
+                }),
+            },
+        );
+
+        let attempted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AgentEvent::ActionAttempted {
+                    episode_id,
+                    action_id,
+                    ..
+                }) = rx.recv().await
+                {
+                    return (episode_id, action_id);
+                }
+            }
+        })
+        .await
+        .expect("corroborated block_exec_by_inode must attempt execution");
+        assert_eq!(
+            attempted,
+            ("ep-malicious".to_string(), "block_exec_by_inode"),
+            "ep-benign must never have fired, and ep-malicious must wire block_exec_by_inode"
         );
     }
 }

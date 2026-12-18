@@ -128,3 +128,35 @@ engine = "noop"
 # against an attacker who calls prctl(PR_SET_NAME) to spoof a critical
 # service's comm and trick the LLM into blocking real instances.
 # block_exec_deny_list = ["my-critical-app", "site-monitor"]
+
+# [honeytokens]
+# # Zero-false-positive decoy credentials with periodic rotation, 5-encoding
+# # argv DLP screening, and kernel/inotify/canary tripwires.
+# enabled            = true
+# seed_path          = "/var/lib/bowery/honeytoken.seed"
+# lures_dir          = "/var/lib/bowery/honeytokens"
+# # Built-in presets: "breadcrumb" (default), "workstation", or "server"
+# preset             = "breadcrumb"
+# # Containment mode:
+# #   "poison-and-alert" (default) — allow read so refusal token poisons the
+# #                                  agent's buffer/transcript, alert at 1.0,
+# #                                  do NOT kill the process.
+# #   "poison-and-kill"            — allow read, alert at 1.0, AND pidfd SIGKILL
+# #                                  the offending process (+ signed audit log).
+# #   "deny-and-kill"              — return -EACCES in lsm/file_open (on BPF-LSM
+# #                                  hosts), alert at 1.0, AND pidfd SIGKILL.
+# response           = "poison-and-alert"
+# rotation_interval  = "24h"
+# rotation_grace     = "2h"
+# burned_retention   = "24h"
+# rotate_on_hit      = true
+# # Optional loopback decoy service embedded into .env / kubeconfig / .pgpass:
+# # canary_listen_addr = "127.0.0.1:15432"
+# # env_hint           = "prod-core"
+#
+# # Optional custom lure placements:
+# # [[honeytokens.lures]]
+# # id       = "app-aws"
+# # path     = "/opt/myapp/.aws/credentials"
+# # template = "aws-credentials"
+

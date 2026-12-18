@@ -24,10 +24,13 @@ use proptest::prelude::*;
 
 fn arb_action() -> impl Strategy<Value = Action> {
     prop_oneof![
-        (any::<u32>(), "[a-z0-9-]{1,32}").prop_map(|(pid, ep)| Action::KillProcess {
-            pid,
-            episode_id: ep,
-        }),
+        (
+            any::<u32>(),
+            "[a-z0-9-]{1,32}",
+            proptest::option::of(any::<u64>()),
+            proptest::option::of((any::<u64>(), any::<u64>())),
+        )
+            .prop_map(|(pid, ep, ticks, ino)| Action::kill_process_verified(pid, ep, ticks, ino)),
         ("[a-z0-9_-]{1,15}", "[a-z0-9-]{1,32}").prop_map(|(comm, ep)| Action::BlockExec {
             comm,
             episode_id: ep,
@@ -90,7 +93,7 @@ proptest! {
             &host_fp,
             "process-kill",
             "ep-x",
-            Action::KillProcess { pid: 42, episode_id: "ep-x".into() },
+            Action::kill_process(42, "ep-x"),
             ActionOutcome::executed_now(),
         );
         let mut env = AuditEnvelope::sign(record.clone(), &id).unwrap();
@@ -133,7 +136,7 @@ proptest! {
             &host_fp,
             "process-kill",
             "ep-z",
-            Action::KillProcess { pid: 7, episode_id: "ep-z".into() },
+            Action::kill_process(7, "ep-z"),
             ActionOutcome::executed_now(),
         );
         prop_assume!(new_pid != 7);
@@ -178,7 +181,7 @@ proptest! {
             &id.fingerprint(),
             "process-kill",
             "ep-flip",
-            Action::KillProcess { pid: 1, episode_id: "ep-flip".into() },
+            Action::kill_process(1, "ep-flip"),
             ActionOutcome::executed_now(),
         );
         let mut env = AuditEnvelope::sign(record, &id).unwrap();
@@ -204,7 +207,7 @@ proptest! {
             &id.fingerprint(),
             "noop",
             "ep-fp",
-            Action::KillProcess { pid: 1, episode_id: "ep-fp".into() },
+            Action::kill_process(1, "ep-fp"),
             ActionOutcome::suppressed("test"),
         );
         let mut env = AuditEnvelope::sign(record, &id).unwrap();

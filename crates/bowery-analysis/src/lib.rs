@@ -19,6 +19,7 @@ pub mod defense;
 pub mod episode;
 pub mod escalation;
 pub mod file_watch;
+pub mod honeytokens;
 pub mod injection;
 pub mod invocation;
 pub mod kmod;

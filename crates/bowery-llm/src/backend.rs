@@ -11,16 +11,10 @@ use thiserror::Error;
 
 use crate::context::AnalysisContext;
 
-/// Allowed action ids the LLM may suggest. The response engine
-/// (Phase 7) will validate these against the active policy.
-pub const SUGGESTED_ACTIONS: &[&str] = &[
-    "alert",
-    "throttle_network",
-    "quarantine_file_writes",
-    "kill_process",
-    "block_file",
-    "kill_connection",
-];
+/// Allowed action ids the LLM may suggest, sourced directly from
+/// [`bowery_response::Action::known_ids`] so the prompt, parser, and
+/// response engine can never diverge.
+pub const SUGGESTED_ACTIONS: &[&str] = bowery_response::Action::known_ids();
 
 #[derive(Debug, Error)]
 pub enum LlmError {

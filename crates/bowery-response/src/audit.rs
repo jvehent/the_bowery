@@ -316,17 +316,50 @@ impl JsonlFileSink {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let path = path.as_ref().to_path_buf();
 
-        let chain = recover_chain_state(&path).await?;
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|source| AuditError::Io {
-                path: path.clone(),
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_private_audit_dir(parent).map_err(|source| AuditError::Io {
+                path: parent.to_path_buf(),
                 source,
             })?;
+        }
+
+        #[cfg(unix)]
+        if let Ok(md) = tokio::fs::symlink_metadata(&path).await
+            && md.file_type().is_symlink()
+        {
+            return Err(AuditError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to open audit log through symlink",
+                ),
+            });
+        }
+
+        let chain = recover_chain_state(&path).await?;
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&path).await.map_err(|source| AuditError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|source| AuditError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+        }
         Ok(Self {
             path,
             state: Mutex::new(JsonlState { file, chain }),
@@ -395,28 +428,57 @@ async fn recover_chain_state(path: &Path) -> Result<ChainState, AuditError> {
     Ok(state)
 }
 
+#[cfg(unix)]
+fn create_private_audit_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_audit_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// Append `line` and `fdatasync`, rolling the file length back to
+/// `orig_len` on any write or sync failure so a short write under
+/// `ENOSPC` never leaves an unterminated JSON fragment that corrupts
+/// the next `O_APPEND` entry.
+async fn append_line_atomic(file: &mut File, path: &Path, line: &[u8]) -> Result<(), AuditError> {
+    let orig_len = file
+        .metadata()
+        .await
+        .map_err(|source| AuditError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if let Err(source) = file.write_all(line).await {
+        let _ = file.set_len(orig_len).await;
+        return Err(AuditError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    if let Err(source) = file.sync_data().await {
+        let _ = file.set_len(orig_len).await;
+        return Err(AuditError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl AuditSink for JsonlFileSink {
     async fn write(&self, envelope: &AuditEnvelope) -> Result<(), AuditError> {
         let mut line = serde_json::to_vec(envelope).map_err(AuditError::Encode)?;
         line.push(b'\n');
         let mut state = self.state.lock().await;
-        state
-            .file
-            .write_all(&line)
-            .await
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        state
-            .file
-            .sync_data()
-            .await
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+        append_line_atomic(&mut state.file, &self.path, &line).await?;
         // Update chain state from the envelope we just wrote so that
         // subsequent record_signed calls chain off it.
         state.chain.next_seq = envelope.record.seq.saturating_add(1);
@@ -439,22 +501,7 @@ impl AuditSink for JsonlFileSink {
         let envelope = AuditEnvelope::sign(record, identity)?;
         let mut line = serde_json::to_vec(&envelope).map_err(AuditError::Encode)?;
         line.push(b'\n');
-        state
-            .file
-            .write_all(&line)
-            .await
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        state
-            .file
-            .sync_data()
-            .await
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+        append_line_atomic(&mut state.file, &self.path, &line).await?;
         state.chain.next_seq = envelope.record.seq.saturating_add(1);
         state.chain.last_sig_hex.clone_from(&envelope.sig_hex);
         Ok(())
@@ -505,10 +552,7 @@ mod tests {
             host_fp,
             "process-kill",
             "ep-test",
-            Action::KillProcess {
-                pid: 4242,
-                episode_id: "ep-test".into(),
-            },
+            Action::kill_process(4242, "ep-test"),
             ActionOutcome::Executed {
                 at_unix_ms: 1_700_000_000_000,
             },
@@ -594,10 +638,7 @@ mod tests {
             &id,
             "noop",
             "ep-1",
-            Action::KillProcess {
-                pid: 1,
-                episode_id: "ep-1".into(),
-            },
+            Action::kill_process(1, "ep-1"),
             ActionOutcome::suppressed("policy denied"),
         )
         .await;
@@ -629,10 +670,7 @@ mod tests {
         let id = Identity::generate();
 
         for i in 0..3 {
-            let action = Action::KillProcess {
-                pid: 100 + i,
-                episode_id: format!("ep-{i}"),
-            };
+            let action = Action::kill_process(100 + i, format!("ep-{i}"));
             record(
                 &sink,
                 &id,
@@ -678,10 +716,7 @@ mod tests {
         {
             let sink: Arc<dyn AuditSink> = Arc::new(JsonlFileSink::open(&path).await.unwrap());
             for i in 0..2 {
-                let action = Action::KillProcess {
-                    pid: 200 + i,
-                    episode_id: format!("ep-r-{i}"),
-                };
+                let action = Action::kill_process(200 + i, format!("ep-r-{i}"));
                 record(
                     &sink,
                     &id,
@@ -708,10 +743,7 @@ mod tests {
 
         {
             let sink: Arc<dyn AuditSink> = Arc::new(JsonlFileSink::open(&path).await.unwrap());
-            let action = Action::KillProcess {
-                pid: 999,
-                episode_id: "ep-after-restart".into(),
-            };
+            let action = Action::kill_process(999, "ep-after-restart");
             record(
                 &sink,
                 &id,
@@ -733,5 +765,37 @@ mod tests {
         assert_eq!(envs[2].record.seq, 2);
         assert_eq!(envs[2].record.prev_sig_hex, prev_sig_after_first_run);
         envs[2].verify(&id.verifying_key()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jsonl_sink_enforces_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("logs");
+        let path = sub.join("audit.jsonl");
+        let sink = JsonlFileSink::open(&path).await.unwrap();
+        drop(sink);
+
+        let dir_mode = std::fs::symlink_metadata(&sub)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let link = sub.join("audit-link.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            JsonlFileSink::open(&link).await.is_err(),
+            "JsonlFileSink::open must refuse symlinks"
+        );
     }
 }

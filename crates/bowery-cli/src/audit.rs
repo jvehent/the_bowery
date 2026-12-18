@@ -216,10 +216,7 @@ mod tests {
             &identity.fingerprint(),
             "process-kill",
             episode,
-            Action::KillProcess {
-                pid: 1234,
-                episode_id: episode.into(),
-            },
+            Action::kill_process(1234, episode),
             ActionOutcome::executed_now(),
         );
         rec.seq = seq;

@@ -102,6 +102,25 @@ impl ResponseEngine for BpfLsmEngine {
                 path,
                 episode_id,
             } => {
+                if (!path.is_empty()
+                    && !path.starts_with("/memfd:")
+                    && !path.starts_with("memfd:")
+                    && bowery_response::action::is_protected_exec_path(
+                        path.strip_suffix(" (deleted)").unwrap_or(path),
+                    ))
+                    || bowery_response::action::is_protected_exec_inode(*dev, *ino)
+                {
+                    warn!(
+                        episode = %episode_id,
+                        path = %path,
+                        dev,
+                        ino,
+                        "bpf-lsm: refusing to block protected critical executable inode"
+                    );
+                    return Ok(ActionOutcome::suppressed(
+                        "inode belongs to a protected critical system binary",
+                    ));
+                }
                 let mut blocker = self.blocker.lock().await;
                 // Refused rather than downgraded to a comm block. A
                 // caller that asked to block a *file* and silently got a

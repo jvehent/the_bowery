@@ -189,17 +189,31 @@ impl Rule for ExecMissingExePathRule {
     }
 
     fn check(&self, episode: &Episode) -> Option<RuleHit> {
-        if episode.root.exe_path.is_some() {
-            return None;
+        let Some(path) = episode.root.exe_path.as_deref() else {
+            return Some(RuleHit {
+                rule_id: self.id(),
+                severity: RuleSeverity::Low,
+                reason: format!(
+                    "ProcessExec for pid {} has no exe_path; downstream enrichment will be blind",
+                    episode.root.pid
+                ),
+            });
+        };
+        let path_str = path.to_string_lossy();
+        if path_str.ends_with(" (deleted)")
+            || path_str.starts_with("/memfd:")
+            || path_str.starts_with("memfd:")
+        {
+            return Some(RuleHit {
+                rule_id: self.id(),
+                severity: RuleSeverity::High,
+                reason: format!(
+                    "ProcessExec for pid {} runs from unlinked or anonymous memory-backed binary ({path_str})",
+                    episode.root.pid
+                ),
+            });
         }
-        Some(RuleHit {
-            rule_id: self.id(),
-            severity: RuleSeverity::Low,
-            reason: format!(
-                "ProcessExec for pid {} has no exe_path; downstream enrichment will be blind",
-                episode.root.pid
-            ),
-        })
+        None
     }
 }
 
@@ -391,6 +405,17 @@ mod tests {
         let r = ExecMissingExePathRule;
         let ep = make_exec(vec!["x"], Some("/usr/bin/curl"));
         assert!(r.check(&ep).is_none());
+    }
+
+    #[test]
+    fn missing_exe_path_fires_high_on_deleted_or_memfd_binary() {
+        let r = ExecMissingExePathRule;
+        for p in ["/memfd:payload (deleted)", "/tmp/dropper (deleted)"] {
+            let ep = make_exec(vec!["x"], Some(p));
+            let hit = r.check(&ep).expect("deleted/memfd binary must fire");
+            assert_eq!(hit.rule_id, "exec_missing_exe_path");
+            assert_eq!(hit.severity, RuleSeverity::High);
+        }
     }
 
     #[test]

@@ -105,10 +105,7 @@ mod tests {
     }
 
     fn kill() -> Action {
-        Action::KillProcess {
-            pid: 4242,
-            episode_id: "ep-1".into(),
-        }
+        Action::kill_process(4242, "ep-1")
     }
 
     /// The distinction the whole module exists for: an approved action
@@ -152,10 +149,7 @@ mod tests {
             "kill_process",
         ]))));
         let outcome = engine
-            .execute(&Action::KillProcess {
-                pid: me,
-                episode_id: "ep-self".into(),
-            })
+            .execute(&Action::kill_process(me, "ep-self"))
             .await
             .expect("dry run");
         assert!(matches!(outcome, ActionOutcome::WouldExecute { .. }));

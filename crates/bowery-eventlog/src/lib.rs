@@ -1,7 +1,7 @@
 //! Append-only per-agent event log — the local history behind
 //! "what happened on this host between 14:20 and 14:40?".
 //!
-//! The baseline ([`bowery_baseline`]) stores *aggregates*: how many
+//! The baseline (`bowery-baseline`) stores *aggregates*: how many
 //! times a sha has been seen, which parent spawned which child. That
 //! answers "is this normal here?" but cannot reconstruct a timeline,
 //! because the individual observations are folded away on write. This
@@ -207,18 +207,29 @@ pub struct EventLog {
 impl EventLog {
     /// Open or create an event log at `path`, creating parent
     /// directories as needed.
+    ///
+    /// Parent directories created here receive mode `0700`, and the
+    /// `SQLite` database plus its `-wal`/`-shm` sidecars are created or
+    /// tightened to mode `0600` (`O_NOFOLLOW`) so local unprivileged
+    /// users cannot read recorded `argv` secrets or poison telemetry.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            create_private_dir_all(parent).map_err(|source| Error::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
+        ensure_private_db_file(&path).map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
         let conn = Connection::open(&path)?;
-        Self::initialise(conn, path)
+        let out = Self::initialise(conn, path.clone())?;
+        tighten_sqlite_sidecars(&path);
+        Ok(out)
     }
 
     /// In-memory log, for tests.
@@ -1456,4 +1467,88 @@ mod correlation_tests {
             AccessEvidence::NotSeen
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_enforces_owner_only_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("state");
+        let db = sub.join("events.db");
+        // Simulate a world-readable file left behind by an older release.
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&db, b"").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _log = EventLog::open(&db).unwrap();
+        let mode = std::fs::symlink_metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "events.db must be tightened to 0600");
+        let wal = sub.join("events.db-wal");
+        if wal.exists() {
+            let wal_mode = std::fs::symlink_metadata(&wal)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(wal_mode, 0o600, "events.db-wal must be 0600");
+        }
+
+        let link = sub.join("events-link.db");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        assert!(
+            EventLog::open(&link).is_err(),
+            "opening EventLog through a symlink must fail closed"
+        );
+    }
 }
+
+#[cfg(unix)]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn ensure_private_db_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn ensure_private_db_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_sidecars(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let candidate = PathBuf::from(p);
+        if let Ok(md) = std::fs::symlink_metadata(&candidate)
+            && md.is_file()
+        {
+            let _ = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_sqlite_sidecars(_path: &Path) {}

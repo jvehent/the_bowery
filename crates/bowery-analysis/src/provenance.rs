@@ -117,6 +117,38 @@ pub struct PackageIndex {
 }
 
 /// Does this look like something that gets executed?
+/// Resolve symlinks placed inside root-managed system binary directories
+/// (such as Debian/Ubuntu `/etc/alternatives` links like `/usr/bin/sudo`).
+/// Symlinks in user-writable trees (`/tmp`, `/home`, etc.) are refused.
+fn trusted_system_symlink_target(path: &Path) -> Option<PathBuf> {
+    const SYSTEM_BIN_DIRS: [&str; 7] = [
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/bin/",
+        "/sbin/",
+        "/usr/libexec/",
+        "/usr/lib/",
+        "/lib/",
+    ];
+    let s = path.to_str()?;
+    if !SYSTEM_BIN_DIRS.iter().any(|d| s.starts_with(d)) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let lstat = std::fs::symlink_metadata(path).ok()?;
+        if !lstat.file_type().is_symlink() || lstat.uid() != 0 {
+            return None;
+        }
+        std::fs::canonicalize(path).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn is_executable_path(rel: &str) -> bool {
     const DIRS: [&str; 6] = [
         "bin/",
@@ -405,12 +437,25 @@ impl PackageIndex {
     /// reported as `Unknown` rather than as modified. Accusing a binary
     /// because the agent lost a race with `rm` would be its own false
     /// positive.
+    /// Resolve `update-alternatives` and distro symlinks (e.g. Ubuntu
+    /// 25.10+'s `/usr/bin/sudo -> /etc/alternatives/sudo -> /usr/lib/cargo/bin/sudo`)
+    /// ONLY when `path` itself resides in a root-managed system binary
+    /// directory — so an attacker-created `/tmp/link -> /usr/bin/curl`
+    /// is never followed or credited as packaged.
+    fn expected_md5(&self, path: &Path) -> Option<&[u8; 16]> {
+        if let Some(md5) = self.by_path.get(path) {
+            return Some(md5);
+        }
+        let canon = trusted_system_symlink_target(path)?;
+        self.by_path.get(&canon)
+    }
+
     #[must_use]
     pub fn classify(&self, path: &Path, file_md5: Option<[u8; 16]>) -> Provenance {
         if !self.available {
             return Provenance::Unknown;
         }
-        match (self.by_path.get(path), file_md5) {
+        match (self.expected_md5(path), file_md5) {
             (None, _) => Provenance::Unpackaged,
             (Some(_), None) => Provenance::Unknown,
             (Some(expected), Some(actual)) => {
@@ -434,7 +479,11 @@ impl PackageIndex {
         if !self.available {
             return None;
         }
-        self.pkg_by_path.get(path).map(String::as_str)
+        if let Some(pkg) = self.pkg_by_path.get(path) {
+            return Some(pkg.as_str());
+        }
+        let canon = trusted_system_symlink_target(path)?;
+        self.pkg_by_path.get(&canon).map(String::as_str)
     }
 
     /// Is this package installed here at all?
@@ -457,7 +506,7 @@ impl PackageIndex {
     /// Is anything installed at this path?
     #[must_use]
     pub fn has_path(&self, path: &Path) -> bool {
-        self.available && self.by_path.contains_key(path)
+        self.available && self.expected_md5(path).is_some()
     }
 
     /// The package that registers `path` as a conffile, if any.
@@ -497,7 +546,7 @@ impl PackageIndex {
     /// Has the package database changed since this index was read?
     ///
     /// Two stats, and the answer that decides whether a mismatch is
-    /// allowed to be called tampering — see [`DbStamp`].
+    /// allowed to be called tampering — see `DbStamp`.
     ///
     /// Inequality rather than "newer than": a database restored from a
     /// backup, or a clock that stepped backwards, has moved out from

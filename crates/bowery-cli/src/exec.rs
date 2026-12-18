@@ -1422,7 +1422,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     })
 }
 
-/// Push an already-signed [`AlertSilence`] to an agent, and optionally
+/// Push an already-signed [`bowery_proto::AlertSilence`] to an agent, and optionally
 /// on through the mesh.
 ///
 /// Takes the record rather than base64 because the caller just minted

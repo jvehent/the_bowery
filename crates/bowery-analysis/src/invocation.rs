@@ -18,7 +18,7 @@
 //! only worked because `dash` happened to be in the list under its own
 //! name — the same mechanism, opposite luck.
 //!
-//! # argv[0] is the other half of the answer
+//! # `argv[0]` is the other half of the answer
 //!
 //! A multi-call binary dispatches on `argv[0]`: `xtables-nft-multi` *is*
 //! `iptables`, `ip6tables` and `arptables` depending on how it was

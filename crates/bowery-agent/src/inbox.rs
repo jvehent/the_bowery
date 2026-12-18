@@ -267,7 +267,7 @@ impl AlertInbox {
     /// The model reads `argv`, paths and `comm`, every one of which an
     /// attacker writes. A prompt that talks it into "this is routine"
     /// must not be able to take a 0.95 to nothing, so the damp is
-    /// capped at the same 60% [`damp_for_recognition`] uses. A model
+    /// capped at the same 60% `damp_for_recognition` uses. A model
     /// can make a finding quieter. It cannot make one go away.
     ///
     /// `backend` names the model, and replaces the alert's own label:

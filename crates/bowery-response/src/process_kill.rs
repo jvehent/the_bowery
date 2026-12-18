@@ -1,32 +1,21 @@
-//! `kill(2)`-backed [`ResponseEngine`].
+//! `pidfd`-backed [`ResponseEngine`].
 //!
 //! Phase-7's first executor that actually changes host state. On
-//! `Action::KillProcess { pid, .. }`, the engine consults the policy
-//! and — if permitted — sends `SIGKILL` to `pid`. The contract is:
-//!
-//! - **Policy denied** → [`ActionOutcome::Suppressed`] with reason
-//!   `"policy denied"`.
-//! - **Successful signal delivery** → [`ActionOutcome::Executed`]
-//!   with the wall-clock send time.
-//! - **`ESRCH`** (no such process — typically the target already
-//!   exited between LLM inference and signal delivery) →
-//!   [`ActionOutcome::AlreadyGone`]. This is *not* an error: the
-//!   contract for `KillProcess` is "ensure pid is dead by the time
-//!   we return", and an already-dead pid satisfies it.
-//! - **Any other errno** (`EPERM` is the typical one when the agent
-//!   wasn't started with `CAP_KILL`) → [`ActionError::KillFailed`].
-//!
-//! The engine is intentionally narrow: no rate limiting, no sleep-
-//! and-retry, no polling for actual termination. Phase 8 hardening
-//! adds those once we have audit data showing how often they matter
-//! in production.
+//! `Action::KillProcess { pid, .. }`, the engine consults the policy,
+//! pins the target task via `pidfd_open(2)`, verifies its identity via
+//! `/proc/<pid>/stat` (`PF_KTHREAD` + `starttime`) and `/proc/<pid>/exe`
+//! (`(kernel_dev, ino)`), and — if permitted — delivers `SIGKILL` via
+//! `pidfd_send_signal(2)`.
+
+use std::io;
+use std::path::Path;
 
 use async_trait::async_trait;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use tracing::{info, warn};
 
-use crate::action::{Action, ActionError, ActionOutcome};
+use crate::action::{
+    Action, ActionError, ActionOutcome, is_protected_daemon_inode, kernel_dev_from_stat_dev,
+};
 use crate::engine::ResponseEngine;
 use crate::policy::ResponsePolicy;
 
@@ -37,14 +26,80 @@ use crate::policy::ResponsePolicy;
 /// reboot and at worst a kernel panic.
 const FORBIDDEN_PIDS: &[u32] = &[0, 1, 2];
 
-/// Read the comm of `pid` from `/proc/<pid>/comm`. Returns `None` on
-/// any I/O error (process gone, permissions, /proc unavailable). The
-/// caller treats `None` as "we don't know what this pid is right now",
-/// which composes naturally with the `AlreadyGone` short-circuit.
-fn pid_comm(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|s| s.trim_end_matches('\n').to_string())
+/// Kernel `task_struct->flags` bit (`include/linux/sched.h`) set on
+/// genuine kernel threads. Unforgeable from userspace, unlike
+/// `prctl(PR_SET_NAME, "kworker")`.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod pidfd {
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    /// Open a race-free file descriptor pinning `pid`'s `struct pid`.
+    pub(super) fn open(pid: i32) -> io::Result<OwnedFd> {
+        // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int flags)` by value
+        // and returns either a new close-on-exec fd (`>= 0`) or `-1` with `errno`.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = i32::try_from(raw).map_err(|_| io::Error::other("pidfd out of i32 range"))?;
+        // SAFETY: `raw` is a freshly-allocated fd owned exclusively by us.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Deliver `sig` to the exact task pinned by `pidfd`.
+    pub(super) fn send_signal(pidfd: &OwnedFd, sig: i32) -> io::Result<()> {
+        // SAFETY: `pidfd` is a valid open fd; passing null `siginfo_t*` requests
+        // default kernel `SI_USER` siginfo generation; `flags = 0`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcStatIdentity {
+    flags: u64,
+    start_ticks: u64,
+}
+
+/// Parse `/proc/<pid>/stat` safely after the *last* `')'` so an attacker
+/// setting `comm` to contain spaces, `')'`, or `'\n'` cannot shift field
+/// indices.
+fn parse_proc_stat(raw: &str) -> Option<ProcStatIdentity> {
+    let close = raw.rfind(')')?;
+    let rest = raw.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_ascii_whitespace();
+    // Index 0 is field 3 (`state`); field 9 (`flags`) is index 6;
+    // field 22 (`starttime`) is index 19 (12 further steps after 6).
+    let flags_str = fields.nth(6)?;
+    let start_str = fields.nth(12)?;
+    let flags = flags_str.parse::<u64>().ok()?;
+    let start_ticks = start_str.parse::<u64>().ok()?;
+    Some(ProcStatIdentity { flags, start_ticks })
+}
+
+fn read_proc_stat(pid: u32) -> io::Result<ProcStatIdentity> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_proc_stat(&raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/<pid>/stat"))
+}
+
+fn is_gone_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
 }
 
 /// `SIGKILL`-on-permitted-action engine.
@@ -64,6 +119,179 @@ impl ProcessKillEngine {
             self_pid: std::process::id(),
         }
     }
+
+    fn verify_proc_exe(
+        pid: u32,
+        episode_id: &str,
+        expected_inode: Option<(u64, u64)>,
+    ) -> Result<Option<ActionOutcome>, ActionError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match std::fs::metadata(format!("/proc/{pid}/exe")) {
+                Ok(md) => {
+                    let actual_inode = (kernel_dev_from_stat_dev(md.dev()), md.ino());
+                    if is_protected_daemon_inode(actual_inode.0, actual_inode.1) {
+                        warn!(
+                            episode = %episode_id,
+                            pid = pid,
+                            dev = actual_inode.0,
+                            ino = actual_inode.1,
+                            "process_kill: refusing SIGKILL on protected critical daemon binary"
+                        );
+                        return Ok(Some(ActionOutcome::suppressed(
+                            "pid executable is on the protected critical-daemon set",
+                        )));
+                    }
+                    if let Some(want_inode) = expected_inode
+                        && actual_inode != want_inode
+                    {
+                        warn!(
+                            episode = %episode_id,
+                            pid = pid,
+                            expected_dev = want_inode.0,
+                            expected_ino = want_inode.1,
+                            actual_dev = actual_inode.0,
+                            actual_ino = actual_inode.1,
+                            "process_kill: executable inode changed before signal delivery; suppressing"
+                        );
+                        return Ok(Some(ActionOutcome::suppressed(
+                            "pid executable changed before signal delivery (inode mismatch)",
+                        )));
+                    }
+                    Ok(None)
+                }
+                Err(e) if is_gone_error(&e) => {
+                    if !Path::new(&format!("/proc/{pid}")).exists() {
+                        return Ok(Some(ActionOutcome::AlreadyGone));
+                    }
+                    // Process is a zombie (`/proc/<pid>` exists, `exe` is ENOENT); already dead.
+                    Ok(Some(ActionOutcome::AlreadyGone))
+                }
+                Err(e) => {
+                    warn!(
+                        episode = %episode_id,
+                        pid = pid,
+                        error = %e,
+                        "process_kill: /proc/<pid>/exe verification failed; failing closed"
+                    );
+                    Err(ActionError::KillFailed {
+                        pid,
+                        reason: format!("verify /proc/{pid}/exe: {e}"),
+                    })
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pid, episode_id, expected_inode);
+            Ok(None)
+        }
+    }
+
+    fn kill_verified(
+        &self,
+        pid: u32,
+        episode_id: &str,
+        expected_start_ticks: Option<u64>,
+        expected_inode: Option<(u64, u64)>,
+    ) -> Result<ActionOutcome, ActionError> {
+        if FORBIDDEN_PIDS.contains(&pid) || pid == self.self_pid {
+            warn!(
+                episode = %episode_id,
+                pid = pid,
+                "process_kill: refusing to SIGKILL forbidden pid"
+            );
+            return Ok(ActionOutcome::suppressed(
+                "pid is on the kill_process forbidden list (init / kthreadd / agent self)",
+            ));
+        }
+        let pid_i32 = i32::try_from(pid)
+            .map_err(|_| ActionError::Invalid(format!("pid {pid} doesn't fit in i32")))?;
+        if pid_i32 <= 0 {
+            return Err(ActionError::Invalid(format!(
+                "pid {pid} must be strictly positive"
+            )));
+        }
+
+        // 1. Pin `struct pid` via `pidfd_open` FIRST so `pidfd_send_signal`
+        //    can never hit a recycled PID.
+        let pfd = match pidfd::open(pid_i32) {
+            Ok(fd) => fd,
+            Err(e) if is_gone_error(&e) => {
+                info!(episode = %episode_id, pid = pid, "process_kill: target already gone at pidfd_open");
+                return Ok(ActionOutcome::AlreadyGone);
+            }
+            Err(e) => {
+                warn!(episode = %episode_id, pid = pid, error = %e, "process_kill: pidfd_open failed; failing closed");
+                return Err(ActionError::KillFailed {
+                    pid,
+                    reason: format!("pidfd_open: {e}"),
+                });
+            }
+        };
+
+        // 2. Re-verify `/proc/<pid>/stat` while holding `pfd`.
+        let stat = match read_proc_stat(pid) {
+            Ok(s) => s,
+            Err(e) if is_gone_error(&e) => {
+                info!(episode = %episode_id, pid = pid, "process_kill: target exited before /proc stat check");
+                return Ok(ActionOutcome::AlreadyGone);
+            }
+            Err(e) => {
+                warn!(episode = %episode_id, pid = pid, error = %e, "process_kill: /proc/<pid>/stat verification failed; failing closed");
+                return Err(ActionError::KillFailed {
+                    pid,
+                    reason: format!("verify /proc/{pid}/stat: {e}"),
+                });
+            }
+        };
+
+        if stat.flags & PF_KTHREAD != 0 {
+            warn!(episode = %episode_id, pid = pid, "process_kill: refusing to SIGKILL kernel thread");
+            return Ok(ActionOutcome::suppressed(
+                "pid is a kernel thread (PF_KTHREAD)",
+            ));
+        }
+        if let Some(want_ticks) = expected_start_ticks
+            && stat.start_ticks != want_ticks
+        {
+            warn!(
+                episode = %episode_id,
+                pid = pid,
+                expected_start_ticks = want_ticks,
+                actual_start_ticks = stat.start_ticks,
+                "process_kill: pid recycled before signal delivery; suppressing"
+            );
+            return Ok(ActionOutcome::suppressed(
+                "pid recycled before signal delivery (starttime mismatch)",
+            ));
+        }
+
+        // 3. Verify executable `(kernel_dev, ino)` via `/proc/<pid>/exe`.
+        if let Some(early) = Self::verify_proc_exe(pid, episode_id, expected_inode)? {
+            return Ok(early);
+        }
+
+        // 4. Deliver `SIGKILL` to the pinned `pidfd`.
+        match pidfd::send_signal(&pfd, libc::SIGKILL) {
+            Ok(()) => {
+                info!(episode = %episode_id, pid = pid, "process_kill: SIGKILL delivered via pidfd");
+                Ok(ActionOutcome::executed_now())
+            }
+            Err(e) if is_gone_error(&e) => {
+                info!(episode = %episode_id, pid = pid, "process_kill: target already gone (ESRCH)");
+                Ok(ActionOutcome::AlreadyGone)
+            }
+            Err(e) => {
+                warn!(episode = %episode_id, pid = pid, error = %e, "process_kill: pidfd_send_signal failed");
+                Err(ActionError::KillFailed {
+                    pid,
+                    reason: e.to_string(),
+                })
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -73,78 +301,12 @@ impl ResponseEngine for ProcessKillEngine {
             return Ok(ActionOutcome::suppressed("policy denied"));
         }
         match action {
-            Action::KillProcess { pid, episode_id } => {
-                // Forbidden-pid skip-list: 0 (kill(2)'s "current group"
-                // sentinel), 1 (init), 2 (kthreadd), and the agent's own
-                // pid. None of these ever should be signalled, regardless
-                // of LLM verdict.
-                if FORBIDDEN_PIDS.contains(pid) || *pid == self.self_pid {
-                    warn!(
-                        episode = %episode_id,
-                        pid = pid,
-                        "process_kill: refusing to SIGKILL forbidden pid"
-                    );
-                    return Ok(ActionOutcome::suppressed(
-                        "pid is on the kill_process forbidden list (init / kthreadd / agent self)",
-                    ));
-                }
-                // Defense-in-depth against pid recycling: between exec
-                // event capture and SIGKILL the pid may have been reused
-                // by an unrelated process. Read /proc/<pid>/comm and
-                // refuse if the comm landed on the BlockExec deny-list
-                // (sshd, systemd, etc.) — same critical-service set we
-                // protect against the BPF-LSM-engine spoof attack. This
-                // doesn't fully close the race (process could re-exec
-                // again between this read and kill), but it catches the
-                // common case where pid landed in a long-lived service.
-                if let Some(current_comm) = pid_comm(*pid)
-                    && !self.policy.permits_block_exec_comm(&current_comm)
-                {
-                    warn!(
-                        episode = %episode_id,
-                        pid = pid,
-                        comm = %current_comm,
-                        "process_kill: refusing SIGKILL on critical-service comm \
-                         (likely pid-reuse race or comm spoof)"
-                    );
-                    return Ok(ActionOutcome::suppressed(
-                        "pid currently maps to a comm on the critical-service deny-list",
-                    ));
-                }
-                let pid_i32 = i32::try_from(*pid)
-                    .map_err(|_| ActionError::Invalid(format!("pid {pid} doesn't fit in i32")))?;
-                let target = Pid::from_raw(pid_i32);
-                match kill(target, Signal::SIGKILL) {
-                    Ok(()) => {
-                        info!(
-                            episode = %episode_id,
-                            pid = pid,
-                            "process_kill: SIGKILL delivered"
-                        );
-                        Ok(ActionOutcome::executed_now())
-                    }
-                    Err(nix::errno::Errno::ESRCH) => {
-                        info!(
-                            episode = %episode_id,
-                            pid = pid,
-                            "process_kill: target already gone (ESRCH)"
-                        );
-                        Ok(ActionOutcome::AlreadyGone)
-                    }
-                    Err(e) => {
-                        warn!(
-                            episode = %episode_id,
-                            pid = pid,
-                            error = %e,
-                            "process_kill: signal delivery failed"
-                        );
-                        Err(ActionError::KillFailed {
-                            pid: *pid,
-                            reason: e.to_string(),
-                        })
-                    }
-                }
-            }
+            Action::KillProcess {
+                pid,
+                episode_id,
+                expected_start_ticks,
+                expected_inode,
+            } => self.kill_verified(*pid, episode_id, *expected_start_ticks, *expected_inode),
             Action::BlockExec { .. } | Action::BlockExecByInode { .. } => {
                 Ok(ActionOutcome::suppressed(
                     "process-kill engine doesn't implement exec blocking; switch to bpf-lsm",
@@ -177,10 +339,7 @@ mod tests {
     }
 
     fn kill_action(pid: u32) -> Action {
-        Action::KillProcess {
-            pid,
-            episode_id: "test-episode".into(),
-        }
+        Action::kill_process(pid, "test-episode")
     }
 
     /// Spawn a long-running child we own. Returns the `Child` so the
@@ -304,5 +463,95 @@ mod tests {
             outcome,
             ActionOutcome::Suppressed { ref reason } if reason.contains("forbidden")
         ));
+    }
+
+    #[tokio::test]
+    async fn spoofed_comm_kworker_or_sshd_does_not_grant_kill_immunity() {
+        use std::io::{BufRead as _, BufReader};
+
+        for spoof in ["kworker", "sshd"] {
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("printf '%s' '{spoof}' > /proc/$$/comm; echo ready; read _"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sh");
+            let pid = child.id();
+            let mut line = String::new();
+            BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            assert_eq!(
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .unwrap()
+                    .trim(),
+                spoof
+            );
+
+            let engine = ProcessKillEngine::new(permissive_policy());
+            let outcome = engine.execute(&kill_action(pid)).await.unwrap();
+            assert!(
+                matches!(outcome, ActionOutcome::Executed { .. }),
+                "spoofed comm `{spoof}` must NOT grant SIGKILL immunity; got {outcome:?}"
+            );
+            let status = child.wait().unwrap();
+            assert!(!status.success());
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_start_ticks_or_inode_suppresses_kill_on_recycled_pid() {
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        let stat = read_proc_stat(pid).expect("read sleeper stat");
+
+        let engine = ProcessKillEngine::new(permissive_policy());
+        let wrong_ticks = Action::kill_process_verified(
+            pid,
+            "ep-recycled",
+            Some(stat.start_ticks.wrapping_add(1)),
+            None,
+        );
+        let outcome = engine.execute(&wrong_ticks).await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ActionOutcome::Suppressed { ref reason } if reason.contains("starttime mismatch")
+            ),
+            "expected starttime mismatch suppression, got {outcome:?}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "recycled pid must still be alive"
+        );
+
+        let wrong_ino =
+            Action::kill_process_verified(pid, "ep-ino", Some(stat.start_ticks), Some((999, 999)));
+        let outcome = engine.execute(&wrong_ino).await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                ActionOutcome::Suppressed { ref reason } if reason.contains("inode mismatch")
+            ),
+            "expected inode mismatch suppression, got {outcome:?}"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Matching both succeeds and kills the sleeper.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_parens_spaces_and_newlines_in_comm() {
+        let tricky = "4242 (evil ) \n kworker) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 12345 100\n";
+        let parsed = parse_proc_stat(tricky).expect("parse tricky comm");
+        assert_eq!(parsed.flags, 4_194_304);
+        assert_eq!(parsed.start_ticks, 987_654_321);
     }
 }

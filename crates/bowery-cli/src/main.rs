@@ -195,6 +195,38 @@ enum Command {
     /// network, so they work from an air-gapped key holder.
     #[command(subcommand)]
     Trust(TrustCommand),
+
+    /// Manage split-key honeytoken seeds (offline Honeychecker master seed
+    /// and per-host scoped seed derivation).
+    #[command(subcommand)]
+    Honeytokens(HoneytokensCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum HoneytokensCommand {
+    /// Generate a 256-bit `0600` organization master seed (`org_master_seed`)
+    /// on the operator's workstation. Never copy this master seed onto
+    /// monitored hosts; derive per-host seeds with `derive-host-seed` instead.
+    InitMaster {
+        /// Output path for the `0600` master seed file.
+        #[arg(long, default_value = "~/.bowery/honeytoken-master.seed")]
+        out: PathBuf,
+    },
+    /// Derive a host-scoped `0600` `honeytoken.seed` for a specific agent
+    /// fingerprint (`HMAC-SHA256(org_master_seed, "bowery/ht-host/v1\0" || fp)`).
+    DeriveHostSeed {
+        /// Path to the `0600` organization master seed.
+        #[arg(long, default_value = "~/.bowery/honeytoken-master.seed")]
+        master: PathBuf,
+        /// 64-char hex agent fingerprint (from `bowery key fingerprint` or
+        /// `bowery peers list`).
+        #[arg(long)]
+        agent_fp: String,
+        /// Write the `0600` host seed file here (ready to `scp` to
+        /// `/var/lib/bowery/honeytoken.seed` on that host).
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -807,6 +839,39 @@ impl Cli {
             }
             Command::Tables => {
                 print!("{}", bowery_cli::catalog::render());
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Honeytokens(HoneytokensCommand::InitMaster { out }) => {
+                let path = notify::expand_tilde(&out);
+                if path.exists() {
+                    anyhow::bail!(
+                        "master seed already exists at {}; refusing to overwrite",
+                        path.display()
+                    );
+                }
+                let _ = bowery_honeytokens::OrgMasterSeed::load_or_generate(&path)
+                    .with_context(|| format!("creating master seed at {}", path.display()))?;
+                println!("wrote 0600 org master seed to {}", path.display());
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Honeytokens(HoneytokensCommand::DeriveHostSeed {
+                master,
+                agent_fp,
+                out,
+            }) => {
+                let master_path = notify::expand_tilde(&master);
+                let out_path = notify::expand_tilde(&out);
+                let org = bowery_honeytokens::OrgMasterSeed::load_file(&master_path)
+                    .with_context(|| format!("loading master seed {}", master_path.display()))?;
+                let mut fp_bytes = [0u8; 32];
+                hex::decode_to_slice(agent_fp.trim(), &mut fp_bytes)
+                    .with_context(|| format!("invalid 64-char hex --agent-fp `{agent_fp}`"))?;
+                let fp = bowery_crypto::Fingerprint::from_bytes(fp_bytes);
+                let host_seed = org.derive_host_seed(&fp);
+                host_seed
+                    .write_private_file(&out_path)
+                    .with_context(|| format!("writing host seed {}", out_path.display()))?;
+                println!("derived 0600 host seed for {fp} -> {}", out_path.display());
                 Ok(ExitCode::SUCCESS)
             }
             Command::Hunts { sql, set } => hunts_cmd(sql.as_deref(), &set),

@@ -38,25 +38,60 @@ use crate::action::Action;
 /// policy file. The defaults cover the most catastrophic cases.
 const DEFAULT_BLOCK_EXEC_DENY_LIST: &[&str] = &[
     // Login / remote access — losing these means no recovery path.
+    // OpenSSH ≥ 9.8 splits privileges into sshd-session / sshd-auth.
     "sshd",
+    "sshd-session",
+    "sshd-auth",
     "login",
+    "agetty",
     "su",
     "sudo",
-    // PID-1 / supervisor.
+    "polkitd",
+    // Shells — blocking /bin/sh or /bin/bash breaks PAM, systemd generators,
+    // package scripts, and operator recovery shells.
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    // PID-1 / supervisor / IPC / scheduled recovery.
+    // systemd ≥ 255 spawns every service unit via systemd-executor / (sd-executor).
     "init",
     "systemd",
+    "systemd-executor",
+    "(sd-executor)",
     "systemd-journald",
     "systemd-logind",
     "systemd-udevd",
     "systemd-networkd",
     "systemd-resolved",
     "openrc-init",
+    "dbus-daemon",
+    "dbus-broker",
+    "cron",
+    "crond",
     // Kernel threads (defense-in-depth; LSM hook normally won't fire).
     "kthreadd",
     "kworker",
     // The agent itself — never block its own restarts.
     "bowery-agent",
+    "bowery",
 ];
+
+/// Canonicalize a `comm` string using the exact 15-byte + trailing-whitespace
+/// stripping semantics of the BPF-LSM `normalise_comm` helper.
+fn canonical_comm_bytes(comm: &str) -> &[u8] {
+    let bytes = comm.as_bytes();
+    let nul_or_cap = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(15);
+    let mut len = nul_or_cap;
+    while len > 0 && matches!(bytes[len - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        len -= 1;
+    }
+    &bytes[..len]
+}
 
 /// Operator-controlled gate for autonomous actions.
 ///
@@ -81,7 +116,7 @@ pub struct ResponsePolicy {
     pub disabled: bool,
 
     /// Additional `comm` strings to add to the `BlockExec` deny-list.
-    /// Operator entries are unioned with [`DEFAULT_BLOCK_EXEC_DENY_LIST`];
+    /// Operator entries are unioned with `DEFAULT_BLOCK_EXEC_DENY_LIST`;
     /// neither list is overridable. Defense against
     /// `prctl(PR_SET_NAME, "sshd")`-style spoofing where an attacker
     /// renames their process to coerce the agent into blocking a
@@ -187,10 +222,21 @@ impl ResponsePolicy {
     /// defends against. Engines should call this in addition to
     /// `permits("block_exec")`.
     pub fn permits_block_exec_comm(&self, comm: &str) -> bool {
-        if DEFAULT_BLOCK_EXEC_DENY_LIST.contains(&comm) {
+        let target = canonical_comm_bytes(comm);
+        if target.is_empty() {
             return false;
         }
-        if self.block_exec_deny_list.iter().any(|c| c == comm) {
+        if DEFAULT_BLOCK_EXEC_DENY_LIST
+            .iter()
+            .any(|c| canonical_comm_bytes(c) == target)
+        {
+            return false;
+        }
+        if self
+            .block_exec_deny_list
+            .iter()
+            .any(|c| canonical_comm_bytes(c) == target)
+        {
             return false;
         }
         true
@@ -352,5 +398,43 @@ nonsense_field = true
             matches!(err, PolicyLoadError::Parse { .. }),
             "expected Parse error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn deny_list_blocks_openssh_split_systemd_executor_shells_and_whitespace_spoofs() {
+        let p = ResponsePolicy {
+            allowed_actions: vec!["block_exec".into()],
+            disabled: false,
+            block_exec_deny_list: vec!["custom-svc".into()],
+            require_corroboration: Vec::new(),
+        };
+        for critical in [
+            "sshd-session",
+            "sshd-auth",
+            "systemd-executor",
+            "(sd-executor)",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "dbus-daemon",
+            "dbus-broker",
+            "polkitd",
+            "cron",
+            "crond",
+            "agetty",
+        ] {
+            assert!(
+                !p.permits_block_exec_comm(critical),
+                "{critical} must be denied by default"
+            );
+        }
+        // Trailing-whitespace & 15-byte-truncation spoofs matching BPF normalise_comm:
+        assert!(!p.permits_block_exec_comm("sshd "));
+        assert!(!p.permits_block_exec_comm("sshd\t\n"));
+        assert!(!p.permits_block_exec_comm("sshd           x"));
+        assert!(!p.permits_block_exec_comm("custom-svc "));
+        assert!(!p.permits_block_exec_comm(""));
+        assert!(!p.permits_block_exec_comm("   \t\n"));
     }
 }

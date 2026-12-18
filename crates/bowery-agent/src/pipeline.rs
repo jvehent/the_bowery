@@ -21,7 +21,7 @@
 //! types happened to differ; two `Arc<...>` of different inner types in
 //! the wrong order would have compiled.
 //!
-//! [`PipelineContext`] holds it once. Adding a detection is now a field
+//! `PipelineContext` holds it once. Adding a detection is now a field
 //! and a use, not a transcription exercise.
 
 use std::sync::Arc;
@@ -91,6 +91,7 @@ pub(crate) struct PipelineContext {
     pub procs: Arc<ProcTable>,
     pub mass_writes: Option<Arc<MassWriteTracker>>,
     pub beacons: Option<Arc<bowery_analysis::BeaconTracker>>,
+    pub honeytokens: Option<Arc<crate::honeytokens::HoneytokenManager>>,
 }
 
 impl std::fmt::Debug for PipelineContext {
@@ -141,7 +142,34 @@ pub(crate) fn spawn(
     })
 }
 
-async fn process_event(ctx: &PipelineContext, event: Event) {
+async fn process_event(ctx: &PipelineContext, mut event: Event) {
+    // Mandatory DLP scrubbing + inode path resolution BEFORE persisting to
+    // `EventLog` so `bowery_events` never stores raw/encoded honeytoken secrets
+    // and `lsm/file_open` hits record the real decoy filesystem path.
+    let mut exec_token_hits: Vec<bowery_honeytokens::TokenHit> = Vec::new();
+    let mut matched_ht_open: Option<crate::honeytokens::MatchedLureOpen> = None;
+
+    if let Some(ht) = ctx.honeytokens.as_ref() {
+        match &mut event {
+            Event::ProcessExec(exec) if !ht.is_self_process(exec.pid) => {
+                let (scrubbed, hits) = ht.screener().scan_and_redact_args(&exec.args);
+                if !hits.is_empty() {
+                    exec.args = scrubbed;
+                    exec_token_hits = hits;
+                }
+            }
+            Event::FileOpen(open) => {
+                matched_ht_open = ht.match_file_open(open);
+                if let Some(((dev, ino), _)) = open.honeytoken_inode()
+                    && let Some(resolved) = ht.resolve_inode_path(dev, ino)
+                {
+                    open.path = resolved;
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Record first, analyse second. Every event goes to the log
     // regardless of whether anything downstream scores it — the whole
     // value of a history is that it contains the things nobody thought
@@ -187,7 +215,7 @@ async fn process_event(ctx: &PipelineContext, event: Event) {
     // above and carry no scoring path yet.
     match event {
         Event::ProcessExec(exec) => {
-            process_exec(ctx, exec).await;
+            process_exec(ctx, exec, exec_token_hits).await;
         }
         Event::FileChange(change) => {
             process_file_change(ctx, change).await;
@@ -198,7 +226,7 @@ async fn process_event(ctx: &PipelineContext, event: Event) {
             process_network_connect(ctx, &conn).await;
         }
         Event::FileOpen(open) => {
-            process_file_open(ctx, &open).await;
+            process_file_open(ctx, &open, matched_ht_open).await;
         }
         // Both are recorded above and have no analyzer path. A fork is
         // attribution for something that execs later, not an
@@ -668,7 +696,16 @@ async fn hash_and_classify(
 }
 
 #[allow(clippy::too_many_lines)] // one linear scoring path
-async fn process_file_open(ctx: &PipelineContext, open: &bowery_events::FileOpen) {
+async fn process_file_open(
+    ctx: &PipelineContext,
+    open: &bowery_events::FileOpen,
+    matched_ht: Option<crate::honeytokens::MatchedLureOpen>,
+) {
+    if let (Some(ht), Some(matched)) = (ctx.honeytokens.as_ref(), matched_ht) {
+        process_honeytoken_file_open(ctx, ht, open, matched).await;
+        return;
+    }
+
     let path = open.path.display().to_string();
 
     // Mass writes are scored before rule matching, because a ransomware
@@ -925,6 +962,7 @@ async fn process_file_open(ctx: &PipelineContext, open: &bowery_events::FileOpen
     // Overload beyond that is the queue's job: `submit` sheds and says
     // why, the same as for execs.
     if appended.stored() && housekeeping.is_none() && severity >= ctx.llm_threshold {
+        let (open_start_ticks, open_proc_inode) = enrich::pid_start_ticks_and_inode(open.pid);
         let mut llm_ctx = bowery_llm::AnalysisContext::new(bowery_analysis::Verdict {
             episode_id: episode_id.clone(),
             suspicion: severity,
@@ -941,6 +979,9 @@ async fn process_file_open(ctx: &PipelineContext, open: &bowery_events::FileOpen
         })
         .with_exe_pid(open.pid)
         .with_exe_comm(open.comm.clone())
+        .with_exe_start_ticks(open_start_ticks)
+        .with_exe_proc_inode(open_proc_inode)
+        .with_exe_file_inode(open_proc_inode)
         .with_subject(path.clone())
         .refining_in_place();
         if let Some(exe) = exe.as_ref() {
@@ -1073,11 +1114,217 @@ fn exec_context(exec: &ProcessExec) -> Vec<bowery_proto::Attribute> {
     ctx
 }
 
+/// Handle a read or write-tamper `FileOpen` against a deployed honeytoken lure.
+///
+/// Zero `PackagedIntact` or `reader_is_sanctioned` exemptions apply here: any
+/// non-agent process (`/usr/bin/cat`, `/usr/bin/base64`, `/usr/bin/python3`,
+/// `/usr/bin/rg`, MCP server, shell) touching a decoy is a `1.0` finding.
+#[allow(clippy::too_many_lines)]
+async fn process_honeytoken_file_open(
+    ctx: &PipelineContext,
+    ht: &Arc<crate::honeytokens::HoneytokenManager>,
+    open: &bowery_events::FileOpen,
+    matched: crate::honeytokens::MatchedLureOpen,
+) {
+    let (open_start_ticks, open_proc_inode) = enrich::pid_start_ticks_and_inode(open.pid);
+    let (rule_id, is_read, kernel_denied) = match matched.kind {
+        crate::honeytokens::LureOpenKind::Read { kernel_denied } => (
+            bowery_analysis::honeytokens::FILE_READ_RULE_ID,
+            true,
+            kernel_denied,
+        ),
+        crate::honeytokens::LureOpenKind::WriteTamper => {
+            (bowery_analysis::honeytokens::TAMPERED_RULE_ID, false, false)
+        }
+    };
+
+    let path_str = matched.path.display().to_string();
+    let episode_id = format!(
+        "ht-{}-{}-{}-{}",
+        rule_id,
+        matched.lure_id,
+        open.pid,
+        current_unix_ms()
+    );
+
+    // Execute fast-path containment immediately when `poison-and-kill` or
+    // `deny-and-kill` is configured (no-op in default `poison-and-alert`).
+    let containment = ht
+        .enforce_containment(open.pid, open_start_ticks, open_proc_inode, &episode_id)
+        .await;
+
+    let exe = enrich::pid_exe_path(open.pid)
+        .or_else(|| ctx.procs.exe_at(open.pid, open.ts))
+        .or_else(|| {
+            ctx.procs
+                .forked_from(open.pid, open.ts)
+                .and_then(|parent| ctx.procs.exe_at(parent, open.ts))
+        });
+    let exe_sha = match exe.clone() {
+        Some(p) => tokio::task::spawn_blocking(move || enrich::sha256_file(&p).ok())
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let exe_str = exe.as_ref().map(|p| p.display().to_string());
+
+    if let (Some(log), Some(exe_s)) = (ctx.eventlog_store.as_ref(), exe_str.as_deref()) {
+        let _ = log.record_file_access(open.pid, &open.comm, exe_s, &path_str, is_read, open.ts);
+    }
+
+    let folded = match ctx.suppressor.observe(
+        rule_id,
+        &path_str,
+        exe_str.as_deref(),
+        std::time::Instant::now(),
+    ) {
+        bowery_analysis::SuppressDecision::Suppress => return,
+        bowery_analysis::SuppressDecision::Report { folded } => folded,
+    };
+    let folded_note = bowery_analysis::suppress::folded_note(folded, ctx.suppress_window);
+
+    if is_read {
+        ht.record_hit_and_maybe_rotate(
+            &matched.lure_id,
+            if kernel_denied {
+                "file-read-denied"
+            } else {
+                "file-read"
+            },
+        );
+    } else if let Err(e) = ht.heal_tampered_lure(&matched.lure_id) {
+        warn!(lure_id = %matched.lure_id, error = %e, "healing write-tampered honeytoken failed");
+    }
+
+    let attr = crate::honeytokens::attribute_actor(open.pid, &open.comm, exe_str.as_deref());
+    let mut context = file_open_context_scrubbed(open, exe_str.as_deref(), Some(ht));
+    context.push(bowery_proto::Attribute::new(
+        "lure_id",
+        matched.lure_id.clone(),
+    ));
+    context.push(bowery_proto::Attribute::new(
+        "lure_template",
+        matched.template.as_str(),
+    ));
+    context.push(bowery_proto::Attribute::new(
+        "lure_epoch",
+        matched.epoch.to_string(),
+    ));
+    context.push(bowery_proto::Attribute::new(
+        "token_blind_hash",
+        matched.token_blind_hash.clone(),
+    ));
+    context.push(bowery_proto::Attribute::new(
+        "actor_class",
+        attr.actor_class,
+    ));
+    if let Some(ref h) = attr.harness_match {
+        context.push(bowery_proto::Attribute::new("actor_harness", h.clone()));
+    }
+    if let Some(ref cg) = attr.cgroup {
+        context.push(bowery_proto::Attribute::new("cgroup", cg.clone()));
+    }
+    context.push(bowery_proto::Attribute::new(
+        "response_mode",
+        ht.response_mode().as_str(),
+    ));
+    context.push(bowery_proto::Attribute::new(
+        "kernel_read_denied",
+        kernel_denied.to_string(),
+    ));
+
+    let actor_label = exe_str.as_deref().unwrap_or(if open.comm.is_empty() {
+        "an unnamed process"
+    } else {
+        open.comm.as_str()
+    });
+    let action_note = match &containment {
+        crate::honeytokens::ContainmentOutcome::AlertOnly => {
+            "response=poison-and-alert (decoy read allowed to poison transcript; process not killed)"
+        }
+        crate::honeytokens::ContainmentOutcome::KillAttempted(o) => {
+            if matches!(o, bowery_response::ActionOutcome::Executed { .. }) {
+                "response=kill (offending process terminated via pidfd SIGKILL)"
+            } else {
+                "response=kill (termination attempted; see bowery_audit)"
+            }
+        }
+    };
+    let denial_note = if kernel_denied {
+        " (kernel lsm/file_open denied open with -EACCES)"
+    } else {
+        ""
+    };
+    let rationale = if is_read {
+        format!(
+            "honeytoken decoy `{}` ({path_str}, template={}, gen-{}) was opened for read by \
+             {actor_label} (pid {}, class={}{}) — zero production processes are authorised to \
+             read decoy credentials ({action_note}){denial_note}{folded_note}",
+            matched.lure_id,
+            matched.template.as_str(),
+            matched.epoch,
+            open.pid,
+            attr.actor_class,
+            attr.harness_match
+                .as_deref()
+                .map(|h| format!(", harness={h}"))
+                .unwrap_or_default(),
+        )
+    } else {
+        format!(
+            "honeytoken decoy `{}` ({path_str}, gen-{}) was opened with write intent by \
+             {actor_label} (pid {}, class={}) — decoy immediately self-healed to the next \
+             generation ({action_note}){folded_note}",
+            matched.lure_id, matched.epoch, open.pid, attr.actor_class
+        )
+    };
+
+    ctx.detections.record(rule_id);
+    warn!(
+        rule = rule_id,
+        lure_id = %matched.lure_id,
+        path = %path_str,
+        pid = open.pid,
+        actor_class = attr.actor_class,
+        "honeytoken file tripwire hit"
+    );
+
+    let alert = crate::alert_builder::AlertBuilder::new(
+        ctx.originator_fp,
+        &ctx.backend_label,
+        rule_id,
+        episode_id.clone(),
+        1.0,
+        rationale,
+    )
+    .subject(path_str)
+    .exe_sha256_hex(exe_sha.as_ref().map(sha_to_hex).unwrap_or_default())
+    .context(context)
+    .build();
+
+    let appended = ctx.inbox.append(alert);
+    if appended.stored() {
+        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+            episode_id,
+            suspicion: 1.0,
+        });
+    }
+}
+
 /// Context for a file-watch alert: who touched it, and what else they
 /// had open at the time.
 fn file_open_context(
     open: &bowery_events::FileOpen,
     exe: Option<&str>,
+) -> Vec<bowery_proto::Attribute> {
+    file_open_context_scrubbed(open, exe, None)
+}
+
+fn file_open_context_scrubbed(
+    open: &bowery_events::FileOpen,
+    exe: Option<&str>,
+    ht: Option<&Arc<crate::honeytokens::HoneytokenManager>>,
 ) -> Vec<bowery_proto::Attribute> {
     use bowery_proto::Attribute;
 
@@ -1095,7 +1342,12 @@ fn file_open_context(
     if let Some(cmdline) = bowery_events::enrich::pid_cmdline(open.pid)
         && !cmdline.is_empty()
     {
-        ctx.push(Attribute::new("cmdline", cmdline.join(" ")));
+        let joined = cmdline.join(" ");
+        let clean = match ht {
+            Some(mgr) => mgr.screener().scan_and_redact(&joined).0,
+            None => joined,
+        };
+        ctx.push(Attribute::new("cmdline", clean));
     }
     let chain = bowery_events::enrich::pid_ancestry(open.pid, 6);
     if !chain.is_empty() {
@@ -1126,7 +1378,68 @@ fn file_open_context(
 /// The file is hashed after the change so the operator sees what it became;
 /// a deleted (or unreadable) file yields an empty hash rather than dropping
 /// the alert — "it's gone" is exactly what you want to hear about.
+fn handle_honeytoken_file_change(
+    ctx: &PipelineContext,
+    ht: &Arc<crate::honeytokens::HoneytokenManager>,
+    change: &bowery_events::FileChange,
+    lure_id: String,
+    intact: bool,
+) {
+    if intact {
+        debug!(
+            lure_id = %lure_id,
+            path = %change.path.display(),
+            "ignoring inotify event matching intact honeytoken state"
+        );
+        return;
+    }
+    let op = crate::monitor::file_op_label(change.op);
+    let heal_note = match ht.heal_tampered_lure(&lure_id) {
+        Ok(new_epoch) => format!("self-healed immediately to gen-{new_epoch}"),
+        Err(e) => {
+            warn!(lure_id = %lure_id, error = %e, "honeytoken self-heal failed");
+            format!("self-heal failed: {e}")
+        }
+    };
+    let rule_id = bowery_analysis::honeytokens::TAMPERED_RULE_ID;
+    ctx.detections.record(rule_id);
+    let episode_id = format!("ht-tamper-{lure_id}-{}", current_unix_ms());
+    let alert = crate::alert_builder::AlertBuilder::new(
+        ctx.originator_fp,
+        &ctx.backend_label,
+        rule_id,
+        episode_id.clone(),
+        1.0,
+        format!(
+            "honeytoken decoy `{lure_id}` ({}) was {op} outside agent rotation ({heal_note})",
+            change.path.display()
+        ),
+    )
+    .subject(change.path.display().to_string())
+    .context(vec![
+        bowery_proto::Attribute::new("lure_id", lure_id),
+        bowery_proto::Attribute::new("file_op", op),
+        bowery_proto::Attribute::new("response_mode", ht.response_mode().as_str()),
+    ])
+    .build();
+    warn!(rule = rule_id, path = %change.path.display(), op, "honeytoken tampered");
+    let appended = ctx.inbox.append(alert);
+    if appended.stored() {
+        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+            episode_id,
+            suspicion: 1.0,
+        });
+    }
+}
+
 async fn process_file_change(ctx: &PipelineContext, change: bowery_events::FileChange) {
+    if let Some(ht) = ctx.honeytokens.as_ref()
+        && let Some((lure_id, intact)) = ht.check_lure_integrity(&change.path)
+    {
+        handle_honeytoken_file_change(ctx, ht, &change, lure_id, intact);
+        return;
+    }
+
     // The watcher only emits changes that already matched a rule, but
     // re-resolve here so the alert can name it (and so a future producer
     // can't inject unmatched paths).
@@ -1220,20 +1533,50 @@ fn fold_finding(
 }
 
 #[allow(clippy::too_many_lines)] // one linear scoring path
-async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
-    let Some(exe_path) = exec.exe_path.clone() else {
-        debug!(
-            pid = exec.pid,
-            "exec event missing exe_path; skipping ctx.baseline"
-        );
-        return;
+async fn process_exec(
+    ctx: &PipelineContext,
+    exec: ProcessExec,
+    token_hits: Vec<bowery_honeytokens::TokenHit>,
+) {
+    // Pin `starttime` and `/proc/<pid>/exe` inode while the process is
+    // most likely still alive, and hash via `/proc/<pid>/exe` when
+    // `exe_path` is absent, `(deleted)`, or `memfd:`. Crucially, do NOT
+    // return early when `exe_path` or SHA-256 is unavailable — an
+    // attacker running via `memfd_create` + `fexecve` or unlinking a
+    // short-lived dropper must still traverse rule, privilege,
+    // discovery, defense-tampering, lineage, LLM, and alert scoring.
+    let (exe_start_ticks, exe_proc_inode) = enrich::pid_start_ticks_and_inode(exec.pid);
+    let episode = Episode::from_exec(exec.clone());
+
+    // Fast-path honeytoken containment BEFORE blocking SHA-256 disk reads so
+    // `poison-and-kill` / `deny-and-kill` terminates `curl` / exfil commands
+    // before network I/O completes.
+    let ht_containment = if !token_hits.is_empty()
+        && let Some(ht) = ctx.honeytokens.as_ref()
+    {
+        Some(
+            ht.enforce_containment(exec.pid, exe_start_ticks, exe_proc_inode, &episode.id)
+                .await,
+        )
+    } else {
+        None
     };
 
-    let sha = match tokio::task::spawn_blocking(move || enrich::sha256_file(&exe_path)).await {
-        Ok(Ok(sha)) => sha,
+    let exec_pid = exec.pid;
+    let exe_path_for_hash = exec.exe_path.clone();
+    let (sha_opt, exe_file_inode) = match tokio::task::spawn_blocking(move || {
+        enrich::sha256_for_exec(exec_pid, exe_path_for_hash.as_deref())
+    })
+    .await
+    {
+        Ok(Ok((sha, ino))) => (Some(sha), ino),
         Ok(Err(e)) => {
-            debug!(pid = exec.pid, error = %e, "exe sha256 failed");
-            return;
+            debug!(
+                pid = exec.pid,
+                error = %e,
+                "exe sha256 unavailable; continuing rule analysis without baseline rarity"
+            );
+            (None, None)
         }
         Err(e) => {
             warn!(pid = exec.pid, error = %e, "sha256 task panicked");
@@ -1244,11 +1587,11 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
     // Phase 3 ordering: build the episode and analyze BEFORE upserting,
     // so the ctx.baseline scorer sees the prior history (count = 0 for a
     // first-time exec, not 1).
-    let episode = Episode::from_exec(exec.clone());
     let analyzer_for_call = ctx.analyzer.clone();
     let episode_for_call = episode.clone();
-    let verdict = match tokio::task::spawn_blocking(move || {
-        analyzer_for_call.analyze(&episode_for_call, &sha)
+    let verdict = match tokio::task::spawn_blocking(move || match sha_opt {
+        Some(ref sha) => analyzer_for_call.analyze(&episode_for_call, sha),
+        None => analyzer_for_call.analyze_without_hash(&episode_for_call),
     })
     .await
     {
@@ -1280,7 +1623,9 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
     // lookup.
     let mut verdict = verdict;
     let mut exec_provenance = bowery_analysis::provenance::Provenance::Unknown;
-    if let Some(exe) = exec.exe_path.clone() {
+    if let (Some(exe), Some(sha)) = (exec.exe_path.clone(), sha_opt)
+        && !enrich::is_deleted_or_memfd_path(&exe)
+    {
         let index = ctx.packages.clone();
         if let Ok(provenance) =
             tokio::task::spawn_blocking(move || index.classify(&exe, &sha)).await
@@ -1301,6 +1646,80 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
             verdict.score.reason = format!("{} ({why})", verdict.score.reason);
         }
     }
+    // Honeytoken DFA hit on `argv` (raw, 3-offset base64, or hex). Folded
+    // *after* `provenance::adjust_score` so packaged `/usr/bin/curl` or
+    // `/usr/bin/python3` is never damped below `1.0`, and *before* lower-ranked
+    // findings so `leading_rule_id` names the honeytoken rule.
+    if let (Some(ht), Some(lead_hit)) = (ctx.honeytokens.as_ref(), token_hits.first()) {
+        let is_peer_replay = token_hits
+            .iter()
+            .any(|h| h.lifecycle == bowery_honeytokens::TokenLifecycle::PeerHost);
+        let rule_id = if is_peer_replay {
+            bowery_analysis::honeytokens::FLEET_REPLAY_RULE_ID
+        } else {
+            bowery_analysis::honeytokens::TOKEN_USED_IN_EXEC_RULE_ID
+        };
+
+        let mut rotated_ids = std::collections::HashSet::new();
+        for hit in &token_hits {
+            if hit.host_fp == ctx.originator_fp && rotated_ids.insert(hit.lure_id.clone()) {
+                ht.record_hit_and_maybe_rotate(&hit.lure_id, "used-in-exec");
+            }
+        }
+
+        let action_note = match ht_containment.as_ref() {
+            Some(crate::honeytokens::ContainmentOutcome::KillAttempted(
+                bowery_response::ActionOutcome::Executed { .. },
+            )) => "response=kill (process terminated via pidfd SIGKILL)",
+            Some(crate::honeytokens::ContainmentOutcome::KillAttempted(_)) => {
+                "response=kill (termination attempted; see bowery_audit)"
+            }
+            _ => "response=poison-and-alert (token scrubbed from logs; process not killed)",
+        };
+        let why = if is_peer_replay {
+            format!(
+                "command line carried peer host {}'s honeytoken `{}` (gen-{}, encoding={}, \
+                 surface={:?}) — cross-host decoy replay indicates lateral credential theft \
+                 ({action_note})",
+                lead_hit.host_short,
+                lead_hit.lure_id,
+                lead_hit.epoch,
+                lead_hit.encoding.as_str(),
+                lead_hit.surface
+            )
+        } else {
+            format!(
+                "command line carried honeytoken `{}` (gen-{}, lifecycle={}, encoding={}, \
+                 surface={:?}) — active decoy credential use or exfiltration ({action_note})",
+                lead_hit.lure_id,
+                lead_hit.epoch,
+                lead_hit.lifecycle.as_str(),
+                lead_hit.encoding.as_str(),
+                lead_hit.surface
+            )
+        };
+        warn!(
+            rule = rule_id,
+            pid = exec.pid,
+            lure_id = %lead_hit.lure_id,
+            encoding = lead_hit.encoding.as_str(),
+            lifecycle = lead_hit.lifecycle.as_str(),
+            "honeytoken matched in ProcessExec.args"
+        );
+        // Prepend as leading rule hit at 1.0 so `leading_rule_id` reports it.
+        verdict.suspicion = 1.0;
+        verdict.score.reason = format!("{} | {why}", verdict.score.reason);
+        verdict.rule_hits.insert(
+            0,
+            bowery_analysis::RuleHit {
+                rule_id,
+                severity: bowery_analysis::RuleSeverity::High,
+                reason: why,
+            },
+        );
+        ctx.detections.record(rule_id);
+    }
+
     // Set-id: a setuid-root binary is how an unprivileged process
     // becomes root. The distribution ships a short, known list of them;
     // one that arrived any other way is a foothold made permanent.
@@ -1461,15 +1880,23 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
     // sensor has carried all along and nothing scored — `iptables` and
     // `nft` were only ever counted as reconnaissance, so a bare
     // `iptables -F` needed four other recon commands to be noticed.
+    let child_label = exec
+        .exe_path
+        .as_ref()
+        .map(|p| {
+            let s = p.display().to_string();
+            s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+        })
+        .or_else(|| (!exec.comm.is_empty()).then(|| exec.comm.clone()));
+
     if ctx.detection.defense_tampering
-        && let Some(exe) = exec.exe_path.as_ref()
-        && let Some(hit) =
-            bowery_analysis::defense::classify(&exe.display().to_string(), &exec.args)
+        && let Some(ref child_exe) = child_label
+        && let Some(hit) = bowery_analysis::defense::classify(child_exe, &exec.args)
     {
         warn!(
             rule = hit.rule_id,
             pid = exec.pid,
-            exe = %exe.display(),
+            exe = %child_exe,
             "a host defence was switched off"
         );
         fold_finding(ctx, &mut verdict, hit.rule_id, hit.severity(), hit.why);
@@ -1485,9 +1912,9 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
     // unmodified binary and would otherwise be damped to 15% precisely
     // when nginx started it.
     if !exec.parent_comm.is_empty()
-        && let Some(child) = exec.exe_path.as_ref().map(|p| p.display().to_string())
+        && let Some(ref child) = child_label
         && let Some(hit) =
-            bowery_analysis::lineage::classify_exec(&exec.parent_comm, &child, &exec.args)
+            bowery_analysis::lineage::classify_exec(&exec.parent_comm, child, &exec.args)
     {
         warn!(
             rule = hit.rule_id,
@@ -1506,76 +1933,87 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
     }
     let verdict = verdict;
 
-    let baseline_for_write = ctx.baseline.clone();
-    let outcome =
-        match tokio::task::spawn_blocking(move || baseline_for_write.upsert_binary(&sha)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(e)) => {
-                warn!(pid = exec.pid, error = %e, "ctx.baseline upsert failed");
-                return;
-            }
-            Err(e) => {
-                warn!(pid = exec.pid, error = %e, "ctx.baseline task panicked");
-                return;
-            }
-        };
+    if let Some(sha) = sha_opt {
+        let baseline_for_write = ctx.baseline.clone();
+        let outcome =
+            match tokio::task::spawn_blocking(move || baseline_for_write.upsert_binary(&sha)).await
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(e)) => {
+                    warn!(pid = exec.pid, error = %e, "ctx.baseline upsert failed");
+                    return;
+                }
+                Err(e) => {
+                    warn!(pid = exec.pid, error = %e, "ctx.baseline task panicked");
+                    return;
+                }
+            };
 
-    // Record what this hash *was*.
-    //
-    // Gating this on `Inserted` was wrong, and wrong in the way that
-    // does not show up in a test: on a host whose baseline already held
-    // 366 hashes, exactly one of them ever got described, because every
-    // other exec is an `Updated`. The descriptor table would stay empty
-    // on precisely the long-lived hosts it exists to serve.
-    //
-    // So it runs for any hash not described recently, with a TTL'd set
-    // keeping it to once per hash per half hour rather than once per
-    // exec. The TTL is deliberate rather than a permanent "done" flag:
-    // the package index loads asynchronously, so an early write can
-    // legitimately not know the package, and expiry is what lets a
-    // later exec fill it in.
-    //
-    // Failure is logged and swallowed. This is enrichment for the mesh;
-    // an exec that could not be described must still be scored and
-    // alerted on, and a monitor that stops working because an
-    // enrichment write failed is the failure this codebase keeps
-    // finding.
-    if ctx
-        .described
-        .check_and_record("descriptor", &sha_to_hex(&sha))
-    {
-        let descriptor = describe_binary(&exec, ctx);
-        let baseline = ctx.baseline.clone();
-        if let Ok(Err(e)) =
-            tokio::task::spawn_blocking(move || baseline.record_descriptor(&sha, &descriptor)).await
+        if ctx
+            .described
+            .check_and_record("descriptor", &sha_to_hex(&sha))
         {
-            debug!(pid = exec.pid, error = %e, "binary descriptor write failed");
+            let descriptor = describe_binary(&exec, ctx);
+            let baseline = ctx.baseline.clone();
+            if let Ok(Err(e)) =
+                tokio::task::spawn_blocking(move || baseline.record_descriptor(&sha, &descriptor))
+                    .await
+            {
+                debug!(pid = exec.pid, error = %e, "binary descriptor write failed");
+            }
         }
+
+        let _ = ctx
+            .events_tx
+            .send(AgentEvent::BinaryRecorded { sha, outcome });
     }
 
-    let _ = ctx
-        .events_tx
-        .send(AgentEvent::BinaryRecorded { sha, outcome });
-
-    // Build the LLM context once. Both paths (direct LLM submission
-    // below, and the whisper-mediated submission performed by
-    // whisper_qa_task) consume the same shape; whisper_qa_task
-    // additionally injects neighborhood sightings into `ctx.extra`
-    // before submitting.
-    // Sampled once, here, while the process is most likely still alive.
-    // Both the alert and the LLM-refined alert reuse it rather than
-    // re-reading /proc: by the time inference returns the process is
-    // usually gone, and a second sample would report "already exited"
-    // for something that was running when it mattered.
-    let context = exec_context(&exec);
+    let mut context = exec_context(&exec);
+    if let (Some(ht), Some(lead_hit)) = (ctx.honeytokens.as_ref(), token_hits.first()) {
+        let exe_s = exec.exe_path.as_ref().map(|p| p.display().to_string());
+        let attr = crate::honeytokens::attribute_actor(exec.pid, &exec.comm, exe_s.as_deref());
+        context.push(bowery_proto::Attribute::new(
+            "lure_id",
+            lead_hit.lure_id.clone(),
+        ));
+        context.push(bowery_proto::Attribute::new(
+            "token_encoding",
+            lead_hit.encoding.as_str(),
+        ));
+        context.push(bowery_proto::Attribute::new(
+            "token_lifecycle",
+            lead_hit.lifecycle.as_str(),
+        ));
+        context.push(bowery_proto::Attribute::new(
+            "token_epoch",
+            lead_hit.epoch.to_string(),
+        ));
+        context.push(bowery_proto::Attribute::new(
+            "token_blind_hash",
+            lead_hit.blind_hash_hex.clone(),
+        ));
+        context.push(bowery_proto::Attribute::new(
+            "actor_class",
+            attr.actor_class,
+        ));
+        if let Some(ref h) = attr.harness_match {
+            context.push(bowery_proto::Attribute::new("actor_harness", h.clone()));
+        }
+        context.push(bowery_proto::Attribute::new(
+            "response_mode",
+            ht.response_mode().as_str(),
+        ));
+    }
 
     let mut llm_ctx = AnalysisContext::new(verdict.clone())
-        .with_exe_sha256(&sha)
         .with_exe_pid(exec.pid)
-        .with_exe_comm(exec.comm.clone());
-    // The same context the alert carries, so the model sees the command
-    // line and ancestry too — that is most of what a human would use to
-    // judge this, and it was previously invisible to the LLM as well.
+        .with_exe_comm(exec.comm.clone())
+        .with_exe_start_ticks(exe_start_ticks)
+        .with_exe_proc_inode(exe_proc_inode)
+        .with_exe_file_inode(exe_file_inode.or(exe_proc_inode));
+    if let Some(sha) = sha_opt.as_ref() {
+        llm_ctx = llm_ctx.with_exe_sha256(sha);
+    }
     for a in &context {
         llm_ctx.extra.push((a.key.clone(), a.value.clone()));
     }
@@ -1586,11 +2024,11 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
         llm_ctx = llm_ctx.with_args(exec.args.clone());
     }
 
-    // Phase 4 + 5 routing: when the whisper threshold is met, defer
-    // the LLM submission to whisper_qa_task so the LLM sees peer
-    // sightings. Otherwise (LLM threshold met but whisper threshold
-    // not), submit directly with no neighborhood context.
-    let going_through_whisper = verdict.suspicion >= ctx.whisper_threshold;
+    // Phase 4 + 5 routing: when the whisper threshold is met AND we have
+    // a SHA-256 to ask peers about, defer the LLM submission to
+    // whisper_qa_task so the LLM sees peer sightings. Otherwise submit
+    // directly with no neighborhood context.
+    let going_through_whisper = sha_opt.is_some() && verdict.suspicion >= ctx.whisper_threshold;
     if !going_through_whisper && verdict.suspicion >= ctx.llm_threshold {
         let episode_id = verdict.episode_id.clone();
         if let Err(reason) = ctx.llm_submitter.submit(llm_ctx.clone()) {
@@ -1601,7 +2039,7 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
         }
     }
 
-    if going_through_whisper
+    if let (true, Some(sha)) = (going_through_whisper, sha_opt)
         && let Err(e) = ctx
             .whisper_qa_tx
             .send(WhisperQaTrigger {
@@ -1614,10 +2052,6 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
         debug!(error = %e, "whisper Q&A trigger channel closed");
     }
 
-    // Phase 6: append an Alert to the operator ctx.inbox if the verdict
-    // crosses the alert threshold. We use the *pre-verdict's*
-    // suspicion + rule rationale here; a later phase can re-emit a
-    // refined alert when the LLM's verdict comes back.
     if verdict.suspicion >= ctx.alert_threshold {
         let rationale = leading_rule_message(&verdict)
             .unwrap_or_else(|| "pre-filter score above threshold".to_string());
@@ -1632,10 +2066,9 @@ async fn process_exec(ctx: &PipelineContext, exec: ProcessExec) {
         .subject(
             exec.exe_path
                 .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+                .map_or_else(|| exec.comm.clone(), |p| p.display().to_string()),
         )
-        .exe_sha256_hex(sha_to_hex(&sha))
+        .exe_sha256_hex(sha_opt.as_ref().map(sha_to_hex).unwrap_or_default())
         .context(context.clone())
         .build();
         let episode_id = alert.episode_id.clone();

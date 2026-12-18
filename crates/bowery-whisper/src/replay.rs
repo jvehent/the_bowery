@@ -17,7 +17,7 @@ const WINDOW_BITS: u64 = 128;
 /// Per-sender replay state.
 ///
 /// The map has no cap of its own, and does not need one: an entry is
-/// created only after [`crate::envelope`] has verified a recipient-bound
+/// created only after [`crate::Verifier`] has verified a recipient-bound
 /// Ed25519 signature, and the QUIC handshake that carried it already
 /// refused any peer whose fingerprint is not pinned
 /// ([`crate::tls::PinnedCertVerifier`]). So the key space is the pinned

@@ -1443,6 +1443,110 @@ impl BoweryTable for BoweryEventLogStatusTable {
     }
 }
 
+// ---------------------------------------------------------------------------
+// bowery_honeytokens — deployed honeytoken lures (blinded; zero raw secrets).
+// ---------------------------------------------------------------------------
+
+/// `bowery_honeytokens` — one row per deployed honeytoken lure on this host.
+///
+/// Exposes lure placement, current rotation epoch, domain-separated blinded
+/// token hash (`token_blind_hash`), active containment posture
+/// (`response_mode`), whether `lsm/file_open` is attached (`kernel_lsm`),
+/// optional local canary listener address (`canary_addr`), rotation schedule,
+/// and cumulative hit telemetry — with **zero** raw secret values so fleet
+/// fan-out queries never disclose active decoys.
+#[derive(Debug)]
+pub struct BoweryHoneytokensTable {
+    manager: Option<Arc<crate::honeytokens::HoneytokenManager>>,
+    baseline: Arc<Baseline>,
+}
+
+impl BoweryHoneytokensTable {
+    #[must_use]
+    pub fn new(
+        manager: Option<Arc<crate::honeytokens::HoneytokenManager>>,
+        baseline: Arc<Baseline>,
+    ) -> Self {
+        Self { manager, baseline }
+    }
+}
+
+impl BoweryTable for BoweryHoneytokensTable {
+    fn name(&self) -> &'static str {
+        "bowery_honeytokens"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_honeytokens (
+                lure_id               TEXT,
+                template              TEXT,
+                path                  TEXT,
+                epoch                 INTEGER,
+                token_blind_hash      TEXT,
+                response_mode         TEXT,
+                kernel_lsm            INTEGER,
+                canary_addr           TEXT,
+                rotated_unix_ms       INTEGER,
+                next_rotation_unix_ms INTEGER,
+                hits                  INTEGER,
+                last_hit_unix_ms      INTEGER,
+                status                TEXT
+            );",
+        )?;
+
+        let mut stmt = conn.prepare(
+            "INSERT INTO bowery_honeytokens (
+                lure_id, template, path, epoch, token_blind_hash, response_mode,
+                kernel_lsm, canary_addr, rotated_unix_ms, next_rotation_unix_ms,
+                hits, last_hit_unix_ms, status
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+
+        if let Some(ref mgr) = self.manager {
+            for row in mgr.snapshot_rows() {
+                stmt.execute(params![
+                    row.lure_id,
+                    row.template,
+                    row.path,
+                    i64::try_from(row.epoch).unwrap_or(i64::MAX),
+                    row.token_blind_hash,
+                    row.response_mode,
+                    i64::from(row.kernel_lsm),
+                    row.canary_addr,
+                    i64::try_from(row.rotated_unix_ms).unwrap_or(i64::MAX),
+                    i64::try_from(row.next_rotation_unix_ms).unwrap_or(i64::MAX),
+                    i64::try_from(row.hits).unwrap_or(i64::MAX),
+                    row.last_hit_unix_ms
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    row.status,
+                ])?;
+            }
+        } else if let Ok(persisted) = self.baseline.snapshot_honeytoken_lures() {
+            for rec in persisted {
+                stmt.execute(params![
+                    rec.lure_id,
+                    rec.template,
+                    rec.path,
+                    i64::try_from(rec.epoch).unwrap_or(i64::MAX),
+                    rec.primary_blind_hash,
+                    "disabled",
+                    0i64,
+                    "",
+                    i64::try_from(rec.rotated_unix_ms).unwrap_or(i64::MAX),
+                    i64::try_from(rec.next_rotation_unix_ms).unwrap_or(i64::MAX),
+                    i64::try_from(rec.hits).unwrap_or(i64::MAX),
+                    rec.last_hit_unix_ms
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    "disabled",
+                ])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod corroboration_status_tests {
     use super::*;

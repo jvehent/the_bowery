@@ -151,13 +151,16 @@ mod tests {
         let raw = r#"{
             "suspicion": 0.85,
             "rationale": "Unsigned binary in /tmp invoked bash -i",
-            "suggested_actions": ["alert", "kill_process"],
+            "suggested_actions": ["block_exec_by_inode", "kill_process"],
             "whisper_query": "have peers seen this hash?"
         }"#;
         let v = parse_verdict(raw, "test").unwrap();
         assert_eq!(v.suspicion, 0.85);
         assert!(v.rationale.contains("Unsigned"));
-        assert_eq!(v.suggested_actions, vec!["alert", "kill_process"]);
+        assert_eq!(
+            v.suggested_actions,
+            vec!["block_exec_by_inode", "kill_process"]
+        );
         assert_eq!(v.whisper_query, "have peers seen this hash?");
         assert_eq!(v.backend, "test");
     }
@@ -192,12 +195,12 @@ mod tests {
         let raw = r#"{
             "suspicion": 0.9,
             "rationale": "x",
-            "suggested_actions": ["alert", "isolate_host", "kill_process", "page_oncall"],
+            "suggested_actions": ["block_exec", "isolate_host", "kill_process", "page_oncall"],
             "whisper_query": ""
         }"#;
         let v = parse_verdict(raw, "test").unwrap();
         // Only known ids survive; sorted + deduped.
-        assert_eq!(v.suggested_actions, vec!["alert", "kill_process"]);
+        assert_eq!(v.suggested_actions, vec!["block_exec", "kill_process"]);
     }
 
     #[test]
@@ -205,11 +208,25 @@ mod tests {
         let raw = r#"{
             "suspicion": 0.9,
             "rationale": "x",
-            "suggested_actions": ["alert", "alert", "alert"],
+            "suggested_actions": ["block_exec", "block_exec", "block_exec"],
             "whisper_query": ""
         }"#;
         let v = parse_verdict(raw, "test").unwrap();
-        assert_eq!(v.suggested_actions, vec!["alert"]);
+        assert_eq!(v.suggested_actions, vec!["block_exec"]);
+    }
+
+    #[test]
+    fn every_known_response_action_survives_parse_verdict() {
+        let list = serde_json::to_string(bowery_response::Action::known_ids()).unwrap();
+        let raw =
+            format!(r#"{{"suspicion": 0.95, "rationale": "x", "suggested_actions": {list}}}"#);
+        let v = parse_verdict(&raw, "test").unwrap();
+        for id in bowery_response::Action::known_ids() {
+            assert!(
+                v.suggested_actions.iter().any(|a| a == id),
+                "Action::known_ids() entry `{id}` was stripped by parse_verdict"
+            );
+        }
     }
 
     #[test]

@@ -93,10 +93,7 @@ mod tests {
     use super::*;
 
     fn kill_action() -> Action {
-        Action::KillProcess {
-            pid: 4242,
-            episode_id: "ep-1".into(),
-        }
+        Action::kill_process(4242, "ep-1")
     }
 
     #[tokio::test]

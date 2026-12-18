@@ -36,12 +36,13 @@
 //! a `NotFound` error and the agent falls back to
 //! `bowery_events::source::NoopEventSource`.
 
+use std::collections::HashMap as StdHashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aya::Ebpf;
@@ -51,8 +52,8 @@ use aya::maps::{Array as AyaArray, HashMap as AyaHashMap, MapData};
 use aya::programs::{Lsm, TracePoint};
 use aya::{Btf, BtfError};
 use bowery_events::source::{
-    DEFAULT_CHANNEL_CAPACITY, EventSource, PROBE_CONNECT, PROBE_EXEC, PROBE_EXIT, PROBE_FILE,
-    PROBE_FORK, PROBE_MODULE, PROBE_NAMES, PROBE_PTRACE, ProbeHealth,
+    DEFAULT_CHANNEL_CAPACITY, EventSource, HoneytokenWatchSink, PROBE_CONNECT, PROBE_EXEC,
+    PROBE_EXIT, PROBE_FILE, PROBE_FORK, PROBE_MODULE, PROBE_NAMES, PROBE_PTRACE, ProbeHealth,
 };
 use bowery_events::{
     Event, FileOpen, NetDirection, NetFamily, NetworkConnect, ProcessExec, ProcessExit, enrich,
@@ -85,6 +86,14 @@ struct RawExitEvent {
 
 /// Mirrors `bowery_ebpf::FILE_PATH_LEN`.
 const FILE_PATH_LEN: usize = 256;
+/// Mirrors `bowery_ebpf::HONEYTOKEN_BASENAME_LEN`.
+const HONEYTOKEN_BASENAME_LEN: usize = 64;
+const ACCESS_SENSITIVE_READ: u8 = 1;
+const ACCESS_HONEYTOKEN_READ: u8 = 2;
+const ACCESS_HONEYTOKEN_INODE_READ: u8 = 3;
+const ACCESS_HONEYTOKEN_INODE_DENIED: u8 = 4;
+const HT_MODE_OBSERVE: u8 = 1;
+const HT_MODE_DENY: u8 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -149,7 +158,164 @@ pub enum LoaderError {
     Btf(#[from] BtfError),
 }
 
-/// Event source backed by The Bowery's three Phase-2 tracepoints.
+/// Shared kernel watch bridge for `HONEYTOKEN_INODES` (`lsm/file_open`) and
+/// `HONEYTOKEN_BASENAMES` (`sys_enter_openat`).
+///
+/// Buffers registrations made before the async BPF loader finishes attaching
+/// probes, flushes them into the live BPF maps on attach, and forwards
+/// subsequent rotation updates immediately.
+pub struct HoneytokenBpfWatch {
+    inner: Mutex<HoneytokenWatchState>,
+    lsm_attached: AtomicBool,
+}
+
+struct HoneytokenWatchState {
+    desired_inodes: StdHashMap<[u64; 2], u8>,
+    desired_basenames: StdHashMap<[u8; HONEYTOKEN_BASENAME_LEN], usize>,
+    inodes_map: Option<AyaHashMap<MapData, [u64; 2], u8>>,
+    basenames_map: Option<AyaHashMap<MapData, [u8; HONEYTOKEN_BASENAME_LEN], u8>>,
+}
+
+impl std::fmt::Debug for HoneytokenBpfWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoneytokenBpfWatch")
+            .field("lsm_attached", &self.lsm_attached.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HoneytokenBpfWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HoneytokenBpfWatch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HoneytokenWatchState {
+                desired_inodes: StdHashMap::new(),
+                desired_basenames: StdHashMap::new(),
+                inodes_map: None,
+                basenames_map: None,
+            }),
+            lsm_attached: AtomicBool::new(false),
+        }
+    }
+
+    fn bind_kernel_maps(
+        &self,
+        mut inodes_map: Option<AyaHashMap<MapData, [u64; 2], u8>>,
+        mut basenames_map: Option<AyaHashMap<MapData, [u8; HONEYTOKEN_BASENAME_LEN], u8>>,
+        lsm_attached: bool,
+    ) {
+        self.lsm_attached.store(lsm_attached, Ordering::Relaxed);
+        let mut guard = self.inner.lock().expect("honeytoken watch mutex poisoned");
+        if let Some(ref mut map) = inodes_map {
+            for (&key, &mode) in &guard.desired_inodes {
+                if let Err(e) = map.insert(key, mode, 0) {
+                    warn!(error = %e, "HONEYTOKEN_INODES initial flush failed");
+                }
+            }
+        }
+        if let Some(ref mut map) = basenames_map {
+            for (&key, &count) in &guard.desired_basenames {
+                if count > 0
+                    && let Err(e) = map.insert(key, 1u8, 0)
+                {
+                    warn!(error = %e, "HONEYTOKEN_BASENAMES initial flush failed");
+                }
+            }
+        }
+        guard.inodes_map = inodes_map;
+        guard.basenames_map = basenames_map;
+    }
+}
+
+fn basename_key(basename: &str) -> Option<[u8; HONEYTOKEN_BASENAME_LEN]> {
+    let bytes = basename.as_bytes();
+    if bytes.is_empty() || bytes.len() >= HONEYTOKEN_BASENAME_LEN || bytes.contains(&0) {
+        return None;
+    }
+    let mut key = [0u8; HONEYTOKEN_BASENAME_LEN];
+    key[..bytes.len()].copy_from_slice(bytes);
+    Some(key)
+}
+
+impl HoneytokenWatchSink for HoneytokenBpfWatch {
+    fn watch_inode(&self, kernel_dev: u64, ino: u64, deny_open: bool) {
+        let key = [kernel_dev, ino];
+        let mode = if deny_open {
+            HT_MODE_DENY
+        } else {
+            HT_MODE_OBSERVE
+        };
+        let mut guard = self.inner.lock().expect("honeytoken watch mutex poisoned");
+        guard.desired_inodes.insert(key, mode);
+        if let Some(ref mut map) = guard.inodes_map
+            && let Err(e) = map.insert(key, mode, 0)
+        {
+            warn!(dev = kernel_dev, ino, error = %e, "HONEYTOKEN_INODES insert failed");
+        }
+    }
+
+    fn unwatch_inode(&self, kernel_dev: u64, ino: u64) {
+        let key = [kernel_dev, ino];
+        let mut guard = self.inner.lock().expect("honeytoken watch mutex poisoned");
+        guard.desired_inodes.remove(&key);
+        if let Some(ref mut map) = guard.inodes_map {
+            let _ = map.remove(&key);
+        }
+    }
+
+    fn watch_basename(&self, basename: &str) {
+        let Some(key) = basename_key(basename) else {
+            warn!(
+                basename,
+                "honeytoken basename empty or >= 64 bytes; skipping kernel basename map"
+            );
+            return;
+        };
+        let mut guard = self.inner.lock().expect("honeytoken watch mutex poisoned");
+        let count = guard.desired_basenames.entry(key).or_insert(0);
+        *count += 1;
+        if *count == 1
+            && let Some(ref mut map) = guard.basenames_map
+            && let Err(e) = map.insert(key, 1u8, 0)
+        {
+            warn!(basename, error = %e, "HONEYTOKEN_BASENAMES insert failed");
+        }
+    }
+
+    fn unwatch_basename(&self, basename: &str) {
+        let Some(key) = basename_key(basename) else {
+            return;
+        };
+        let mut guard = self.inner.lock().expect("honeytoken watch mutex poisoned");
+        let remove_from_kernel = if let Some(count) = guard.desired_basenames.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.desired_basenames.remove(&key);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove_from_kernel && let Some(ref mut map) = guard.basenames_map {
+            let _ = map.remove(&key);
+        }
+    }
+
+    fn supports_kernel_read_denial(&self) -> bool {
+        self.lsm_attached.load(Ordering::Relaxed)
+    }
+}
+
+/// Event source backed by The Bowery's Phase-2 tracepoints and optional
+/// `lsm/file_open` honeytoken hook.
 #[derive(Debug)]
 pub struct BpfEventSource {
     obj_path: PathBuf,
@@ -157,6 +323,7 @@ pub struct BpfEventSource {
     /// [`EventSource::health`]. Created before `start` so a caller can
     /// hold it across the `Box<Self>` consumption.
     health: Arc<ProbeHealth>,
+    honeytoken_watch: Arc<HoneytokenBpfWatch>,
 }
 
 impl BpfEventSource {
@@ -177,6 +344,7 @@ impl BpfEventSource {
         Ok(Self {
             obj_path: path,
             health: Arc::new(ProbeHealth::new()),
+            honeytoken_watch: Arc::new(HoneytokenBpfWatch::new()),
         })
     }
 
@@ -218,6 +386,12 @@ impl BpfEventSource {
     #[must_use]
     pub fn health(&self) -> Arc<ProbeHealth> {
         self.health.clone()
+    }
+
+    /// Kernel honeytoken map handle. Clone it before `start` consumes the source.
+    #[must_use]
+    pub fn honeytoken_watch_handle(&self) -> Arc<HoneytokenBpfWatch> {
+        self.honeytoken_watch.clone()
     }
 }
 
@@ -270,9 +444,10 @@ impl EventSource for BpfEventSource {
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
         let obj_path = self.obj_path;
         let health = self.health;
+        let honeytoken_watch = self.honeytoken_watch;
 
         tokio::spawn(async move {
-            let result = run(&obj_path, tx, health.clone()).await;
+            let result = run(&obj_path, tx, health.clone(), honeytoken_watch).await;
             // A source that exits is exactly as blind as one that never
             // started, and until now it said so only in a log line that
             // nobody reads at 03:00. Record it where the watchdog and
@@ -291,6 +466,10 @@ impl EventSource for BpfEventSource {
     fn health(&self) -> Option<Arc<ProbeHealth>> {
         Some(self.health.clone())
     }
+
+    fn honeytoken_watch(&self) -> Option<Arc<dyn HoneytokenWatchSink>> {
+        Some(self.honeytoken_watch.clone())
+    }
 }
 
 #[allow(clippy::too_many_lines)] // one linear bring-up sequence
@@ -298,6 +477,7 @@ async fn run(
     obj_path: &Path,
     tx: mpsc::Sender<Event>,
     health: Arc<ProbeHealth>,
+    honeytoken_watch: Arc<HoneytokenBpfWatch>,
 ) -> Result<(), LoaderError> {
     info!(path = %obj_path.display(), "loading BPF object");
     // aya can panic on malformed BTF in some 0.13 paths. catch_unwind
@@ -476,12 +656,33 @@ async fn run(
         ),
     }
 
+    // Populate our own TGID before arming honeytoken sensors so agent
+    // rotation/self-heal opens never self-deny or flood FILE_EVENTS.
+    if let Some(map) = ebpf.map_mut("HONEYTOKEN_AGENT_PID")
+        && let Ok(mut arr) = AyaArray::<&mut MapData, u32>::try_from(map)
+    {
+        let _ = arr.set(0, std::process::id(), 0);
+    }
+
+    let honeytoken_lsm_probe = try_attach_honeytoken_lsm(&mut ebpf);
+    if honeytoken_lsm_probe {
+        health.mark_attached(PROBE_FILE);
+    }
+
+    let ht_inodes_map = ebpf
+        .take_map("HONEYTOKEN_INODES")
+        .and_then(|m| AyaHashMap::<MapData, [u64; 2], u8>::try_from(m).ok());
+    let ht_basenames_map = ebpf
+        .take_map("HONEYTOKEN_BASENAMES")
+        .and_then(|m| AyaHashMap::<MapData, [u8; HONEYTOKEN_BASENAME_LEN], u8>::try_from(m).ok());
+    honeytoken_watch.bind_kernel_maps(ht_inodes_map, ht_basenames_map, honeytoken_lsm_probe);
+
     let exec_ring = take_ring(&mut ebpf, "EVENTS")?;
     let exit_ring = take_ring(&mut ebpf, "EXIT_EVENTS")?;
     let connect_ring = take_ring(&mut ebpf, "CONNECT_EVENTS")?;
     // Absent on an object built before the file probe existed, which
     // must still load: an agent has to survive its own rollout.
-    let file_ring = if file_probe {
+    let file_ring = if file_probe || honeytoken_lsm_probe {
         take_ring(&mut ebpf, "FILE_EVENTS")
             .map_err(|e| warn!(error = %e, "FILE_EVENTS ring unavailable"))
             .ok()
@@ -896,6 +1097,77 @@ fn parse_field_offset(format: &str, field: &str) -> Option<usize> {
     })
 }
 
+/// Best-effort attach of `lsm/file_open` (`honeytoken_file_open`).
+///
+/// Succeeds on BTF + BPF-LSM kernels when `CAP_MAC_ADMIN` is present, giving
+/// unforgeable `(kernel_dev, ino)` matching and optional `-EACCES` denial.
+/// Silently degrades on non-BTF `RPi5` kernels or `CAP_MAC_ADMIN`-free units,
+/// where `HONEYTOKEN_BASENAMES` in `sys_enter_openat` provides read detection.
+fn try_attach_honeytoken_lsm(ebpf: &mut Ebpf) -> bool {
+    if ebpf.program("honeytoken_file_open").is_none() {
+        return false;
+    }
+    if let Err(e) = arm_exec_offsets_map(ebpf) {
+        debug!(
+            error = %e,
+            "kernel BTF offsets unavailable for lsm/file_open; relying on HONEYTOKEN_BASENAMES"
+        );
+        return false;
+    }
+    let Ok(btf) = Btf::from_sys_fs() else {
+        debug!("sysfs BTF unavailable for lsm/file_open; relying on HONEYTOKEN_BASENAMES");
+        return false;
+    };
+    let Some(prog) = ebpf.program_mut("honeytoken_file_open") else {
+        return false;
+    };
+    let Ok(program): Result<&mut Lsm, _> = prog.try_into() else {
+        return false;
+    };
+    if let Err(e) = program.load("file_open", &btf) {
+        debug!(
+            error = %e,
+            "lsm/file_open load declined (BPF-LSM inactive or missing CAP_MAC_ADMIN); relying on HONEYTOKEN_BASENAMES"
+        );
+        return false;
+    }
+    if let Err(e) = program.attach() {
+        debug!(
+            error = %e,
+            "lsm/file_open attach declined; relying on HONEYTOKEN_BASENAMES"
+        );
+        return false;
+    }
+    info!("attached lsm/file_open honeytoken sensor");
+    true
+}
+
+fn arm_exec_offsets_map(ebpf: &mut Ebpf) -> Result<crate::btf::ExecInodeOffsets, LoaderError> {
+    let kbtf = crate::btf::Btf::from_running_kernel()
+        .map_err(|e| LoaderError::Aya(format!("kernel BTF: {e}")))?;
+    let off = crate::btf::ExecInodeOffsets::resolve(&kbtf)
+        .map_err(|e| LoaderError::Aya(format!("resolving exec-inode offsets: {e}")))?;
+
+    let map = ebpf
+        .map_mut("EXEC_OFFSETS")
+        .ok_or_else(|| LoaderError::Aya("EXEC_OFFSETS map not found".into()))?;
+    let mut arr: AyaArray<&mut MapData, u32> =
+        AyaArray::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))?;
+    for (idx, val) in [
+        (OFF_BINPRM_FILE, off.binprm_file),
+        (OFF_FILE_INODE, off.file_inode),
+        (OFF_INODE_INO, off.inode_ino),
+        (OFF_INODE_SB, off.inode_sb),
+        (OFF_SB_DEV, off.sb_dev),
+    ] {
+        arr.set(idx, val, 0)
+            .map_err(|e| LoaderError::Aya(format!("EXEC_OFFSETS[{idx}]: {e}")))?;
+    }
+    arr.set(OFF_ARMED, OFF_ARMED_MAGIC, 0)
+        .map_err(|e| LoaderError::Aya(format!("EXEC_OFFSETS arming word: {e}")))?;
+    Ok(off)
+}
+
 fn attach_tp(
     ebpf: &mut Ebpf,
     program_name: &str,
@@ -936,8 +1208,15 @@ fn take_ring(ebpf: &mut Ebpf, name: &str) -> Result<RingBuf<MapData>, LoaderErro
 /// Drain a single ring buffer, calling `parse` on each record. Records
 /// with the wrong byte length, or that `parse` declines to translate
 /// (e.g. unknown address family), are dropped with a debug log.
+#[allow(unsafe_code)]
+fn register_ring_fd(ring: RingBuf<MapData>) -> io::Result<AsyncFd<RingBuf<MapData>>> {
+    // SAFETY: `RingBuf<MapData>` owns a valid open epoll fd for its entire
+    // lifetime and `as_raw_fd()` stably returns that fd until `AsyncFd` drops.
+    unsafe { AsyncFd::register(ring) }.map_err(io::Error::from)
+}
+
 async fn drain_ring<F>(
-    mut ring: RingBuf<MapData>,
+    ring: RingBuf<MapData>,
     tx: mpsc::Sender<Event>,
     parse: F,
     probe: usize,
@@ -947,9 +1226,9 @@ where
     F: Fn(&[u8]) -> Option<Event>,
 {
     let name = PROBE_NAMES.get(probe).copied().unwrap_or("?");
-    let async_fd = AsyncFd::new(ring.as_raw_fd())?;
+    let mut async_fd = register_ring_fd(ring)?;
     loop {
-        let mut guard = match async_fd.readable().await {
+        let mut guard = match async_fd.readable_mut().await {
             Ok(g) => g,
             Err(e) => {
                 error!(ring = name, error = %e, "ringbuf poll failed");
@@ -958,7 +1237,7 @@ where
         };
 
         // Drain everything the kernel has produced since the last wake.
-        while let Some(item) = ring.next() {
+        while let Some(item) = guard.get_inner_mut().next() {
             let bytes: &[u8] = &item;
             let parsed = parse(bytes);
             drop(item); // release the ring slot before any user-space work
@@ -1137,6 +1416,26 @@ fn parse_file(bytes: &[u8]) -> Option<Event> {
     // SAFETY: size-checked above; RawFileEvent is repr(C) POD.
     let raw: RawFileEvent = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<RawFileEvent>()) };
 
+    if raw.access == ACCESS_HONEYTOKEN_INODE_READ || raw.access == ACCESS_HONEYTOKEN_INODE_DENIED {
+        let mut dev_b = [0u8; 8];
+        let mut ino_b = [0u8; 8];
+        dev_b.copy_from_slice(&raw.path[0..8]);
+        ino_b.copy_from_slice(&raw.path[8..16]);
+        let dev = u64::from_ne_bytes(dev_b);
+        let ino = u64::from_ne_bytes(ino_b);
+        if dev == 0 && ino == 0 {
+            return None;
+        }
+        return Some(Event::FileOpen(FileOpen::from_honeytoken_inode(
+            raw.pid,
+            comm_to_string(&raw.comm),
+            dev,
+            ino,
+            raw.access == ACCESS_HONEYTOKEN_INODE_DENIED,
+            std::time::SystemTime::now(),
+        )));
+    }
+
     let path = cstr_to_string(&raw.path);
     if path.is_empty() {
         return None;
@@ -1147,8 +1446,7 @@ fn parse_file(bytes: &[u8]) -> Option<Event> {
         path: PathBuf::from(path),
         flags: raw.flags,
         truncated: raw.truncated != 0,
-        // 1 == ACCESS_SENSITIVE_READ in the BPF program.
-        sensitive_read: raw.access == 1,
+        sensitive_read: raw.access == ACCESS_SENSITIVE_READ || raw.access == ACCESS_HONEYTOKEN_READ,
         ts: std::time::SystemTime::now(),
     }))
 }
@@ -1404,31 +1702,7 @@ impl BpfBlocker {
     /// before the magic that tells the hook to trust them, so a partial
     /// write can only ever leave the hook disarmed.
     fn arm_inode_matching(&mut self) -> Result<crate::btf::ExecInodeOffsets, LoaderError> {
-        let kbtf = crate::btf::Btf::from_running_kernel()
-            .map_err(|e| LoaderError::Aya(format!("kernel BTF: {e}")))?;
-        let off = crate::btf::ExecInodeOffsets::resolve(&kbtf)
-            .map_err(|e| LoaderError::Aya(format!("resolving exec-inode offsets: {e}")))?;
-
-        let map = self
-            .ebpf
-            .map_mut("EXEC_OFFSETS")
-            .ok_or_else(|| LoaderError::Aya("EXEC_OFFSETS map not found".into()))?;
-        let mut arr: AyaArray<&mut MapData, u32> =
-            AyaArray::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))?;
-        for (idx, val) in [
-            (OFF_BINPRM_FILE, off.binprm_file),
-            (OFF_FILE_INODE, off.file_inode),
-            (OFF_INODE_INO, off.inode_ino),
-            (OFF_INODE_SB, off.inode_sb),
-            (OFF_SB_DEV, off.sb_dev),
-        ] {
-            arr.set(idx, val, 0)
-                .map_err(|e| LoaderError::Aya(format!("EXEC_OFFSETS[{idx}]: {e}")))?;
-        }
-        // Last, deliberately.
-        arr.set(OFF_ARMED, OFF_ARMED_MAGIC, 0)
-            .map_err(|e| LoaderError::Aya(format!("EXEC_OFFSETS arming word: {e}")))?;
-        Ok(off)
+        arm_exec_offsets_map(&mut self.ebpf)
     }
 
     /// Can this host block by the identity of the executed file?
@@ -1547,15 +1821,38 @@ impl BpfBlocker {
     }
 }
 
-/// Convert a string to a 16-byte `task->comm` key. Truncates to 15
-/// bytes (leaves a trailing null) so the result is always
-/// nul-terminated, matching the kernel's invariant for `comm`.
+/// Convert a string to a 16-byte `task->comm` key. Truncates at NUL or
+/// 15 bytes (leaving a trailing NUL) and strips trailing ASCII
+/// whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) so the map key matches
+/// the BPF-LSM `normalise_comm` lookup byte-for-byte.
 fn comm_key(comm: &str) -> [u8; 16] {
     let mut key = [0u8; 16];
     let bytes = comm.as_bytes();
-    let n = bytes.len().min(15);
+    let nul_or_cap = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(15);
+    let mut n = nul_or_cap;
+    while n > 0 && matches!(bytes[n - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        n -= 1;
+    }
     key[..n].copy_from_slice(&bytes[..n]);
     key
+}
+
+#[cfg(test)]
+mod comm_key_tests {
+    use super::comm_key;
+
+    #[test]
+    fn comm_key_strips_trailing_whitespace_to_match_kernel_normalise_comm() {
+        let base = comm_key("evil");
+        assert_eq!(comm_key("evil "), base);
+        assert_eq!(comm_key("evil\t\r\n"), base);
+        assert_eq!(comm_key("evil           x"), base);
+        assert_eq!(comm_key("   \t\n"), [0u8; 16]);
+    }
 }
 
 #[cfg(test)]
@@ -1914,5 +2211,76 @@ mod record_layout_tests {
         assert!(parse_file(&[0u8; RAW_FILE_SIZE - 1]).is_none());
         assert!(parse_module(&[0u8; RAW_MODULE_SIZE - 1]).is_none());
         assert!(parse_ptrace(&[0u8; RAW_PTRACE_SIZE - 1]).is_none());
+    }
+
+    #[test]
+    fn parse_file_decodes_honeytoken_basename_and_lsm_inode_records() {
+        fn raw_bytes(ev: &RawFileEvent) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(ptr::from_ref(ev).cast::<u8>(), RAW_FILE_SIZE) }
+        }
+
+        // 1. Basename-matched honeytoken read from sys_enter_openat
+        let mut path = [0u8; FILE_PATH_LEN];
+        let sample = b".00-deploy.env";
+        path[..sample.len()].copy_from_slice(sample);
+        let ev_base = RawFileEvent {
+            pid: 9001,
+            flags: 0,
+            truncated: 0,
+            access: ACCESS_HONEYTOKEN_READ,
+            _pad1: 0,
+            comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            path,
+        };
+        match parse_file(raw_bytes(&ev_base)).expect("parses") {
+            Event::FileOpen(fo) => {
+                assert_eq!(fo.pid, 9001);
+                assert_eq!(fo.comm, "cat");
+                assert_eq!(fo.path, PathBuf::from(".00-deploy.env"));
+                assert!(fo.sensitive_read);
+                assert!(fo.honeytoken_inode().is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. LSM inode-matched honeytoken denied open (-EACCES)
+        let mut ino_path = [0u8; FILE_PATH_LEN];
+        ino_path[0..8].copy_from_slice(&0x0080_0001u64.to_ne_bytes());
+        ino_path[8..16].copy_from_slice(&424_242u64.to_ne_bytes());
+        let ev_lsm = RawFileEvent {
+            pid: 9002,
+            flags: 0,
+            truncated: 0,
+            access: ACCESS_HONEYTOKEN_INODE_DENIED,
+            _pad1: 0,
+            comm: *b"python3\0\0\0\0\0\0\0\0\0",
+            path: ino_path,
+        };
+        match parse_file(raw_bytes(&ev_lsm)).expect("parses") {
+            Event::FileOpen(fo) => {
+                assert_eq!(fo.pid, 9002);
+                assert_eq!(fo.comm, "python3");
+                assert!(fo.sensitive_read);
+                assert_eq!(fo.honeytoken_inode(), Some(((0x0080_0001, 424_242), true)));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn honeytoken_watch_refcounts_shared_basenames() {
+        let watch = HoneytokenBpfWatch::new();
+        watch.watch_basename("credentials");
+        watch.watch_basename("credentials");
+        watch.unwatch_basename("credentials");
+        {
+            let guard = watch.inner.lock().unwrap();
+            assert_eq!(guard.desired_basenames.len(), 1);
+        }
+        watch.unwatch_basename("credentials");
+        {
+            let guard = watch.inner.lock().unwrap();
+            assert!(guard.desired_basenames.is_empty());
+        }
     }
 }

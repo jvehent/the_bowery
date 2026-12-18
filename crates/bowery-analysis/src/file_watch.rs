@@ -253,7 +253,7 @@ const GPG_TOOLS: &[&str] = &[
 /// The second condition is what makes the first safe. On its own, a list
 /// of paths is defeated by writing to one of them; a list of *names*
 /// would be worse still, defeated by `prctl(PR_SET_NAME)`. Requiring
-/// [`Provenance::PackagedIntact`] means the exemption covers the
+/// [`crate::provenance::Provenance::PackagedIntact`] means the exemption covers the
 /// distribution's `sshd` and nothing that merely resembles it — a
 /// trojanised `/usr/sbin/sshd` reads every host key and is **not**
 /// exempt, which is the case that matters most.

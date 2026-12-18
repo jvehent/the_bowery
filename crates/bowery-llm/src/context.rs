@@ -39,6 +39,15 @@ pub struct AnalysisContext {
     /// process, if known. Used by Phase 7's `BpfLsmEngine` to
     /// materialise a `BlockExec` action.
     pub exe_comm: Option<String>,
+    /// `/proc/<pid>/stat` `starttime` ticks captured at event time so
+    /// `KillProcess` can reject recycled PIDs.
+    pub exe_start_ticks: Option<u64>,
+    /// `(kernel_dev, ino)` captured from `/proc/<pid>/exe` at event time
+    /// to verify `KillProcess` identity against `/proc/<pid>/exe`.
+    pub exe_proc_inode: Option<(u64, u64)>,
+    /// `(kernel_dev, ino)` of the executed binary file captured at event
+    /// time for `BlockExecByInode`.
+    pub exe_file_inode: Option<(u64, u64)>,
 
     /// What the alert is *about*, when that is not the executable.
     ///
@@ -78,6 +87,9 @@ impl AnalysisContext {
             extra: Vec::new(),
             exe_pid: None,
             exe_comm: None,
+            exe_start_ticks: None,
+            exe_proc_inode: None,
+            exe_file_inode: None,
         }
     }
 
@@ -133,6 +145,24 @@ impl AnalysisContext {
     #[must_use]
     pub fn with_exe_comm(mut self, comm: impl Into<String>) -> Self {
         self.exe_comm = Some(comm.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_exe_start_ticks(mut self, ticks: Option<u64>) -> Self {
+        self.exe_start_ticks = ticks;
+        self
+    }
+
+    #[must_use]
+    pub fn with_exe_proc_inode(mut self, inode: Option<(u64, u64)>) -> Self {
+        self.exe_proc_inode = inode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_exe_file_inode(mut self, inode: Option<(u64, u64)>) -> Self {
+        self.exe_file_inode = inode;
         self
     }
 }

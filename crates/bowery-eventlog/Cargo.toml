@@ -12,6 +12,7 @@ readme.workspace = true
 
 [dependencies]
 bowery-events = { workspace = true }
+libc = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

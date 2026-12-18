@@ -97,10 +97,34 @@ struct Parked {
     at: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct CompletedRound {
+    dropped: Option<Dropped>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct PendingState {
+    parked: HashMap<String, Parked>,
+    completed: HashMap<String, CompletedRound>,
+}
+
+/// Outcome of attempting to park actions when the whisper round may have
+/// already finished before LLM inference completed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParkOutcome {
+    /// Round is still in flight (or never started); actions are held.
+    Parked,
+    /// Round already confirmed within TTL; execute immediately.
+    Confirmed(Vec<Action>),
+    /// Round already rejected (or aged past TTL); suppress and record `Dropped`.
+    Rejected(Vec<Action>, Dropped),
+}
+
 /// Actions waiting on a quorum, keyed by episode.
 #[derive(Default)]
 pub struct PendingActions {
-    inner: std::sync::Mutex<HashMap<String, Parked>>,
+    inner: std::sync::Mutex<PendingState>,
     ttl: Duration,
     max_tracked: usize,
 }
@@ -117,7 +141,7 @@ impl PendingActions {
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Self {
-            inner: std::sync::Mutex::new(HashMap::new()),
+            inner: std::sync::Mutex::new(PendingState::default()),
             ttl,
             // Episodes awaiting a round are transient; this bounds a
             // pathological burst rather than a real workload.
@@ -125,29 +149,42 @@ impl PendingActions {
         }
     }
 
-    /// Hold `actions` until the round for `episode_id` confirms.
-    ///
-    /// Returns the actions back when the store is unusable, so the
-    /// caller can decide rather than silently losing them.
-    pub fn park(&self, episode_id: &str, actions: Vec<Action>, now: Instant) {
+    /// Hold `actions` until the round for `episode_id` confirms, or
+    /// resolve immediately if `finish_round` already completed before
+    /// LLM inference returned.
+    pub fn park_or_resolve(
+        &self,
+        episode_id: &str,
+        actions: Vec<Action>,
+        now: Instant,
+    ) -> ParkOutcome {
         if actions.is_empty() {
-            return;
+            return ParkOutcome::Parked;
         }
         let Ok(mut guard) = self.inner.lock() else {
-            return;
+            return ParkOutcome::Rejected(actions, Dropped::Expired);
         };
-        if guard.len() >= self.max_tracked {
-            // Drop the oldest rather than the incoming one: a burst
-            // should not be able to keep a legitimate action out.
-            if let Some(oldest) = guard
+        if let Some(&done) = guard.completed.get(episode_id) {
+            if now.saturating_duration_since(done.at) > self.ttl {
+                guard.completed.remove(episode_id);
+                return ParkOutcome::Rejected(actions, Dropped::Expired);
+            }
+            return match done.dropped {
+                None => ParkOutcome::Confirmed(actions),
+                Some(why) => ParkOutcome::Rejected(actions, why),
+            };
+        }
+        if guard.parked.len() >= self.max_tracked
+            && let Some(oldest) = guard
+                .parked
                 .iter()
                 .min_by_key(|(_, p)| p.at)
                 .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest);
-            }
+        {
+            guard.parked.remove(&oldest);
         }
         guard
+            .parked
             .entry(episode_id.to_string())
             .or_insert_with(|| Parked {
                 actions: Vec::new(),
@@ -155,6 +192,66 @@ impl PendingActions {
             })
             .actions
             .extend(actions);
+        ParkOutcome::Parked
+    }
+
+    /// Hold `actions` until the round for `episode_id` confirms.
+    pub fn park(&self, episode_id: &str, actions: Vec<Action>, now: Instant) {
+        let _ = self.park_or_resolve(episode_id, actions, now);
+    }
+
+    /// Record that the round for `episode_id` confirmed, returning any
+    /// actions that were already parked (within TTL) and remembering the
+    /// confirmation for actions whose LLM inference is still in flight.
+    pub fn confirm(&self, episode_id: &str, now: Instant) -> Vec<Action> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        Self::remember_round(&mut guard, self.max_tracked, episode_id, None, now);
+        let Some(parked) = guard.parked.remove(episode_id) else {
+            return Vec::new();
+        };
+        if now.saturating_duration_since(parked.at) > self.ttl {
+            return Vec::new();
+        }
+        parked.actions
+    }
+
+    /// Record that the round for `episode_id` failed to confirm,
+    /// returning any already-parked actions and remembering `why` for
+    /// actions whose LLM inference completes afterwards.
+    pub fn reject(&self, episode_id: &str, why: Dropped, now: Instant) -> Vec<Action> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        Self::remember_round(&mut guard, self.max_tracked, episode_id, Some(why), now);
+        guard
+            .parked
+            .remove(episode_id)
+            .map(|p| p.actions)
+            .unwrap_or_default()
+    }
+
+    fn remember_round(
+        guard: &mut PendingState,
+        max_tracked: usize,
+        episode_id: &str,
+        dropped: Option<Dropped>,
+        now: Instant,
+    ) {
+        if max_tracked > 0
+            && guard.completed.len() >= max_tracked
+            && let Some(oldest) = guard
+                .completed
+                .iter()
+                .min_by_key(|(_, c)| c.at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.completed.remove(&oldest);
+        }
+        guard
+            .completed
+            .insert(episode_id.to_string(), CompletedRound { dropped, at: now });
     }
 
     /// The round confirmed: hand back what was held.
@@ -163,27 +260,12 @@ impl PendingActions {
     /// has aged past the TTL — a stale action must not fire late, and
     /// the pid it names may belong to something else by now.
     pub fn release(&self, episode_id: &str, now: Instant) -> Vec<Action> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
-        let Some(parked) = guard.remove(episode_id) else {
-            return Vec::new();
-        };
-        if now.duration_since(parked.at) > self.ttl {
-            return Vec::new();
-        }
-        parked.actions
+        self.confirm(episode_id, now)
     }
 
     /// The round completed without confirming: discard and report.
     pub fn discard(&self, episode_id: &str) -> Vec<Action> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
-        guard
-            .remove(episode_id)
-            .map(|p| p.actions)
-            .unwrap_or_default()
+        self.reject(episode_id, Dropped::NotCorroborated, Instant::now())
     }
 
     /// Everything that has waited too long, removed and returned so the
@@ -196,20 +278,25 @@ impl PendingActions {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
+        let ttl = self.ttl;
+        guard
+            .completed
+            .retain(|_, c| now.saturating_duration_since(c.at) <= ttl);
         let stale: Vec<String> = guard
+            .parked
             .iter()
-            .filter(|(_, p)| now.duration_since(p.at) > self.ttl)
+            .filter(|(_, p)| now.saturating_duration_since(p.at) > ttl)
             .map(|(k, _)| k.clone())
             .collect();
         stale
             .into_iter()
-            .filter_map(|k| guard.remove(&k).map(|p| (k, p.actions)))
+            .filter_map(|k| guard.parked.remove(&k).map(|p| (k, p.actions)))
             .collect()
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.len())
+        self.inner.lock().map_or(0, |g| g.parked.len())
     }
 }
 
@@ -218,10 +305,7 @@ mod tests {
     use super::*;
 
     fn kill(episode: &str) -> Action {
-        Action::KillProcess {
-            pid: 4242,
-            episode_id: episode.into(),
-        }
+        Action::kill_process(4242, episode)
     }
 
     fn store() -> PendingActions {
@@ -340,5 +424,36 @@ mod tests {
                 .contains("did not confirm")
         );
         assert!(Dropped::Expired.reason().contains("in time"));
+    }
+
+    #[test]
+    fn round_completing_before_llm_inference_resolves_immediately_without_deadlock() {
+        let s = store();
+        let t = Instant::now();
+
+        // Whisper round finishes FIRST, then LLM verdict arrives with two actions.
+        assert!(s.confirm("ep-confirm-first", t).is_empty());
+        assert_eq!(
+            s.park_or_resolve(
+                "ep-confirm-first",
+                vec![kill("ep-confirm-first")],
+                t + Duration::from_secs(2)
+            ),
+            ParkOutcome::Confirmed(vec![kill("ep-confirm-first")])
+        );
+
+        // Unconfirmed round finishing FIRST rejects late-arriving actions immediately.
+        assert!(
+            s.reject("ep-reject-first", Dropped::NotComparable, t)
+                .is_empty()
+        );
+        assert_eq!(
+            s.park_or_resolve(
+                "ep-reject-first",
+                vec![kill("ep-reject-first")],
+                t + Duration::from_secs(2)
+            ),
+            ParkOutcome::Rejected(vec![kill("ep-reject-first")], Dropped::NotComparable)
+        );
     }
 }

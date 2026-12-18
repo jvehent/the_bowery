@@ -68,6 +68,8 @@ pub struct Config {
     pub eventlog: EventLogConfig,
     #[serde(default)]
     pub detection: DetectionConfig,
+    #[serde(default)]
+    pub honeytokens: HoneytokensConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1161,7 +1163,8 @@ fn default_bloom_publish_interval() -> Duration {
 ///   as `Suppressed { reason }` and never touches the host. The right
 ///   default for any newly-rolled host until the operator has
 ///   validated the LLM's `suggested_actions` quality.
-/// - `"process-kill"` — wraps `nix::sys::signal::kill`. On a
+/// - `"process-kill"` — uses `pidfd_open(2)` + `pidfd_send_signal(2)`
+///   after `/proc/<pid>/stat` + `/proc/<pid>/exe` verification. On a
 ///   permitted `KillProcess` action, sends `SIGKILL` to the target
 ///   pid. The agent process needs `CAP_KILL` (root) to signal
 ///   processes it doesn't own.
@@ -1283,7 +1286,7 @@ pub enum ResponseEngineKind {
     /// Observe-only. Never executes.
     #[default]
     Noop,
-    /// `SIGKILL`-via-`nix`. Real enforcement. Requires `CAP_KILL`.
+    /// `SIGKILL` via `pidfd_open(2)` + `pidfd_send_signal(2)`. Real enforcement. Requires `CAP_KILL`.
     ProcessKill,
     /// BPF-LSM `bprm_check_security` hook + userspace
     /// `BLOCKED_COMMS` map. Implements `block_exec` autonomously.
@@ -1296,6 +1299,196 @@ fn default_bloom_bit_count() -> usize {
 }
 fn default_bloom_k() -> u8 {
     bowery_whisper::fingerprint::DEFAULT_K
+}
+
+// ---------------------------------------------------------------------------
+// Honeytokens (`[honeytokens]`)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_HONEYTOKEN_SEED_PATH: &str = "/var/lib/bowery/honeytoken.seed";
+const DEFAULT_HONEYTOKEN_LURES_DIR: &str = "/var/lib/bowery/honeytokens";
+const DEFAULT_HONEYTOKEN_FILE_MODE: u32 = 0o644;
+
+/// Containment posture when a deployed honeytoken lure is read, replayed in
+/// `argv`, or dialled on the local canary port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HoneytokenResponseMode {
+    /// Default: allow the decoy read to succeed so the active refusal string
+    /// poisons the reader's buffer/transcript, emit a `1.0` alert, and rotate
+    /// if `rotate_on_hit = true`. Does **not** kill the offending process.
+    #[default]
+    PoisonAndAlert,
+    /// Allow the decoy read to succeed (poisoning the reader's transcript),
+    /// emit a `1.0` alert, AND immediately `pidfd` `SIGKILL` the offending
+    /// process with a signed `AuditEnvelope`.
+    PoisonAndKill,
+    /// On BPF-LSM hosts (`lsm/file_open`), synchronously deny `openat` with
+    /// `-EACCES` so zero decoy bytes are read, emit a `1.0` alert, AND
+    /// immediately `pidfd` `SIGKILL` the offending process with a signed
+    /// `AuditEnvelope` (degrades gracefully to `pidfd` `SIGKILL` + alert on
+    /// non-LSM kernels).
+    DenyAndKill,
+}
+
+impl HoneytokenResponseMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PoisonAndAlert => "poison-and-alert",
+            Self::PoisonAndKill => "poison-and-kill",
+            Self::DenyAndKill => "deny-and-kill",
+        }
+    }
+
+    #[must_use]
+    pub const fn kills_process(self) -> bool {
+        matches!(self, Self::PoisonAndKill | Self::DenyAndKill)
+    }
+
+    #[must_use]
+    pub const fn denies_kernel_open(self) -> bool {
+        matches!(self, Self::DenyAndKill)
+    }
+}
+
+/// `[honeytokens]` — cryptographic decoy credentials, periodic rotation, and
+/// kernel/exec/canary tripwires.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoneytokensConfig {
+    /// Opt-in: deploy and watch honeytoken lures on this host.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to this host's `0600` 256-bit `HostSeed` file (auto-generated on
+    /// first start if absent, or provisioned offline from `OrgMasterSeed`).
+    #[serde(default = "default_honeytoken_seed_path")]
+    pub seed_path: PathBuf,
+    /// Base directory for preset lures and relative `lures[].path` entries.
+    #[serde(default = "default_honeytoken_lures_dir")]
+    pub lures_dir: PathBuf,
+    /// Optional built-in lure bundle (`"breadcrumb"`, `"workstation"`, `"server"`).
+    #[serde(default)]
+    pub preset: Option<bowery_honeytokens::HoneytokenPreset>,
+    /// Containment mode on honeytoken hit. Defaults to `"poison-and-alert"`.
+    #[serde(default)]
+    pub response: HoneytokenResponseMode,
+    /// Base rotation cadence (`±10%` per-host jitter applied automatically).
+    #[serde(
+        with = "humantime_serde",
+        default = "default_honeytoken_rotation_interval"
+    )]
+    pub rotation_interval: Duration,
+    /// Overlap grace window keeping `epoch - 1` active in the DFA screener.
+    #[serde(
+        with = "humantime_serde",
+        default = "default_honeytoken_rotation_grace"
+    )]
+    pub rotation_grace: Duration,
+    /// Retention window keeping tripped/burned tokens on watchlist for replay detection.
+    #[serde(
+        with = "humantime_serde",
+        default = "default_honeytoken_burned_retention"
+    )]
+    pub burned_retention: Duration,
+    /// Immediately rotate a lure to `epoch + 1` once tripped.
+    #[serde(default = "default_true")]
+    pub rotate_on_hit: bool,
+    /// Optional loopback TCP canary service (`127.0.0.1:<port>`), referenced in
+    /// `.env`, `kubeconfig`, `.pgpass`, and SSH lures.
+    #[serde(default)]
+    pub canary_listen_addr: Option<SocketAddr>,
+    /// Narrative environment hint embedded in decoys (e.g. `"prod-us-east"`).
+    #[serde(default)]
+    pub env_hint: Option<String>,
+    /// Explicit custom lure placements (combined with `preset` if both are set).
+    #[serde(default)]
+    pub lures: Vec<HoneytokenLureConfig>,
+    /// Optional peer host lure descriptors so this host's 5-encoding DFA can
+    /// detect lateral-movement credential replay (`honeytoken.fleet_replay`).
+    #[serde(default)]
+    pub peers: Vec<PeerHoneytokenConfig>,
+}
+
+impl Default for HoneytokensConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            seed_path: default_honeytoken_seed_path(),
+            lures_dir: default_honeytoken_lures_dir(),
+            preset: None,
+            response: HoneytokenResponseMode::PoisonAndAlert,
+            rotation_interval: default_honeytoken_rotation_interval(),
+            rotation_grace: default_honeytoken_rotation_grace(),
+            burned_retention: default_honeytoken_burned_retention(),
+            rotate_on_hit: true,
+            canary_listen_addr: None,
+            env_hint: None,
+            lures: Vec::new(),
+            peers: Vec::new(),
+        }
+    }
+}
+
+/// One explicit decoy file placement under `[[honeytokens.lures]]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoneytokenLureConfig {
+    pub id: String,
+    pub path: PathBuf,
+    pub template: bowery_honeytokens::LureTemplate,
+    /// Unix file permissions (default `0o644` so unprivileged local processes
+    /// and coding agents can read the decoy and ingest the refusal token).
+    #[serde(default = "default_honeytoken_file_mode")]
+    pub mode: u32,
+    #[serde(default)]
+    pub env_hint: Option<String>,
+}
+
+/// Optional peer host seed entry under `[[honeytokens.peers]]` enabling
+/// deterministic `honeytoken.fleet_replay` detection across hosts without
+/// storing `org_master_seed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerHoneytokenConfig {
+    pub fingerprint_hex: String,
+    /// Path to a `0600` hex file holding the peer's derived `HostSeed`.
+    pub seed_path: PathBuf,
+    #[serde(default)]
+    pub preset: Option<bowery_honeytokens::HoneytokenPreset>,
+    #[serde(default)]
+    pub lure_ids: Vec<(String, bowery_honeytokens::LureTemplate)>,
+    /// Epoch window (`1..=max_epoch`, default `8`) pre-indexed for peer replay.
+    #[serde(default = "default_peer_max_epoch")]
+    pub max_epoch: u64,
+}
+
+fn default_honeytoken_seed_path() -> PathBuf {
+    PathBuf::from(DEFAULT_HONEYTOKEN_SEED_PATH)
+}
+
+fn default_honeytoken_lures_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_HONEYTOKEN_LURES_DIR)
+}
+
+const fn default_honeytoken_file_mode() -> u32 {
+    DEFAULT_HONEYTOKEN_FILE_MODE
+}
+
+const fn default_honeytoken_rotation_interval() -> Duration {
+    Duration::from_hours(24)
+}
+
+const fn default_honeytoken_rotation_grace() -> Duration {
+    Duration::from_hours(2)
+}
+
+const fn default_honeytoken_burned_retention() -> Duration {
+    Duration::from_hours(24)
+}
+
+const fn default_peer_max_epoch() -> u64 {
+    8
 }
 
 impl Config {
@@ -1543,5 +1736,66 @@ interval = "5s"
         let path = dir.path().join("agent.toml");
         fs::write(&path, "nonsense = 1\n").unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn honeytokens_defaults_to_disabled_and_poison_and_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::load(&dir.path().join("missing.toml")).unwrap();
+        assert!(!cfg.honeytokens.enabled);
+        assert_eq!(
+            cfg.honeytokens.response,
+            HoneytokenResponseMode::PoisonAndAlert,
+            "default response MUST alert and poison without killing"
+        );
+        assert!(cfg.honeytokens.rotate_on_hit);
+        assert_eq!(cfg.honeytokens.rotation_interval, Duration::from_hours(24));
+        assert_eq!(cfg.honeytokens.rotation_grace, Duration::from_hours(2));
+    }
+
+    #[test]
+    fn parses_documented_honeytokens_block_and_all_three_response_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (mode_str, expected) in [
+            ("poison-and-alert", HoneytokenResponseMode::PoisonAndAlert),
+            ("poison-and-kill", HoneytokenResponseMode::PoisonAndKill),
+            ("deny-and-kill", HoneytokenResponseMode::DenyAndKill),
+        ] {
+            let path = dir.path().join(format!("ht-{mode_str}.toml"));
+            fs::write(
+                &path,
+                format!(
+                    r#"
+[honeytokens]
+enabled            = true
+seed_path          = "/var/lib/bowery/honeytoken.seed"
+lures_dir          = "/var/lib/bowery/honeytokens"
+preset             = "workstation"
+response           = "{mode_str}"
+rotation_interval  = "12h"
+rotation_grace     = "1h"
+burned_retention   = "24h"
+rotate_on_hit      = true
+canary_listen_addr = "127.0.0.1:15432"
+env_hint           = "prod-us-east"
+
+[[honeytokens.lures]]
+id       = "extra-aws"
+path     = "/opt/app/.aws/credentials"
+template = "aws-credentials"
+"#
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load(&path).expect("documented honeytokens block must parse");
+            assert!(cfg.honeytokens.enabled);
+            assert_eq!(cfg.honeytokens.response, expected);
+            assert_eq!(
+                cfg.honeytokens.preset,
+                Some(bowery_honeytokens::HoneytokenPreset::Workstation)
+            );
+            assert_eq!(cfg.honeytokens.lures.len(), 1);
+            assert_eq!(cfg.honeytokens.lures[0].mode, 0o644);
+        }
     }
 }

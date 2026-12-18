@@ -17,20 +17,22 @@ that something fires?*
 - **partial** — one narrow variant fires; the common forms do not.
 - **none** — nothing fires. Listed anyway; the gaps are the useful half.
 
-Today: **12 good, 17 partial, 2 uncovered** across 31 techniques.
+Today: **12 good, 19 partial, 1 uncovered** across 32 techniques.
 
 ## Initial Access
 
 ### T1078 — Valid Accounts
 
-**Coverage: none**
+**Coverage: partial**
 
-No rule fires.
+Rules: `honeytoken.token_used_in_exec`, `honeytoken.canary_connect`
 
-Gap: an attacker using credentials that work looks exactly like the person those
-credentials belong to. Nothing here models who *should* be logging in, from where,
-or when, so a stolen key or password produces no signal at all. This is the single
-largest gap on the map and it is not closeable with host telemetry alone.
+Gap: fires only when the credential used is a planted honeytoken decoy — appearing
+in `argv` (raw, base64-aligned, or hex) or connecting to the local canary listener.
+An attacker using stolen *real* credentials that work still looks exactly like their
+legitimate owner, and an in-process client dialling an external API over TLS without
+placing the decoy on the command line or touching the local canary port is caught at
+decoy-read time rather than at use time.
 
 ## Execution
 
@@ -233,13 +235,13 @@ process it starts itself — is a different technique and not covered here.
 
 **Coverage: partial**
 
-Rules: `exec_missing_exe_path`
+Rules: `exec_missing_exe_path`, `honeytoken.tampered`
 
-Gap: sees only the case where a *running* process has no resolvable
-`/proc/<pid>/exe`, which is what a binary deleted after launch looks like. A file
-deleted without ever being executed, or deleted after the process exited, is not
-visible: the sensor reports opens with write intent and never unlinks, so deletion
-itself is not observed anywhere.
+Gap: sees a *running* process whose `/proc/<pid>/exe` has been unlinked, plus
+`inotify` and write-intent modification, `chmod`, move, or deletion of deployed
+honeytoken lures (which immediately self-heal to the next epoch). Ordinary non-lure
+files deleted without ever being executed, or deleted after a process exited, remain
+invisible.
 
 ## Credential Access
 
@@ -258,11 +260,12 @@ finding.
 
 **Coverage: good**
 
-Rules: `cred.read_aws`, `cred.read_kube`, `cred.read_netrc`, `cred.read_pgpass`, `cred.read_mysql`, `cred.read_git`, `cred.read_docker`, `cred.read_rails_master_key`, `cred.read_htpasswd`
+Rules: `cred.read_aws`, `cred.read_kube`, `cred.read_netrc`, `cred.read_pgpass`, `cred.read_mysql`, `cred.read_git`, `cred.read_docker`, `cred.read_rails_master_key`, `cred.read_htpasswd`, `honeytoken.file_read`
 
-Gap: a known list of well-known credential paths. Application-specific secret files
-nobody enumerated are not watched, and neither is a `.env`. No reader is sanctioned
-for these, so every access is a finding.
+Gap: covers well-known credential paths plus any opt-in `[honeytokens]` decoy files
+(`.env`, cloud keys, Kubernetes secrets, `.pgpass`, SSH configs) with zero
+sanctioned readers. Real application-specific secret files stored at unenumerated
+paths outside watched lure directories remain unwatched.
 
 ### T1552.004 — Unsecured Credentials: Private Keys
 
@@ -313,6 +316,17 @@ Rules: `corroborate.net_inbound_connect`
 Gap: the whisper network can ask the other end 'did you connect to me?', which is
 the strongest signal here — but it only covers hosts that are *in* the mesh. A
 connection from anywhere else cannot be corroborated.
+
+### T1550.001 — Use Alternate Authentication Material: Application Access Token
+
+**Coverage: partial**
+
+Rules: `honeytoken.fleet_replay`
+
+Gap: fires when a honeytoken harvested from one fleet host is replayed in `argv`
+(raw, base64, or hex) or against a canary port on another host configured with peer
+host seeds. Lateral movement using stolen real tokens or purely in-memory external
+HTTPS requests does not appear on the command line.
 
 ## Command and Control
 

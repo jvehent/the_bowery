@@ -191,7 +191,10 @@ impl App {
         }
     }
 
-    pub(crate) async fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    pub(crate) async fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()>
+    where
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         let mut term_events = EventStream::new();
         terminal.draw(|f| self.render(f))?;
 

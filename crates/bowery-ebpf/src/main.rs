@@ -141,6 +141,26 @@ pub const ACCESS_WRITE: u8 = 0;
 /// filter is deliberately permissive — userspace has the full path and
 /// decides what actually matters.
 pub const ACCESS_SENSITIVE_READ: u8 = 1;
+/// Read-intent `openat` whose final path component matched
+/// `HONEYTOKEN_BASENAMES` (works on non-BTF RPi5 kernels with zero extra
+/// capabilities).
+pub const ACCESS_HONEYTOKEN_READ: u8 = 2;
+/// `lsm/file_open` `(kernel_dev, ino)` hit in `HONEYTOKEN_INODES` where the
+/// open was allowed (`poison-and-alert` / `poison-and-kill`) so the decoy
+/// refusal string poisons the reader's buffer. `path[0..16]` carries
+/// `[dev_ne_bytes, ino_ne_bytes]`.
+pub const ACCESS_HONEYTOKEN_INODE_READ: u8 = 3;
+/// `lsm/file_open` `(kernel_dev, ino)` hit in `HONEYTOKEN_INODES` where the
+/// kernel hook returned `-EACCES` (`deny-and-kill`). `path[0..16]` carries
+/// `[dev_ne_bytes, ino_ne_bytes]`.
+pub const ACCESS_HONEYTOKEN_INODE_DENIED: u8 = 4;
+
+/// `HONEYTOKEN_INODES` value: emit event and allow read (`0`).
+pub const HT_MODE_OBSERVE: u8 = 1;
+/// `HONEYTOKEN_INODES` value: emit event and deny open (`-EACCES`).
+pub const HT_MODE_DENY: u8 = 2;
+/// Fixed key width for `HONEYTOKEN_BASENAMES` (up to 63-byte basename + NUL).
+pub const HONEYTOKEN_BASENAME_LEN: usize = 64;
 
 /// Longest path captured for a file event.
 ///
@@ -341,6 +361,23 @@ static PTRACE_EVENTS: RingBuf = RingBuf::with_byte_size(32 * 1024, 0);
 /// which is the correct behaviour in both cases.
 #[map]
 static BLOCKED_INODES: LruHashMap<[u64; 2], u8> = LruHashMap::with_max_entries(4096, 0);
+
+/// Honeytoken decoy files keyed by `[kernel_dev, ino]` -> `HT_MODE_OBSERVE`
+/// (`1`) or `HT_MODE_DENY` (`2`), consulted by `lsm/file_open`.
+#[map]
+static HONEYTOKEN_INODES: LruHashMap<[u64; 2], u8> = LruHashMap::with_max_entries(1024, 0);
+
+/// Honeytoken decoy basenames (NUL-padded to 64 bytes), consulted by
+/// `sys_enter_openat` so non-BTF Raspberry Pi kernels and `CAP_MAC_ADMIN`-free
+/// systemd units still catch relative and arbitrary-filename decoy reads.
+#[map]
+static HONEYTOKEN_BASENAMES: LruHashMap<[u8; HONEYTOKEN_BASENAME_LEN], u8> =
+    LruHashMap::with_max_entries(512, 0);
+
+/// Slot 0 holds `bowery-agent`'s own TGID so lure materialization and
+/// rotation opens never self-deny or flood `FILE_EVENTS`.
+#[map]
+static HONEYTOKEN_AGENT_PID: Array<u32> = Array::with_max_entries(1, 0);
 
 // ---------------------------------------------------------------------------
 // Programs.
@@ -734,6 +771,56 @@ fn is_secret_path(buf: &[u8; FILE_PATH_LEN], len: usize) -> bool {
         || ends_with(buf, len, b"/secring.gpg")
 }
 
+#[inline(always)]
+fn is_agent_self(tgid: u32) -> bool {
+    match HONEYTOKEN_AGENT_PID.get(0) {
+        Some(&agent_pid) => agent_pid != 0 && agent_pid == tgid,
+        None => false,
+    }
+}
+
+/// Extract the final path component (up to 63 bytes) with a verifier-friendly
+/// 63-iteration backward scan and look it up in `HONEYTOKEN_BASENAMES`.
+#[inline(always)]
+fn is_honeytoken_basename(buf: &[u8; FILE_PATH_LEN], len: usize) -> bool {
+    if len == 0 || len > FILE_PATH_LEN {
+        return false;
+    }
+    let mut base_len = 0usize;
+    let mut found_slash = false;
+    let mut k = 0usize;
+    while k < (HONEYTOKEN_BASENAME_LEN - 1) {
+        if k >= len {
+            break;
+        }
+        let idx = (len - 1 - k) & (FILE_PATH_LEN - 1);
+        if buf[idx] == b'/' {
+            found_slash = true;
+            break;
+        }
+        base_len += 1;
+        k += 1;
+    }
+    if !found_slash && len >= HONEYTOKEN_BASENAME_LEN {
+        return false;
+    }
+    if base_len == 0 || base_len >= HONEYTOKEN_BASENAME_LEN {
+        return false;
+    }
+    let start = len - base_len;
+    let mut key = [0u8; HONEYTOKEN_BASENAME_LEN];
+    let mut j = 0usize;
+    while j < (HONEYTOKEN_BASENAME_LEN - 1) {
+        if j >= base_len {
+            break;
+        }
+        key[j] = buf[(start + j) & (FILE_PATH_LEN - 1)];
+        j += 1;
+    }
+    // SAFETY: aya-ebpf LRU map lookup; borrowed pointer is tested immediately.
+    unsafe { HONEYTOKEN_BASENAMES.get(&key) }.is_some()
+}
+
 #[tracepoint]
 pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
     match try_openat(&ctx) {
@@ -773,8 +860,13 @@ fn try_openat(ctx: &TracePointContext) -> Result<(), i64> {
     };
     let len = read.len();
 
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as u32;
+
     let access = if write_intent {
         ACCESS_WRITE
+    } else if !is_agent_self(tgid) && is_honeytoken_basename(buf, len) {
+        ACCESS_HONEYTOKEN_READ
     } else {
         // Reads outnumber writes by orders of magnitude, so only the
         // ones whose name suggests a secret are shipped. Everything else
@@ -790,14 +882,13 @@ fn try_openat(ctx: &TracePointContext) -> Result<(), i64> {
         return Err(-1);
     };
 
-    let pid_tgid = bpf_get_current_pid_tgid();
     let comm = bpf_get_current_comm().unwrap_or([0u8; 16]);
 
     // SAFETY: we reserved exactly sizeof(FileEvent); the pointer is
     // valid until submit/discard.
     let event = entry.as_mut_ptr();
     unsafe {
-        (*event).pid = (pid_tgid >> 32) as u32;
+        (*event).pid = tgid;
         (*event).flags = flags as u32;
         (*event).access = access;
         (*event)._pad1 = 0;
@@ -982,6 +1073,88 @@ pub fn block_exec(ctx: LsmContext) -> i32 {
     // SAFETY: as above.
     let blocked = unsafe { BLOCKED_COMMS.get(&comm) }.is_some();
     if blocked { -1 } else { 0 }
+}
+
+/// Kernel `(dev, ino)` sensor and optional `-EACCES` read-blocker for
+/// honeytoken decoy files (`lsm/file_open`).
+///
+/// Matches regardless of relative dirfd, symlinks, hardlinks, or `openat2`.
+/// When the map value is [`HT_MODE_DENY`] (`deny-and-kill`), returns `-13`
+/// (`-EACCES`) so the caller never reads a single byte; when
+/// [`HT_MODE_OBSERVE`] (`poison-and-alert` / `poison-and-kill`), emits the
+/// event and returns `0` so the decoy refusal token poisons the reader's
+/// transcript.
+#[lsm(hook = "file_open")]
+pub fn honeytoken_file_open(ctx: LsmContext) -> i32 {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as u32;
+    if is_agent_self(tgid) {
+        return 0;
+    }
+    let Some(key) = file_open_inode(&ctx) else {
+        return 0;
+    };
+    // SAFETY: aya-ebpf LRU map lookup; borrowed byte copied immediately.
+    let Some(&mode) = (unsafe { HONEYTOKEN_INODES.get(&key) }) else {
+        return 0;
+    };
+    let deny = mode == HT_MODE_DENY;
+    if let Some(mut entry) = FILE_EVENTS.reserve::<FileEvent>(0) {
+        let comm = bpf_get_current_comm().unwrap_or([0u8; 16]);
+        let dev_bytes = key[0].to_ne_bytes();
+        let ino_bytes = key[1].to_ne_bytes();
+        let event = entry.as_mut_ptr();
+        // SAFETY: reservation guarantees a valid sizeof(FileEvent) slot.
+        unsafe {
+            (*event).pid = tgid;
+            (*event).flags = 0;
+            (*event).truncated = 0;
+            (*event).access = if deny {
+                ACCESS_HONEYTOKEN_INODE_DENIED
+            } else {
+                ACCESS_HONEYTOKEN_INODE_READ
+            };
+            (*event)._pad1 = 0;
+            (*event).comm = comm;
+            (*event).path = [0u8; FILE_PATH_LEN];
+            let mut i = 0usize;
+            while i < 8 {
+                (*event).path[i] = dev_bytes[i];
+                (*event).path[8 + i] = ino_bytes[i];
+                i += 1;
+            }
+        }
+        entry.submit(0);
+    } else {
+        count_drop(DROP_FILE);
+    }
+    if deny { -13 } else { 0 }
+}
+
+/// `[dev, ino]` of `struct file *` (argument 0 of `lsm/file_open`), using the
+/// BTF-resolved offsets in `EXEC_OFFSETS`. Fails open (`None`) on any error.
+#[inline(always)]
+fn file_open_inode(ctx: &LsmContext) -> Option<[u64; 2]> {
+    if *EXEC_OFFSETS.get(OFF_ARMED)? != OFF_ARMED_MAGIC {
+        return None;
+    }
+    let off_file_inode = *EXEC_OFFSETS.get(OFF_FILE_INODE)? as usize;
+    let off_inode_ino = *EXEC_OFFSETS.get(OFF_INODE_INO)? as usize;
+    let off_inode_sb = *EXEC_OFFSETS.get(OFF_INODE_SB)? as usize;
+    let off_sb_dev = *EXEC_OFFSETS.get(OFF_SB_DEV)? as usize;
+
+    // Argument 0 of `file_open` is `struct file *`.
+    // SAFETY: kernel-supplied LSM hook argument.
+    let file: *const u8 = unsafe { ctx.arg(0) };
+    if file.is_null() {
+        return None;
+    }
+    // SAFETY: fault-tolerant `bpf_probe_read_kernel` reads.
+    let inode = unsafe { read_ptr(file.add(off_file_inode))? };
+    let ino: u64 = unsafe { bpf_probe_read_kernel(inode.add(off_inode_ino).cast()).ok()? };
+    let sb = unsafe { read_ptr(inode.add(off_inode_sb))? };
+    let dev: u32 = unsafe { bpf_probe_read_kernel(sb.add(off_sb_dev).cast()).ok()? };
+    Some([u64::from(dev), ino])
 }
 
 /// `[dev, ino]` of the file this exec is about, or `None`.

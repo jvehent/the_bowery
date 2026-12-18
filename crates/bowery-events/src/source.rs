@@ -21,6 +21,31 @@ use crate::Event;
 /// pipeline can drain will block at `send().await`.
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 
+/// Kernel-side watch map sink for honeytoken files (`HONEYTOKEN_INODES` in
+/// `lsm/file_open` and `HONEYTOKEN_BASENAMES` in `sys_enter_openat`).
+pub trait HoneytokenWatchSink: Send + Sync + std::fmt::Debug {
+    /// Register `(kernel_dev, ino)` in `HONEYTOKEN_INODES`. When `deny_open`
+    /// is `true` and `lsm/file_open` is attached, kernel opens return
+    /// `-EACCES`.
+    fn watch_inode(&self, kernel_dev: u64, ino: u64, deny_open: bool);
+
+    /// Remove `(kernel_dev, ino)` from `HONEYTOKEN_INODES`.
+    fn unwatch_inode(&self, kernel_dev: u64, ino: u64);
+
+    /// Register a decoy basename (`<= 63` bytes) in `HONEYTOKEN_BASENAMES` so
+    /// `sys_enter_openat` emits read opens even on non-BTF kernels.
+    fn watch_basename(&self, basename: &str);
+
+    /// Decrement/remove a decoy basename from `HONEYTOKEN_BASENAMES`.
+    fn unwatch_basename(&self, basename: &str);
+
+    /// Whether `lsm/file_open` is attached in the running kernel and able to
+    /// enforce synchronous `-EACCES` read denial.
+    fn supports_kernel_read_denial(&self) -> bool {
+        false
+    }
+}
+
 /// A producer of [`Event`]s.
 ///
 /// Implementations take `Box<Self>` so the agent can hold the source
@@ -35,6 +60,13 @@ pub trait EventSource: Send + 'static {
     /// nothing. Callers must treat `None` as "not watching" rather than
     /// as "no news".
     fn health(&self) -> Option<std::sync::Arc<ProbeHealth>> {
+        None
+    }
+
+    /// Optional handle to kernel honeytoken watch maps (`HONEYTOKEN_INODES` +
+    /// `HONEYTOKEN_BASENAMES`), cloned before [`EventSource::start`] consumes
+    /// the source.
+    fn honeytoken_watch(&self) -> Option<std::sync::Arc<dyn HoneytokenWatchSink>> {
         None
     }
 }

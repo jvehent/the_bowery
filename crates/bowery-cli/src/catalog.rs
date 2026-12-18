@@ -129,6 +129,13 @@ pub const TABLES: &[Table] = &[
         about: "event log health: how far back it reaches, and whether it has gaps",
         columns: "recording, queryable, path, rows, oldest_ts_unix_ms, newest_ts_unix_ms, highest_seq, dropped, write_failed, last_error",
     },
+    Table {
+        name: "bowery_honeytokens",
+        about: "deployed honeytoken decoy lures, rotation epoch, blinded token hash (never raw \
+                secrets), containment posture, and cumulative hit counts",
+        columns: "lure_id, template, path, epoch, token_blind_hash, response_mode, kernel_lsm, \
+                  canary_addr, rotated_unix_ms, next_rotation_unix_ms, hits, last_hit_unix_ms, status",
+    },
     // ---- live host state, read at query time ----
     Table {
         name: "processes",
@@ -317,6 +324,11 @@ pub const EXAMPLES: &[Example] = &[
         question: "Who logged in recently?",
         sql: "SELECT user, host, tty, datetime(time_unix,'unixepoch') AS t FROM last \
               ORDER BY time_unix DESC LIMIT 30",
+    },
+    Example {
+        question: "Which honeytoken decoys are deployed, and have any been tripped?",
+        sql: "SELECT lure_id, template, path, epoch, response_mode, hits, status \
+              FROM bowery_honeytokens ORDER BY hits DESC, lure_id",
     },
 ];
 

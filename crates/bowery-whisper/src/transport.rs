@@ -6,7 +6,7 @@
 //! single endpoint can both accept incoming peers and dial outbound ones.
 //!
 //! Wire framing on a stream is a 32-bit big-endian length followed by an
-//! opaque envelope payload (see [`crate::envelope`]). The transport itself
+//! opaque envelope payload (see [`crate::Sealer`] and [`crate::Verifier`]). The transport itself
 //! is unaware of envelope contents; framing keeps it neutral.
 
 use std::net::SocketAddr;
@@ -378,7 +378,7 @@ fn build_server_config<R>(
 where
     R: FingerprintResolver + 'static,
 {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tls::ring_crypto_provider());
     let mut rustls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(Error::Rustls)?
@@ -399,7 +399,7 @@ fn build_client_config<R>(
 where
     R: FingerprintResolver + 'static,
 {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tls::ring_crypto_provider());
     let mut rustls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(Error::Rustls)?

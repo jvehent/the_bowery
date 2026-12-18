@@ -69,13 +69,15 @@ pub const TECHNIQUES: &[Technique] = &[
         id: "T1078",
         name: "Valid Accounts",
         tactic: "Initial Access",
-        coverage: Coverage::None,
-        rules: &[],
-        gap: "an attacker using credentials that work looks exactly like the person those \
-              credentials belong to. Nothing here models who *should* be logging in, from \
-              where, or when, so a stolen key or password produces no signal at all. This \
-              is the single largest gap on the map and it is not closeable with host \
-              telemetry alone",
+        coverage: Coverage::Partial,
+        rules: &["honeytoken.token_used_in_exec", "honeytoken.canary_connect"],
+        gap: "fires only when the credential used is a planted honeytoken decoy — appearing \
+              in `argv` (raw, base64-aligned, or hex) or connecting to the local canary \
+              listener. An attacker using stolen *real* credentials that work still looks \
+              exactly like their legitimate owner, and an in-process client dialling an \
+              external API over TLS without placing the decoy on the command line or \
+              touching the local canary port is caught at decoy-read time rather than at \
+              use time",
     },
     // -- Execution ---------------------------------------------------------
     Technique {
@@ -305,12 +307,12 @@ pub const TECHNIQUES: &[Technique] = &[
         name: "Indicator Removal: File Deletion",
         tactic: "Defense Evasion",
         coverage: Coverage::Partial,
-        rules: &["exec_missing_exe_path"],
-        gap: "sees only the case where a *running* process has no resolvable \
-              `/proc/<pid>/exe`, which is what a binary deleted after launch looks \
-              like. A file deleted without ever being executed, or deleted after the \
-              process exited, is not visible: the sensor reports opens with write \
-              intent and never unlinks, so deletion itself is not observed anywhere",
+        rules: &["exec_missing_exe_path", "honeytoken.tampered"],
+        gap: "sees a *running* process whose `/proc/<pid>/exe` has been unlinked, plus \
+              `inotify` and write-intent modification, `chmod`, move, or deletion of \
+              deployed honeytoken lures (which immediately self-heal to the next epoch). \
+              Ordinary non-lure files deleted without ever being executed, or deleted after \
+              a process exited, remain invisible",
     },
     // -- Credential Access -------------------------------------------------
     Technique {
@@ -345,10 +347,12 @@ pub const TECHNIQUES: &[Technique] = &[
             "cred.read_docker",
             "cred.read_rails_master_key",
             "cred.read_htpasswd",
+            "honeytoken.file_read",
         ],
-        gap: "a known list of well-known credential paths. Application-specific secret \
-              files nobody enumerated are not watched, and neither is a `.env`. No reader \
-              is sanctioned for these, so every access is a finding",
+        gap: "covers well-known credential paths plus any opt-in `[honeytokens]` decoy \
+              files (`.env`, cloud keys, Kubernetes secrets, `.pgpass`, SSH configs) with \
+              zero sanctioned readers. Real application-specific secret files stored at \
+              unenumerated paths outside watched lure directories remain unwatched",
     },
     Technique {
         id: "T1552.004",
@@ -402,6 +406,17 @@ pub const TECHNIQUES: &[Technique] = &[
         gap: "the whisper network can ask the other end 'did you connect to me?', which \
               is the strongest signal here — but it only covers hosts that are *in* the \
               mesh. A connection from anywhere else cannot be corroborated",
+    },
+    Technique {
+        id: "T1550.001",
+        name: "Use Alternate Authentication Material: Application Access Token",
+        tactic: "Lateral Movement",
+        coverage: Coverage::Partial,
+        rules: &["honeytoken.fleet_replay"],
+        gap: "fires when a honeytoken harvested from one fleet host is replayed in `argv` \
+              (raw, base64, or hex) or against a canary port on another host configured \
+              with peer host seeds. Lateral movement using stolen real tokens or purely \
+              in-memory external HTTPS requests does not appear on the command line",
     },
     // -- Command and Control -----------------------------------------------
     Technique {
@@ -691,6 +706,7 @@ pub fn all_rule_ids() -> Vec<&'static str> {
     out.extend(crate::kmod::rule_ids());
     out.extend(crate::injection::rule_ids());
     out.extend(crate::defense::rule_ids());
+    out.extend(crate::honeytokens::rule_ids());
     out.extend(crate::log_witness::rule_ids());
     out.extend(NON_TABLE_RULES);
     out.sort_unstable();

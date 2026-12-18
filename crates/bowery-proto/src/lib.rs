@@ -1016,7 +1016,7 @@ pub const OPERATOR_AUTHORIZATION_DOMAIN: &[u8] = b"bowery/operator-authorization
 
 impl OperatorAuthorization {
     /// Build the canonical bytes that the operator's Ed25519 key
-    /// signs over. Mirror this layout in [`Self::verify`].
+    /// signs over.
     pub fn signing_input(
         operator_fp: &[u8; 32],
         ts_unix_ms: u64,

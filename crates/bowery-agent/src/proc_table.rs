@@ -20,7 +20,7 @@
 //!
 //! The agent already records every exec with a resolved `exe_path`, so
 //! joining `file_open` against `exec` by pid looks like the obvious fix.
-//! It is not: [`crate::eventlog_writer::EventLogHandle`] records through
+//! It is not: `crate::eventlog_writer::EventLogHandle` records through
 //! an `mpsc` drained by a writer task, so the exec row is usually **not
 //! committed yet** when the file-open for that same pid is processed.
 //! The lookup would race, and would lose precisely for the short-lived
@@ -263,7 +263,7 @@ impl ProcTable {
     /// yet — the rings are drained independently, so "the kernel told
     /// us it exited" does not mean "everything it did has been seen".
     ///
-    /// The entry now stops answering [`EXIT_GRACE`] after the exit
+    /// The entry now stops answering `EXIT_GRACE` after the exit
     /// instead of immediately, which covers the drain skew between
     /// rings and still refuses anything genuinely later. The TTL and
     /// the capacity bound remove it in the end.

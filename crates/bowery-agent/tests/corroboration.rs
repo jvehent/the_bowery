@@ -99,6 +99,7 @@ fn build_config(dir: &Path, mesh_addr: SocketAddr, seeds: Vec<String>, cluster: 
         yara: bowery_agent::config::YaraConfig::default(),
         // The whole feature is answered out of this log, so unlike the
         // other fixtures it has to be on.
+        honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: EventLogConfig {
             enabled: true,

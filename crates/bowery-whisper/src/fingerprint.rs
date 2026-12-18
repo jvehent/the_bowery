@@ -15,7 +15,7 @@
 //!   that the tier-1 hint is worth following up on.
 //!
 //! This module owns the tier-1 derivation and the bloom filter; tier-2
-//! is just `[u8; 32]` and travels through the existing [`crate::envelope`]
+//! is just `[u8; 32]` and travels through the existing [`crate::Sealer`]
 //! sealing.
 //!
 //! Domain separation prevents the tier-1 hash from being confused with

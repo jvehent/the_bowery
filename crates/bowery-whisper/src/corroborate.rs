@@ -8,7 +8,7 @@
 //! security-critical is here and is therefore written once:
 //!
 //! - envelope signing, recipient binding, replay and skew gating
-//!   (inherited from [`crate::envelope`], same as `qa`),
+//!   (inherited from [`crate::Sealer`] / [`crate::Verifier`], same as `qa`),
 //! - absolute deadlines on the wire, so a responder never answers a
 //!   question the asker has already given up on,
 //! - the checks that make an answer *usable*: it must echo the

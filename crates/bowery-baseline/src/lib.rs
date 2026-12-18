@@ -104,6 +104,24 @@ CREATE TABLE IF NOT EXISTS net_destinations (
     last_seen  INTEGER NOT NULL,
     seen_count INTEGER NOT NULL DEFAULT 0
 );
+
+-- Blinded honeytoken lure tracking. Stores zero raw secret values — only
+-- domain-separated SHA-256 digests (`primary_blind_hash`) and rotation/hit
+-- telemetry so `baseline.db` never leaks active decoys.
+CREATE TABLE IF NOT EXISTS honeytoken_lures (
+    lure_id               TEXT PRIMARY KEY,
+    template              TEXT NOT NULL,
+    path                  TEXT NOT NULL,
+    kernel_dev            INTEGER NOT NULL,
+    ino                   INTEGER NOT NULL,
+    epoch                 INTEGER NOT NULL,
+    primary_blind_hash    TEXT NOT NULL,
+    rotated_unix_ms       INTEGER NOT NULL,
+    next_rotation_unix_ms INTEGER NOT NULL,
+    hits                  INTEGER NOT NULL DEFAULT 0,
+    last_hit_unix_ms      INTEGER,
+    status                TEXT NOT NULL
+);
 "#;
 
 #[derive(Debug, Error)]
@@ -185,6 +203,23 @@ pub struct LineageRecord {
     pub seen_count: u64,
 }
 
+/// Persisted blinded metadata for one deployed honeytoken lure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoneytokenLureRecord {
+    pub lure_id: String,
+    pub template: String,
+    pub path: String,
+    pub kernel_dev: u64,
+    pub ino: u64,
+    pub epoch: u64,
+    pub primary_blind_hash: String,
+    pub rotated_unix_ms: u64,
+    pub next_rotation_unix_ms: u64,
+    pub hits: u64,
+    pub last_hit_unix_ms: Option<u64>,
+    pub status: String,
+}
+
 /// Persistent baseline store.
 #[derive(Debug)]
 pub struct Baseline {
@@ -194,19 +229,27 @@ pub struct Baseline {
 
 impl Baseline {
     /// Open or create a baseline at `path`. Parent directories are created
-    /// if missing. Schema is applied on every open.
+    /// if missing (`0700`), and the database plus WAL/SHM sidecars are
+    /// created or tightened to `0600` (`O_NOFOLLOW`). Schema is applied on
+    /// every open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            create_private_dir_all(parent).map_err(|source| Error::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
+        ensure_private_db_file(&path).map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
         let conn = Connection::open(&path)?;
-        Self::initialise(conn, path)
+        let out = Self::initialise(conn, path.clone())?;
+        tighten_sqlite_sidecars(&path);
+        Ok(out)
     }
 
     /// In-memory baseline. Only the schema is applied; nothing persists.
@@ -757,6 +800,127 @@ impl Baseline {
             conn.query_row("SELECT COUNT(*) FROM process_lineage", [], |row| row.get(0))?;
         Ok(count)
     }
+
+    // -----------------------------------------------------------------
+    // honeytoken_lures (blinded metadata only — zero raw secrets)
+    // -----------------------------------------------------------------
+
+    /// Insert or update blinded metadata for a deployed honeytoken lure,
+    /// preserving cumulative `hits` and `last_hit_unix_ms` when rotating.
+    pub fn upsert_honeytoken_lure(&self, rec: &HoneytokenLureRecord) -> Result<()> {
+        let conn = self.inner.lock().expect("baseline mutex poisoned");
+        conn.execute(
+            "INSERT INTO honeytoken_lures (
+                 lure_id, template, path, kernel_dev, ino, epoch,
+                 primary_blind_hash, rotated_unix_ms, next_rotation_unix_ms,
+                 hits, last_hit_unix_ms, status
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(lure_id) DO UPDATE SET
+                 template = excluded.template,
+                 path = excluded.path,
+                 kernel_dev = excluded.kernel_dev,
+                 ino = excluded.ino,
+                 epoch = excluded.epoch,
+                 primary_blind_hash = excluded.primary_blind_hash,
+                 rotated_unix_ms = excluded.rotated_unix_ms,
+                 next_rotation_unix_ms = excluded.next_rotation_unix_ms,
+                 hits = MAX(honeytoken_lures.hits, excluded.hits),
+                 last_hit_unix_ms = COALESCE(excluded.last_hit_unix_ms, honeytoken_lures.last_hit_unix_ms),
+                 status = excluded.status",
+            params![
+                rec.lure_id,
+                rec.template,
+                rec.path,
+                u64_to_sql_i64(rec.kernel_dev),
+                u64_to_sql_i64(rec.ino),
+                u64_to_sql_i64(rec.epoch),
+                rec.primary_blind_hash,
+                u64_to_sql_i64(rec.rotated_unix_ms),
+                u64_to_sql_i64(rec.next_rotation_unix_ms),
+                u64_to_sql_i64(rec.hits),
+                rec.last_hit_unix_ms.map(u64_to_sql_i64),
+                rec.status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Increment `hits` and stamp `last_hit_unix_ms` + `status` for `lure_id`.
+    pub fn record_honeytoken_hit(
+        &self,
+        lure_id: &str,
+        now_unix_ms: u64,
+        status: &str,
+    ) -> Result<()> {
+        let conn = self.inner.lock().expect("baseline mutex poisoned");
+        conn.execute(
+            "UPDATE honeytoken_lures
+             SET hits = hits + 1,
+                 last_hit_unix_ms = ?2,
+                 status = ?3
+             WHERE lure_id = ?1",
+            params![lure_id, u64_to_sql_i64(now_unix_ms), status],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch persisted blinded metadata for one `lure_id`.
+    pub fn honeytoken_lure(&self, lure_id: &str) -> Result<Option<HoneytokenLureRecord>> {
+        let conn = self.inner.lock().expect("baseline mutex poisoned");
+        conn.query_row(
+            "SELECT lure_id, template, path, kernel_dev, ino, epoch,
+                    primary_blind_hash, rotated_unix_ms, next_rotation_unix_ms,
+                    hits, last_hit_unix_ms, status
+             FROM honeytoken_lures
+             WHERE lure_id = ?1",
+            params![lure_id],
+            decode_honeytoken_row,
+        )
+        .optional()
+        .map_err(Error::from)
+    }
+
+    /// Snapshot all persisted honeytoken lure records ordered by `lure_id`.
+    pub fn snapshot_honeytoken_lures(&self) -> Result<Vec<HoneytokenLureRecord>> {
+        let conn = self.inner.lock().expect("baseline mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT lure_id, template, path, kernel_dev, ino, epoch,
+                    primary_blind_hash, rotated_unix_ms, next_rotation_unix_ms,
+                    hits, last_hit_unix_ms, status
+             FROM honeytoken_lures
+             ORDER BY lure_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], decode_honeytoken_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+const fn u64_to_sql_i64(v: u64) -> i64 {
+    i64::from_le_bytes(v.to_le_bytes())
+}
+
+const fn sql_i64_to_u64(v: i64) -> u64 {
+    u64::from_le_bytes(v.to_le_bytes())
+}
+
+fn decode_honeytoken_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HoneytokenLureRecord> {
+    Ok(HoneytokenLureRecord {
+        lure_id: r.get(0)?,
+        template: r.get(1)?,
+        path: r.get(2)?,
+        kernel_dev: sql_i64_to_u64(r.get::<_, i64>(3)?),
+        ino: sql_i64_to_u64(r.get::<_, i64>(4)?),
+        epoch: sql_i64_to_u64(r.get::<_, i64>(5)?),
+        primary_blind_hash: r.get(6)?,
+        rotated_unix_ms: sql_i64_to_u64(r.get::<_, i64>(7)?),
+        next_rotation_unix_ms: sql_i64_to_u64(r.get::<_, i64>(8)?),
+        hits: sql_i64_to_u64(r.get::<_, i64>(9)?),
+        last_hit_unix_ms: r.get::<_, Option<i64>>(10)?.map(sql_i64_to_u64),
+        status: r.get(11)?,
+    })
 }
 
 fn system_time_to_secs(t: SystemTime) -> i64 {
@@ -1150,4 +1314,82 @@ mod tests {
         assert_eq!(rec.seen_count, 2);
         assert_eq!(rec.port, 443);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_enforces_owner_only_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("state");
+        let db = sub.join("baseline.db");
+        let _b = Baseline::open(&db).unwrap();
+
+        let dir_mode = std::fs::symlink_metadata(&sub)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "created state dir must be 0700");
+
+        let mode = std::fs::symlink_metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "baseline.db must be 0600");
+
+        let link = sub.join("baseline-link.db");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        assert!(
+            Baseline::open(&link).is_err(),
+            "opening Baseline through a symlink must fail closed"
+        );
+    }
 }
+
+#[cfg(unix)]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn ensure_private_db_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn ensure_private_db_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_sidecars(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(suffix);
+        let candidate = PathBuf::from(p);
+        if let Ok(md) = std::fs::symlink_metadata(&candidate)
+            && md.is_file()
+        {
+            let _ = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_sqlite_sidecars(_path: &Path) {}

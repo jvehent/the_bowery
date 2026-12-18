@@ -151,6 +151,10 @@ pub struct FileOpen {
     /// May be **relative**: `openat` resolves against a dirfd, which a
     /// kernel probe cannot follow. Rules match absolute paths only, and
     /// the relative ones are counted so the blind spot is measured.
+    ///
+    /// When emitted by the `lsm/file_open` honeytoken sensor, carries a
+    /// structured `@honeytoken-inode-(read|denied):<dev>:<ino>` sentinel
+    /// decoded via [`FileOpen::honeytoken_inode`].
     pub path: PathBuf,
     /// Raw `openat` flags.
     pub flags: u32,
@@ -159,10 +163,61 @@ pub struct FileOpen {
     /// quietly stops matching a rule.
     pub truncated: bool,
     /// This was a **read** of a file whose name suggests it holds a
-    /// secret, not a write. The kernel filter that selected it is
-    /// deliberately permissive; the rules decide what matters.
+    /// secret (or a watched honeytoken decoy), not a write. The kernel
+    /// filter that selected it is deliberately permissive; the rules
+    /// decide what matters.
     pub sensitive_read: bool,
     pub ts: SystemTime,
+}
+
+impl FileOpen {
+    pub const HONEYTOKEN_INODE_READ_PREFIX: &str = "@honeytoken-inode-read:";
+    pub const HONEYTOKEN_INODE_DENIED_PREFIX: &str = "@honeytoken-inode-denied:";
+
+    /// Construct a [`FileOpen`] representing an `lsm/file_open` hit on a
+    /// watched honeytoken `(kernel_dev, ino)`.
+    #[must_use]
+    pub fn from_honeytoken_inode(
+        pid: u32,
+        comm: String,
+        kernel_dev: u64,
+        ino: u64,
+        kernel_denied: bool,
+        ts: SystemTime,
+    ) -> Self {
+        let prefix = if kernel_denied {
+            Self::HONEYTOKEN_INODE_DENIED_PREFIX
+        } else {
+            Self::HONEYTOKEN_INODE_READ_PREFIX
+        };
+        Self {
+            pid,
+            comm,
+            path: PathBuf::from(format!("{prefix}{kernel_dev}:{ino}")),
+            flags: 0,
+            truncated: false,
+            sensitive_read: true,
+            ts,
+        }
+    }
+
+    /// If this event originated from `lsm/file_open` on a watched honeytoken
+    /// inode, returns `Some(((kernel_dev, ino), kernel_denied))`.
+    #[must_use]
+    pub fn honeytoken_inode(&self) -> Option<((u64, u64), bool)> {
+        let s = self.path.to_str()?;
+        let (rest, denied) = if let Some(r) = s.strip_prefix(Self::HONEYTOKEN_INODE_DENIED_PREFIX) {
+            (r, true)
+        } else if let Some(r) = s.strip_prefix(Self::HONEYTOKEN_INODE_READ_PREFIX) {
+            (r, false)
+        } else {
+            return None;
+        };
+        let (dev_s, ino_s) = rest.split_once(':')?;
+        let dev = dev_s.parse::<u64>().ok()?;
+        let ino = ino_s.parse::<u64>().ok()?;
+        Some(((dev, ino), denied))
+    }
 }
 
 /// A TCP connection setup observed on this host.

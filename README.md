@@ -112,9 +112,9 @@ RUSTFLAGS='-C target-cpu=native' \
 
 <!-- BEGIN GENERATED: capabilities — edit crates/bowery-analysis/src/attack.rs, then BOWERY_UPDATE_DOCS=1 cargo test -p bowery-analysis -->
 
-The agent watches 7 kernel probes and scores what they produce against 64 detections, mapped onto 31 ATT&CK techniques — **12 covered well, 17 partially, 2 not at all**.
+The agent watches 7 kernel probes and scores what they produce against 69 detections, mapped onto 32 ATT&CK techniques — **12 covered well, 19 partially, 1 not at all**.
 
-**Initial Access** — 1 uncovered  
+**Initial Access** — 1 partial  
 Valid Accounts
 
 **Execution** — 2 partial  
@@ -135,8 +135,8 @@ Clear Linux or Mac System Logs · Dynamic Linker Hijacking · Disable or Modify 
 **Discovery** — 3 partial  
 Account Discovery · System Information Discovery · System Network Connections Discovery
 
-**Lateral Movement** — 1 partial  
-SSH
+**Lateral Movement** — 2 partial  
+SSH · Application Access Token
 
 **Command and Control** — 2 partial, 1 uncovered  
 Ingress Tool Transfer · Web Protocols · Protocol Tunneling

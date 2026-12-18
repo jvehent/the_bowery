@@ -33,7 +33,7 @@ system_info(hostname, uuid, cpu_brand, cpu_count, cpu_logical_cores,
             hardware_model, hardware_vendor, board_model,
             physical_memory_bytes, kernel_version)
 
-# Bowery-internal views (7)
+# Bowery-internal views (8)
 
 bowery_peers(fingerprint_hex)   -- pinned/trusted peers
 bowery_mesh_peers(fingerprint_hex, whisper_addr, agent_version, pinned,
@@ -42,6 +42,10 @@ bowery_monitor_rules(kind, rule_id, pattern, ops, severity)
                   -- operator-configured file/process watches ([monitor] config)
 bowery_yara_rules(rule_id, bytes, received_unix, source_operator_fp, request_id)
                   -- YARA rules distributed to this agent (bowery exec yara)
+bowery_honeytokens(lure_id, template, path, epoch, token_blind_hash,
+                   response_mode, kernel_lsm, canary_addr, rotated_unix_ms,
+                   next_rotation_unix_ms, hits, last_hit_unix_ms, status)
+                  -- deployed honeytoken lures & hit counts (zero raw secrets)
 bowery_baseline_binaries(sha256_hex, first_seen_unix, last_seen_unix,
                          seen_count)
 bowery_alerts(episode_id, suspicion, exe_path, ts_unix_ms)

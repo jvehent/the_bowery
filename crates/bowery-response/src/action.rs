@@ -7,14 +7,17 @@
 //!
 //! When a new action id is introduced, the workflow is:
 //! 1. Add a variant to [`Action`].
-//! 2. Update [`Action::id`] and [`Action::from_id`] to round-trip.
+//! 2. Update [`Action::id`] and [`from_id`] to round-trip.
 //! 3. Update the LLM prompt (`bowery-llm/src/prompt.rs`) so the model
 //!    knows the id is allowed.
 //! 4. Update [`ResponsePolicy`](crate::policy::ResponsePolicy)'s
 //!    default-deny stance: operators have to add the new id to
 //!    `allowed_actions` to opt in.
 
-use std::time::{Duration, SystemTime};
+use std::collections::HashSet;
+use std::path::Component;
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +39,15 @@ pub enum Action {
         /// audit trails can correlate the action with the verdict
         /// that motivated it.
         episode_id: String,
+        /// `/proc/<pid>/stat` field 22 (`starttime` in clock ticks)
+        /// captured when the episode was observed. Prevents PID-reuse
+        /// races between event capture / LLM inference and `SIGKILL`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_start_ticks: Option<u64>,
+        /// `(kernel_dev, ino)` of the process executable captured when
+        /// the episode was observed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_inode: Option<(u64, u64)>,
     },
     /// Add `comm` to the kernel-side LSM blocklist so any subsequent
     /// `execve` from a task whose `comm` matches gets `EPERM`.
@@ -90,8 +102,38 @@ impl Action {
 
     /// All action ids the engine knows how to execute today. Used by
     /// policy parsing to reject typos in `allowed_actions` early.
-    pub fn known_ids() -> &'static [&'static str] {
+    #[must_use]
+    pub const fn known_ids() -> &'static [&'static str] {
         &["kill_process", "block_exec", "block_exec_by_inode"]
+    }
+
+    /// Construct an unpinned `KillProcess` action (used in tests and
+    /// callers without `/proc` capture metadata).
+    #[must_use]
+    pub fn kill_process(pid: u32, episode_id: impl Into<String>) -> Self {
+        Self::KillProcess {
+            pid,
+            episode_id: episode_id.into(),
+            expected_start_ticks: None,
+            expected_inode: None,
+        }
+    }
+
+    /// Construct a `KillProcess` action pinned to the process's observed
+    /// `starttime` ticks and executable `(kernel_dev, ino)`.
+    #[must_use]
+    pub fn kill_process_verified(
+        pid: u32,
+        episode_id: impl Into<String>,
+        expected_start_ticks: Option<u64>,
+        expected_inode: Option<(u64, u64)>,
+    ) -> Self {
+        Self::KillProcess {
+            pid,
+            episode_id: episode_id.into(),
+            expected_start_ticks,
+            expected_inode,
+        }
     }
 }
 
@@ -206,6 +248,8 @@ pub fn from_id(id: &str, episode_id: &str, pid: Option<u32>, comm: Option<&str>)
         "kill_process" => Some(Action::KillProcess {
             pid: pid?,
             episode_id: episode_id.to_string(),
+            expected_start_ticks: None,
+            expected_inode: None,
         }),
         "block_exec" => Some(Action::BlockExec {
             comm: comm?.to_string(),
@@ -220,37 +264,236 @@ pub fn from_id(id: &str, episode_id: &str, pid: Option<u32>, comm: Option<&str>)
     }
 }
 
-/// Paths whose execution must never be blocked, whatever a verdict
-/// says.
-///
-/// The inode key removes the *spoofing* problem — an attacker cannot
-/// make their file share `sshd`'s inode — but it does not remove the
-/// *targeting* one: a verdict that names `/usr/sbin/sshd` would block
-/// the real `sshd`, and now unspoofably. This is the same protection
-/// `DEFAULT_BLOCK_EXEC_DENY_LIST` gives the comm path, keyed on the
-/// thing that actually gets resolved.
-///
-/// Prefix-matched so a distribution's own layout variations
-/// (`/usr/lib/systemd/systemd` and friends) are covered without
-/// enumerating every helper.
+/// Core host daemons and supervisors whose *running instances* must not
+/// be `SIGKILL`ed and whose binaries must never be blocked.
+const PROTECTED_DAEMON_PREFIXES: &[&str] = &[
+    "/usr/sbin/sshd",
+    "/usr/lib/openssh/",
+    "/usr/libexec/openssh/",
+    "/usr/bin/login",
+    "/bin/login",
+    "/sbin/agetty",
+    "/usr/sbin/agetty",
+    "/usr/lib/polkit-1/",
+    "/usr/libexec/polkit-1/",
+    "/usr/lib/systemd/",
+    "/lib/systemd/",
+    "/sbin/init",
+    "/usr/sbin/init",
+    "/usr/bin/dbus-daemon",
+    "/bin/dbus-daemon",
+    "/usr/bin/dbus-broker",
+    "/usr/bin/dbus-broker-launch",
+    "/usr/sbin/cron",
+    "/usr/sbin/crond",
+    // The agent itself. Blocking or killing our own binary means no
+    // restart and no way to undo blocks without single-user mode.
+    "/usr/bin/bowery-agent",
+    "/usr/local/bin/bowery-agent",
+    "/usr/bin/bowery",
+    "/usr/local/bin/bowery",
+];
+
+/// Paths whose execution must never be blocked system-wide, whatever a
+/// verdict says (superset of [`PROTECTED_DAEMON_PREFIXES`]: includes
+/// interactive shells, `sudo`/`su`, `systemctl`, and dynamic linkers).
 const PROTECTED_EXEC_PREFIXES: &[&str] = &[
     "/usr/sbin/sshd",
     "/usr/lib/openssh/",
+    "/usr/libexec/openssh/",
     "/usr/bin/sudo",
+    "/usr/bin/sudo.ws",
+    "/usr/lib/cargo/bin/sudo",
     "/usr/bin/su",
     "/bin/su",
+    "/usr/bin/pkexec",
     "/usr/bin/login",
     "/bin/login",
+    "/sbin/agetty",
+    "/usr/sbin/agetty",
+    "/usr/lib/polkit-1/",
+    "/usr/libexec/polkit-1/",
     "/usr/lib/systemd/",
     "/lib/systemd/",
     "/usr/bin/systemctl",
     "/sbin/init",
     "/usr/sbin/init",
-    // The agent itself. Blocking your own binary means no restart and
-    // no way to undo the block without single-user mode.
+    "/usr/bin/dbus-daemon",
+    "/bin/dbus-daemon",
+    "/usr/bin/dbus-broker",
+    "/usr/bin/dbus-broker-launch",
+    "/usr/sbin/cron",
+    "/usr/sbin/crond",
+    "/bin/sh",
+    "/usr/bin/sh",
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/bin/dash",
+    "/usr/bin/dash",
+    "/bin/zsh",
+    "/usr/bin/zsh",
+    "/lib/ld-linux",
+    "/lib64/ld-linux",
+    "/usr/lib/ld-linux",
+    "/usr/lib64/ld-linux",
+    "/lib/ld-musl",
+    "/usr/lib/ld-musl",
     "/usr/bin/bowery-agent",
+    "/usr/local/bin/bowery-agent",
     "/usr/bin/bowery",
+    "/usr/local/bin/bowery",
 ];
+
+/// Normalize redundant slashes and `.` segments without touching the
+/// filesystem. Returns `None` if relative or containing `..` so callers
+/// treat traversal attempts as disallowed.
+fn normalise_lexical_abs_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_str()?),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    if path.ends_with('/') && out.len() > 1 {
+        out.push('/');
+    }
+    Some(out)
+}
+
+fn matches_prefix_rule(normalised: &str, rule: &str) -> bool {
+    if rule.ends_with('/') || rule.contains("/ld-linux") || rule.contains("/ld-musl") {
+        normalised.starts_with(rule)
+    } else {
+        normalised == rule
+    }
+}
+
+fn is_dynamic_linker_path(normalised: &str) -> bool {
+    let under_lib = normalised.starts_with("/lib/")
+        || normalised.starts_with("/lib64/")
+        || normalised.starts_with("/usr/lib/")
+        || normalised.starts_with("/usr/lib64/");
+    if !under_lib {
+        return false;
+    }
+    std::path::Path::new(normalised)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("ld-linux") || name.starts_with("ld-musl"))
+}
+
+#[cfg(unix)]
+fn collect_inodes_for_prefixes(prefixes: &[&str], include_ld: bool) -> HashSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut set = HashSet::new();
+    let mut record_path = |p: &std::path::Path| {
+        if let Ok(md) = std::fs::metadata(p)
+            && md.is_file()
+        {
+            set.insert((kernel_dev_from_stat_dev(md.dev()), md.ino()));
+        }
+    };
+
+    record_path(std::path::Path::new("/proc/self/exe"));
+
+    for &entry in prefixes {
+        if entry.ends_with('/') {
+            if let Ok(rd) = std::fs::read_dir(entry) {
+                for item in rd.flatten() {
+                    record_path(&item.path());
+                }
+            }
+        } else {
+            record_path(std::path::Path::new(entry));
+        }
+    }
+
+    if include_ld {
+        for dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for item in rd.flatten() {
+                    let p = item.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(&p) {
+                            for sub_item in sub.flatten() {
+                                let sp = sub_item.path();
+                                if sp.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                    n.starts_with("ld-linux") || n.starts_with("ld-musl")
+                                }) {
+                                    record_path(&sp);
+                                }
+                            }
+                        }
+                    } else if p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("ld-linux") || n.starts_with("ld-musl"))
+                    {
+                        record_path(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    set
+}
+
+#[cfg(unix)]
+fn protected_exec_inodes() -> &'static HashSet<(u64, u64)> {
+    static INODES: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    INODES.get_or_init(|| collect_inodes_for_prefixes(PROTECTED_EXEC_PREFIXES, true))
+}
+
+#[cfg(unix)]
+fn protected_daemon_inodes() -> &'static HashSet<(u64, u64)> {
+    static INODES: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    INODES.get_or_init(|| collect_inodes_for_prefixes(PROTECTED_DAEMON_PREFIXES, false))
+}
+
+/// True iff `(kernel_dev, ino)` belongs to a protected critical binary,
+/// shell, dynamic linker, or the agent itself (must never be added to
+/// `BLOCKED_INODES`).
+#[must_use]
+pub fn is_protected_exec_inode(kernel_dev: u64, ino: u64) -> bool {
+    #[cfg(unix)]
+    {
+        protected_exec_inodes().contains(&(kernel_dev, ino))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (kernel_dev, ino);
+        false
+    }
+}
+
+/// True iff `(kernel_dev, ino)` belongs to a critical host daemon or
+/// supervisor (must never be `SIGKILL`ed by `ProcessKillEngine`, even if
+/// an attacker spoofs or recycles PIDs). Interactive shells are
+/// deliberately excluded here so `KillProcess` can still terminate an
+/// active reverse shell while `BlockExecByInode` refuses to brick `/bin/sh`
+/// host-wide.
+#[must_use]
+pub fn is_protected_daemon_inode(kernel_dev: u64, ino: u64) -> bool {
+    #[cfg(unix)]
+    {
+        protected_daemon_inodes().contains(&(kernel_dev, ino))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (kernel_dev, ino);
+        false
+    }
+}
 
 /// Re-encode a userspace `st_dev` into the `dev_t` the kernel holds in
 /// `super_block.s_dev`.
@@ -279,17 +522,56 @@ pub const fn kernel_dev_from_stat_dev(st_dev: u64) -> u64 {
 /// Is this a path the agent must refuse to make unexecutable?
 #[must_use]
 pub fn is_protected_exec_path(path: &str) -> bool {
-    PROTECTED_EXEC_PREFIXES.iter().any(|p| path.starts_with(p))
+    let Some(normalised) = normalise_lexical_abs_path(path) else {
+        // Relative or `..`-containing paths cannot safely name a target
+        // executable; treat them as disallowed.
+        return true;
+    };
+    is_dynamic_linker_path(&normalised)
+        || PROTECTED_EXEC_PREFIXES
+            .iter()
+            .any(|rule| matches_prefix_rule(&normalised, rule))
+}
+
+/// Build a [`Action::BlockExecByInode`] from an already-captured
+/// `(kernel_dev, ino)` pair (e.g. from `/proc/<pid>/exe` at exec time),
+/// enforcing both path and protected-inode checks without re-opening a
+/// mutable filesystem path.
+#[must_use]
+pub fn block_exec_by_resolved_inode(
+    kernel_dev: u64,
+    ino: u64,
+    path: &str,
+    episode_id: &str,
+) -> Option<Action> {
+    if kernel_dev == 0 || ino == 0 {
+        return None;
+    }
+    if !path.is_empty() && !path.starts_with("/memfd:") && !path.starts_with("memfd:") {
+        let stripped = path.strip_suffix(" (deleted)").unwrap_or(path);
+        if is_protected_exec_path(stripped) {
+            return None;
+        }
+    }
+    if is_protected_exec_inode(kernel_dev, ino) {
+        return None;
+    }
+    Some(Action::BlockExecByInode {
+        dev: kernel_dev,
+        ino,
+        path: path.to_string(),
+        episode_id: episode_id.to_string(),
+    })
 }
 
 /// Build a [`Action::BlockExecByInode`] for `path`, resolving the inode
-/// the kernel knows it by.
+/// the kernel knows it by without following leaf symlinks.
 ///
 /// Deliberately not reachable from [`from_id`]: it needs a real path to
-/// `stat`, and this is where the refusal to unexecutable a critical
-/// binary lives. Returns `None` when the path is protected or cannot be
-/// stat'd — a block that cannot be resolved must not become a block on
-/// something else.
+/// `lstat`, and this is where the refusal to unexecutable a critical
+/// binary lives. Returns `None` when `path` is protected, is a symlink
+/// or non-regular file, canonicalizes to a protected path, resolves to a
+/// protected `(dev, ino)` (hardlink defense), or cannot be stat'd.
 #[must_use]
 pub fn block_exec_by_inode_for(path: &str, episode_id: &str) -> Option<Action> {
     if is_protected_exec_path(path) {
@@ -298,12 +580,27 @@ pub fn block_exec_by_inode_for(path: &str, episode_id: &str) -> Option<Action> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let md = std::fs::metadata(path).ok()?;
+        let lstat = std::fs::symlink_metadata(path).ok()?;
+        if !lstat.file_type().is_file() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(path).ok()?;
+        if is_protected_exec_path(&canon.to_string_lossy()) {
+            return None;
+        }
+        // Verify canonicalize landed on the exact same regular file we lstat'd.
+        let canon_md = std::fs::symlink_metadata(&canon).ok()?;
+        if canon_md.dev() != lstat.dev() || canon_md.ino() != lstat.ino() {
+            return None;
+        }
+        let dev = kernel_dev_from_stat_dev(lstat.dev());
+        let ino = lstat.ino();
+        if is_protected_exec_inode(dev, ino) {
+            return None;
+        }
         Some(Action::BlockExecByInode {
-            // Kernel encoding, not the one `stat` hands userspace — see
-            // `kernel_dev_from_stat_dev`.
-            dev: kernel_dev_from_stat_dev(md.dev()),
-            ino: md.ino(),
+            dev,
+            ino,
             path: path.to_string(),
             episode_id: episode_id.to_string(),
         })
@@ -313,11 +610,6 @@ pub fn block_exec_by_inode_for(path: &str, episode_id: &str) -> Option<Action> {
         let _ = (path, episode_id);
         None
     }
-}
-
-/// Convenience for tests and audit-log filters.
-pub fn _suppress_unused_duration() -> Duration {
-    Duration::ZERO
 }
 
 #[cfg(test)]
@@ -347,7 +639,9 @@ mod tests {
         let action = from_id("kill_process", "ep-x", Some(42), None).unwrap();
         assert_eq!(action.id(), "kill_process");
         match action {
-            Action::KillProcess { pid, episode_id } => {
+            Action::KillProcess {
+                pid, episode_id, ..
+            } => {
                 assert_eq!(pid, 42);
                 assert_eq!(episode_id, "ep-x");
             }
@@ -422,9 +716,16 @@ mod tests {
     fn critical_binaries_can_never_be_made_unexecutable() {
         for p in [
             "/usr/sbin/sshd",
+            "/usr//sbin/./sshd",
+            "/usr/sbin/../sbin/sshd",
             "/usr/lib/openssh/sshd-session",
+            "/usr/libexec/openssh/sshd-session",
             "/usr/bin/sudo",
             "/bin/su",
+            "/bin/sh",
+            "/bin/bash",
+            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
             "/usr/lib/systemd/systemd",
             "/usr/bin/bowery-agent",
         ] {
@@ -434,6 +735,29 @@ mod tests {
                 "{p} must never yield a block action"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_self_inode_are_rejected_by_block_exec_by_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.bin");
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+        let link = dir.path().join("evil-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            block_exec_by_inode_for(&link.display().to_string(), "ep-sym").is_none(),
+            "symlink must never be resolved into a BLOCKED_INODES entry"
+        );
+
+        // Hardlink / direct inode to /proc/self/exe must also be rejected via
+        // protected_exec_inodes().
+        let self_exe = std::fs::canonicalize("/proc/self/exe").unwrap();
+        assert!(
+            block_exec_by_inode_for(&self_exe.display().to_string(), "ep-self").is_none(),
+            "the running binary's own inode must never be blockable"
+        );
     }
 
     #[test]
