@@ -43,3 +43,6 @@ tarpaulin-report.html
 
 # Build outputs from deploy/remote/package-agent.sh (binaries + tarballs)
 deploy/remote/dist/
+
+# Built mdBook technical manual output
+/manual/book/

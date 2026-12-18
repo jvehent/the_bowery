@@ -1,0 +1,33 @@
+[book]
+title = "The Bowery — Technical Manual"
+description = "In-depth technical manual and operator reference for The Bowery distributed peer-to-peer Linux EDR"
+authors = ["Julien Vehent"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/jvehent/the_bowery"
+edit-url-template = "https://github.com/jvehent/the_bowery/edit/main/manual/{path}"
+site-url = "/the_bowery/"
+no-section-label = false
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3

@@ -17,6 +17,8 @@ A distributed Linux EDR built around a peer-to-peer **whispering protocol**: age
 
 ## Getting started
 
+[**Technical Manual (GitHub Pages)**](https://jvehent.github.io/the_bowery/) ([source](manual/src/SUMMARY.md)) is the complete technical manual and operator reference — covering system architecture, the Edge Diode & `bowery-dropbox` DMZ relay, split-key Honeytokens & 5-encoding DLP, eBPF sensors, configuration, the 30-table SQL surface, incident playbooks, threat model, and FAQ.
+
 [**USAGE.md**](USAGE.md) walks a new operator from an empty machine to a
 running fleet: concepts, build (including the pinned `bpf-linker` and the
 architecture-neutral eBPF object), signed enrollment, the everyday
