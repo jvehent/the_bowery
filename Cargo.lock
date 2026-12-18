@@ -545,6 +545,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "bowery-dropbox"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bowery-crypto",
+ "bowery-proto",
+ "bowery-whisper",
+ "clap",
+ "ed25519-dalek",
+ "humantime-serde",
+ "prost",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bowery-ebpf-loader"
 version = "0.2.0"
 dependencies = [

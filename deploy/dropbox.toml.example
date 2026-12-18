@@ -1,0 +1,29 @@
+# Bowery DMZ Dead-Drop Broker (`bowery-dropbox`) configuration.
+# Install at /etc/bowery/dropbox.toml on an isolated DMZ host with NO Tailscale
+# and zero outbound firewall allowances.
+
+identity_path    = "/var/lib/bowery-dropbox/identity.key"
+bind_addr        = "0.0.0.0:443"
+cluster_id       = "bowery"
+revocations_path = "/var/lib/bowery-dropbox/revocations.b64"
+
+# Operator Ed25519 verifying keys (base64). Authorises EdgeIngress grants,
+# RevokePush, and explicit single-target reverse SQL queries.
+operators_pubkeys_b64 = []
+
+# Trusted mesh bridge Ed25519 verifying keys (base64). Permitted to dial in
+# from the protected network and drain X25519-sealed edge batches.
+bridges_pubkeys_b64 = []
+
+# Per-sender ring isolation caps (flooding one edge node never evicts another).
+per_sender_max_items = 2048
+per_sender_max_bytes = 16777216
+max_tracked_senders  = 1024
+
+# Per-sender ingress token bucket.
+edge_rate_per_sec = 8.0
+edge_burst        = 32.0
+
+# Hard bounds on opt-in single-target reverse SQL relays.
+reverse_sql_max_timeout = "30s"
+reverse_sql_max_chunks  = 512
