@@ -136,6 +136,15 @@ pub const TABLES: &[Table] = &[
         columns: "lure_id, template, path, epoch, token_blind_hash, response_mode, kernel_lsm, \
                   canary_addr, rotated_unix_ms, next_rotation_unix_ms, hits, last_hit_unix_ms, status",
     },
+    Table {
+        name: "bowery_edge_events",
+        about: "off-host mirrored high-signal events pulled from untrusted edge hosts by a \
+                `[bridge]` agent — remains queryable even after an edge host is disconnected \
+                or revoked",
+        columns: "edge_fp, seq, ts_unix_ms, kind, pid, ppid, uid, comm, exe_path, args, \
+                  exit_code, net_family, dst_addr, dst_port, local_port, local_addr, direction, \
+                  path, file_op, open_flags",
+    },
     // ---- live host state, read at query time ----
     Table {
         name: "processes",
@@ -329,6 +338,12 @@ pub const EXAMPLES: &[Example] = &[
         question: "Which honeytoken decoys are deployed, and have any been tripped?",
         sql: "SELECT lure_id, template, path, epoch, response_mode, hits, status \
               FROM bowery_honeytokens ORDER BY hits DESC, lure_id",
+    },
+    Example {
+        question: "What high-signal events were mirrored from untrusted edge hosts?",
+        sql: "SELECT edge_fp, seq, datetime(ts_unix_ms/1000,'unixepoch') AS t, kind, comm, \
+              exe_path, args, path, dst_addr, dst_port FROM bowery_edge_events \
+              ORDER BY ts_unix_ms DESC LIMIT 50",
     },
 ];
 

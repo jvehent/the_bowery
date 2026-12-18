@@ -570,50 +570,109 @@ pub fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Strip terminal escape / control characters (including ANSI CSI and OSC 52
-/// sequences) and enforce a hard character cap on text received from untrusted
-/// edge hosts.
+/// Strip terminal escape / control characters (including ANSI CSI, OSC 52,
+/// DCS/APC, VT100 intermediate sequences, 8-bit C1 controls, and Unicode Bidi
+/// direction-override codepoints) and enforce a hard character cap on text
+/// received from untrusted edge hosts.
 #[must_use]
 pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_chars));
+    let mut count = 0usize;
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if out.chars().count() >= max_chars {
+        if count >= max_chars {
             break;
         }
         if ch == '\x1b' {
-            // Skip ANSI CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL` / `ESC \`).
             match chars.peek().copied() {
                 Some('[') => {
                     let _ = chars.next();
-                    for c in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&c) {
+                    while let Some(&c) = chars.peek() {
+                        if ('\x20'..='\x3f').contains(&c) {
+                            let _ = chars.next();
+                        } else {
                             break;
                         }
+                    }
+                    if let Some(&c) = chars.peek()
+                        && ('\x40'..='\x7e').contains(&c)
+                    {
+                        let _ = chars.next();
                     }
                 }
-                Some(']') => {
+                Some(']' | 'P' | 'X' | '^' | '_') => {
                     let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    consume_until_string_terminator(&mut chars);
+                }
+                Some(c) if ('\x20'..='\x2f').contains(&c) => {
+                    while let Some(&ic) = chars.peek() {
+                        if ('\x20'..='\x2f').contains(&ic) {
                             let _ = chars.next();
+                        } else {
                             break;
                         }
                     }
+                    if let Some(&fc) = chars.peek()
+                        && ('\x30'..='\x7e').contains(&fc)
+                    {
+                        let _ = chars.next();
+                    }
+                }
+                Some(c) if ('\x30'..='\x7e').contains(&c) => {
+                    let _ = chars.next();
                 }
                 _ => {}
             }
             continue;
         }
-        if ch.is_control() && ch != '\t' && ch != '\n' {
+        if ch == '\u{009b}' {
+            while let Some(&c) = chars.peek() {
+                if ('\x20'..='\x3f').contains(&c) {
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&c) = chars.peek()
+                && ('\x40'..='\x7e').contains(&c)
+            {
+                let _ = chars.next();
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+        ) {
+            consume_until_string_terminator(&mut chars);
+            continue;
+        }
+        if (ch.is_control() && ch != '\t' && ch != '\n') || is_bidi_control(ch) {
             continue;
         }
         out.push(ch);
+        count += 1;
     }
     out
+}
+
+fn consume_until_string_terminator(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            let _ = chars.next();
+            break;
+        }
+    }
+}
+
+const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+    )
 }
 
 fn sanitize_alert_fields(alert: &mut Alert) {

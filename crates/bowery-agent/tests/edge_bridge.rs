@@ -290,3 +290,180 @@ async fn edge_streams_alerts_and_eventlog_via_dropbox_to_bridge_with_proxy_whisp
     peer_agent.shutdown().await.unwrap();
     dropbox.shutdown().await;
 }
+
+#[tokio::test]
+async fn reverse_sql_via_dropbox_enforces_opt_in_and_sanitizes_terminal_output() {
+    use bowery_cli::exec::{CollectSink, ViaDropbox, sql_via_dropbox};
+    use bowery_proto::SqlValueKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let operator = Identity::generate();
+    let op_key_path = dir.path().join("operator.key");
+    operator.save(&op_key_path).unwrap();
+    let op_pk_b64 = BASE64.encode(operator.verifying_key().as_bytes());
+
+    let bridge_id = Identity::generate();
+    let bridge_seal = SealKey::generate();
+
+    let edge_closed_id = Arc::new(Identity::generate());
+    let edge_open_id = Arc::new(Identity::generate());
+
+    let closed_grant_path = dir.path().join("closed-grant.b64");
+    mint_grant_with_role(
+        &op_key_path,
+        &edge_closed_id.fingerprint().to_hex(),
+        "sql-cluster",
+        CliGrantRole::Edge,
+        None,
+        Some(closed_grant_path.clone()),
+    )
+    .unwrap();
+
+    let open_grant_path = dir.path().join("open-grant.b64");
+    mint_grant_with_role(
+        &op_key_path,
+        &edge_open_id.fingerprint().to_hex(),
+        "sql-cluster",
+        CliGrantRole::Edge,
+        None,
+        Some(open_grant_path.clone()),
+    )
+    .unwrap();
+
+    let dropbox = Dropbox::start(&DropboxConfig {
+        identity_path: dir.path().join("dropbox.key"),
+        bind_addr: loopback(),
+        cluster_id: "sql-cluster".into(),
+        revocations_path: dir.path().join("dropbox-rev.b64"),
+        operators_pubkeys_b64: vec![op_pk_b64.clone()],
+        bridges_pubkeys_b64: Vec::new(),
+        ..DropboxConfig::default()
+    })
+    .unwrap();
+    let via = ViaDropbox {
+        addr: dropbox.local_addr(),
+        fp_hex: dropbox.fingerprint().to_hex(),
+        pubkey_b64: BASE64.encode(dropbox.verifying_key().as_bytes()),
+    };
+
+    let make_edge_cfg = |tag: &str, grant_path: PathBuf, allow_reverse_sql: bool| {
+        let mut cfg = Config::default();
+        cfg.known_neighbors.path = dir.path().join(format!("{tag}-kn.json"));
+        cfg.known_neighbors.revocations_path = dir.path().join(format!("{tag}-rev.b64"));
+        cfg.baseline.path = PathBuf::from(":memory:");
+        cfg.eventlog.enabled = false;
+        cfg.operators.pubkeys_b64 = vec![op_pk_b64.clone()];
+        cfg.edge.enabled = true;
+        cfg.edge.dropbox_addr = Some(via.addr);
+        cfg.edge.dropbox_fp = Some(via.fp_hex.clone());
+        cfg.edge.dropbox_pubkey_b64 = Some(via.pubkey_b64.clone());
+        cfg.edge.grant_path = Some(grant_path);
+        cfg.edge.bridge_fp = Some(bridge_id.fingerprint().to_hex());
+        cfg.edge.bridge_seal_pubkey_b64 = Some(bridge_seal.public_key().to_base64());
+        cfg.edge.flush_interval = Duration::from_millis(50);
+        cfg.edge.allow_reverse_sql = allow_reverse_sql;
+        cfg
+    };
+
+    let edge_closed = Agent::start(
+        make_edge_cfg("closed", closed_grant_path, false),
+        edge_closed_id.clone(),
+        Box::new(NoopEventSource),
+    )
+    .await
+    .unwrap();
+
+    let edge_open = Agent::start(
+        make_edge_cfg("open", open_grant_path, true),
+        edge_open_id.clone(),
+        Box::new(NoopEventSource),
+    )
+    .await
+    .unwrap();
+
+    let closed_pk_b64 = BASE64.encode(edge_closed_id.verifying_key().as_bytes());
+    let open_pk_b64 = BASE64.encode(edge_open_id.verifying_key().as_bytes());
+
+    // Wait for edge_open's outbound registration frame to land on dropbox, then
+    // verify the end-to-end signed SQL round-trip and terminal escape stripping.
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let open_sink = loop {
+        let mut sink = CollectSink::default();
+        let res = sql_via_dropbox(
+            op_key_path.clone(),
+            via.clone(),
+            edge_open_id.fingerprint().to_hex(),
+            open_pk_b64.clone(),
+            "SELECT 42 AS answer, char(27) || '[31mRED' || char(27) || ']52;c;YWJj' || char(7) || 'clean' AS untrusted"
+                .into(),
+            Duration::from_secs(3),
+            false,
+            &mut sink,
+        )
+        .await;
+        match res {
+            Ok(()) => break sink,
+            Err(e) if e.to_string().contains("peer_unreachable") => {
+                assert!(
+                    tokio::time::Instant::now() < reg_deadline,
+                    "edge_open failed to register with dropbox in time"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("unexpected reverse SQL failure for opted-in edge: {e:#}"),
+        }
+    };
+
+    assert_eq!(open_sink.columns, vec!["answer", "untrusted"]);
+    assert_eq!(open_sink.rows.len(), 1);
+    assert_eq!(
+        open_sink.rows[0].agent_fp,
+        edge_open_id.fingerprint().as_bytes()
+    );
+    assert_eq!(
+        open_sink.rows[0].values[0].value,
+        Some(SqlValueKind::Integer(42))
+    );
+    assert_eq!(
+        open_sink.rows[0].values[1].value,
+        Some(SqlValueKind::Text("REDclean".into()))
+    );
+
+    // Wait for edge_closed to connect (not `peer_unreachable`), and prove that
+    // `allow_reverse_sql = false` rejects reverse SQL with `policy_denied`.
+    let closed_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let mut closed_sink = CollectSink::default();
+        let err = sql_via_dropbox(
+            op_key_path.clone(),
+            via.clone(),
+            edge_closed_id.fingerprint().to_hex(),
+            closed_pk_b64.clone(),
+            "SELECT 1".into(),
+            Duration::from_secs(3),
+            false,
+            &mut closed_sink,
+        )
+        .await
+        .expect_err("edge with allow_reverse_sql = false must refuse reverse SQL");
+        let msg = err.to_string();
+        if msg.contains("peer_unreachable") {
+            assert!(
+                tokio::time::Instant::now() < closed_deadline,
+                "edge_closed failed to connect to dropbox in time"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        assert!(
+            msg.contains("policy_denied"),
+            "expected policy_denied error, got: {msg}"
+        );
+        assert!(closed_sink.rows.is_empty());
+        break;
+    }
+
+    edge_closed.shutdown().await.unwrap();
+    edge_open.shutdown().await.unwrap();
+    dropbox.shutdown().await;
+}

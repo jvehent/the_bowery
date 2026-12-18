@@ -364,15 +364,36 @@ enum ExecCommand {
         /// Path to the operator's identity key file.
         #[arg(long)]
         operator_key: PathBuf,
-        /// Agent's whisper bind address (e.g. `127.0.0.1:9902`).
-        #[arg(long)]
-        agent_addr: SocketAddr,
-        /// Hex-encoded fingerprint of the agent's identity key.
+        /// Agent's whisper bind address (e.g. `127.0.0.1:9902`). Required
+        /// unless routing a single-target query through `--via`.
+        #[arg(long, required_unless_present = "via")]
+        agent_addr: Option<SocketAddr>,
+        /// Hex-encoded fingerprint of the target agent's identity key.
         #[arg(long)]
         agent_fp: String,
-        /// Base64-encoded Ed25519 verifying key of the agent.
+        /// Base64-encoded Ed25519 verifying key of the target agent.
         #[arg(long)]
         agent_pubkey_b64: String,
+        /// Route a single-target reverse-stream SQL query through a
+        /// `bowery-dropbox` DMZ broker (`host:port`, e.g. `203.0.113.10:443`)
+        /// to an edge agent configured with `[edge] allow_reverse_sql = true`.
+        /// Requires `--dropbox-fp` and `--dropbox-pubkey-b64`; incompatible
+        /// with `--fanout`.
+        #[arg(
+            long = "via",
+            visible_alias = "via-dropbox-addr",
+            requires_all = ["dropbox_fp", "dropbox_pubkey_b64"],
+            conflicts_with = "fanout"
+        )]
+        via: Option<SocketAddr>,
+        /// Hex-encoded 32-byte fingerprint of the `bowery-dropbox` broker
+        /// (required with `--via`).
+        #[arg(long)]
+        dropbox_fp: Option<String>,
+        /// Base64-encoded Ed25519 verifying key of the `bowery-dropbox`
+        /// broker (required with `--via`).
+        #[arg(long)]
+        dropbox_pubkey_b64: Option<String>,
         /// SQL string evaluated by `bowery-sql` against the
         /// agent's native Phase-9 tables (e.g. `processes`,
         /// `listening_ports`, `users`).
@@ -1181,6 +1202,9 @@ impl Cli {
                         agent_addr,
                         agent_fp,
                         agent_pubkey_b64,
+                        via,
+                        dropbox_fp,
+                        dropbox_pubkey_b64,
                         sql,
                         timeout,
                         fanout,
@@ -1202,18 +1226,46 @@ impl Cli {
                     .build()
                     .context("building tokio runtime")?;
                 let mut sink = exec::make_stdout_sink(format, fanout);
-                runtime.block_on(exec::sql(
-                    operator_key,
-                    agent_addr,
-                    agent_fp,
-                    agent_pubkey_b64,
-                    peer_pubkeys_b64,
-                    sql,
-                    timeout,
-                    fanout,
-                    verbose_whisper,
-                    sink.as_mut(),
-                ))?;
+                if let Some(via_addr) = via {
+                    if fanout {
+                        anyhow::bail!(
+                            "--via is single-target only and cannot be combined with --fanout"
+                        );
+                    }
+                    let (Some(db_fp), Some(db_pubkey)) = (dropbox_fp, dropbox_pubkey_b64) else {
+                        anyhow::bail!("--via requires --dropbox-fp and --dropbox-pubkey-b64");
+                    };
+                    runtime.block_on(exec::sql_via_dropbox(
+                        operator_key,
+                        exec::ViaDropbox {
+                            addr: via_addr,
+                            fp_hex: db_fp,
+                            pubkey_b64: db_pubkey,
+                        },
+                        agent_fp,
+                        agent_pubkey_b64,
+                        sql,
+                        timeout,
+                        verbose_whisper,
+                        sink.as_mut(),
+                    ))?;
+                } else {
+                    let Some(addr) = agent_addr else {
+                        anyhow::bail!("--agent-addr is required unless --via is specified");
+                    };
+                    runtime.block_on(exec::sql(
+                        operator_key,
+                        addr,
+                        agent_fp,
+                        agent_pubkey_b64,
+                        peer_pubkeys_b64,
+                        sql,
+                        timeout,
+                        fanout,
+                        verbose_whisper,
+                        sink.as_mut(),
+                    ))?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
             Command::Exec {

@@ -25,10 +25,23 @@ use bowery_proto::{
 };
 
 use bowery_whisper::tls::PinnedCertVerifier;
-use bowery_whisper::transport::BoweryEndpoint;
+use bowery_whisper::transport::{ALPN, ALPN_H3, BoweryEndpoint, TransportOptions};
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
 use clap::ValueEnum;
 use ed25519_dalek::VerifyingKey;
+
+/// Connection parameters for routing a single-target reverse-stream SQL query
+/// through a standalone `bowery-dropbox` DMZ broker to an opted-in edge host
+/// (`[edge] allow_reverse_sql = true`).
+#[derive(Debug, Clone)]
+pub struct ViaDropbox {
+    /// QUIC UDP address of `bowery-dropbox` (e.g. `203.0.113.10:443`).
+    pub addr: SocketAddr,
+    /// 64-char hex fingerprint of `bowery-dropbox`'s identity key.
+    pub fp_hex: String,
+    /// Base64-encoded Ed25519 verifying key of `bowery-dropbox`.
+    pub pubkey_b64: String,
+}
 
 /// Output format for the streamed SQL rows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -298,14 +311,16 @@ pub async fn sql(
                     }
                 }
                 Some(OperatorResultBody::Error(e)) => {
+                    let msg = sanitize_terminal_cell(&e.message);
+                    let kind = sanitize_terminal_cell(&e.kind);
                     trace.note(&format!(
                         "error from {}: {} ({})",
                         trace.label(&sender.to_string()),
-                        e.message,
-                        e.kind
+                        msg,
+                        kind
                     ));
-                    eprintln!("agent refused query: {} ({})", e.message, e.kind);
-                    bail!("sql query failed: {}", e.kind);
+                    eprintln!("agent refused query: {msg} ({kind})");
+                    bail!("sql query failed: {kind}");
                 }
                 Some(OperatorResultBody::RevokeReport(_)) => {
                     bail!("agent replied with a RevokeReport to a SQL request");
@@ -334,6 +349,225 @@ pub async fn sql(
         Ok(Err(e)) => Err(e),
         Err(_) => bail!("sql query timed out after {exchange_timeout:?}"),
     }
+}
+
+/// Execute a single-target Phase-9 SQL query against an opted-in edge host
+/// (`[edge] allow_reverse_sql = true`) relayed over its outbound QUIC
+/// connection to `bowery-dropbox`.
+///
+/// Security invariants:
+/// - Single-target only (`fanout` is structurally absent and `SqlQuery.peers`
+///   contains strictly `[target_fp]`).
+/// - Attaches a fresh `OperatorAuthorization` signed by `operator_key` so
+///   both `bowery-dropbox` and the edge agent verify the operator's signature
+///   over the exact SQL string directly.
+/// - Every `SqlChunk` MUST be signed end-to-end by `target_fp`; a compromised
+///   `bowery-dropbox` cannot forge or modify SQL rows (`dropbox_fp` is only
+///   permitted to sign `OperatorResultBody::Error` diagnostics such as
+///   `policy_denied` or `peer_unreachable`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn sql_via_dropbox(
+    operator_key: PathBuf,
+    via: ViaDropbox,
+    target_fp_hex: String,
+    target_pubkey_b64: String,
+    sql: String,
+    timeout: Duration,
+    verbose_whisper: bool,
+    sink: &mut dyn SqlSink,
+) -> Result<()> {
+    let mut trace = WhisperTrace::new(verbose_whisper);
+    let identity = Arc::new(
+        Identity::load(&operator_key)
+            .with_context(|| format!("loading operator key from {}", operator_key.display()))?,
+    );
+
+    let target_fp = parse_fingerprint(&target_fp_hex)?;
+    let target_vk = parse_verifying_key(&target_pubkey_b64)?;
+    let dropbox_fp = parse_fingerprint(&via.fp_hex)?;
+    let dropbox_vk = parse_verifying_key(&via.pubkey_b64)?;
+
+    let mut resolver = StaticResolver::new();
+    let inserted_target = resolver.insert(target_vk);
+    if inserted_target != target_fp {
+        bail!(
+            "agent_pubkey_b64 fingerprint {inserted_target} doesn't match --agent-fp {target_fp}"
+        );
+    }
+    let inserted_dropbox = resolver.insert(dropbox_vk);
+    if inserted_dropbox != dropbox_fp {
+        bail!(
+            "dropbox_pubkey_b64 fingerprint {inserted_dropbox} doesn't match --dropbox-fp {dropbox_fp}"
+        );
+    }
+    let resolver = Arc::new(resolver);
+
+    let bind_addr: SocketAddr = if via.addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let transport_opts = TransportOptions {
+        alpn_protocols: vec![ALPN_H3.to_vec(), ALPN.to_vec()],
+        max_concurrent_bidi_streams: 0,
+        ..TransportOptions::default()
+    };
+    let endpoint = BoweryEndpoint::bind_client_only(identity.clone(), bind_addr, transport_opts)
+        .context("binding operator client-only endpoint")?;
+
+    let operator_fp = identity.fingerprint();
+    let sealer = Sealer::new(identity.clone());
+    let envelope_verifier = Verifier::new(resolver.clone(), operator_fp);
+
+    let dial_verifier = Arc::new(PinnedCertVerifier::expecting(resolver.clone(), dropbox_fp));
+    let conn = endpoint
+        .dial(dial_verifier, via.addr)
+        .await
+        .with_context(|| format!("dialing bowery-dropbox at {}", via.addr))?;
+
+    let request_id = format!("op-{}", current_unix_ms());
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    let body = OperatorCommandBody::Sql(SqlQuery {
+        sql,
+        fanout: false,
+        peers: vec![target_fp.as_bytes().to_vec()],
+    });
+    let auth =
+        bowery_whisper::forwarding::sign_operator_authorization(&identity, &request_id, &body);
+    let cmd = OperatorCommand {
+        forwarded_from_operator: prost::Message::encode_to_vec(&auth),
+        request_id: request_id.clone(),
+        timeout_ms,
+        command: Some(body),
+    };
+    trace.sent_query(&dropbox_fp.to_string(), &request_id, false, true);
+    trace.message(
+        &format!(
+            "--> full message via dropbox {} -> edge {}",
+            trace.label(&dropbox_fp.to_string()),
+            trace.label(&target_fp.to_string())
+        ),
+        None,
+        &render_command(&cmd),
+    );
+    let outbound = sealer.seal_for(&dropbox_fp, &WhisperPayload::operator_command(cmd));
+
+    let exchange_timeout = timeout + Duration::from_secs(2);
+    let exchange = async {
+        conn.send_envelope(&outbound)
+            .await
+            .context("sending OperatorCommand to bowery-dropbox")?;
+
+        let mut last_columns: Vec<String> = Vec::new();
+        loop {
+            let bytes = conn
+                .recv_envelope()
+                .await
+                .context("awaiting reverse SqlChunk envelope via bowery-dropbox")?;
+            let opened = envelope_verifier
+                .open(&bytes)
+                .context("verifying reverse SqlChunk envelope")?;
+            let sender = opened.sender;
+            let env_meta = EnvelopeMeta::from_sealed(&bytes, &opened);
+            let result = match opened.payload.body {
+                Some(Body::OperatorResult(r)) => r,
+                other => bail!("unexpected body on reverse SQL stream: {other:?}"),
+            };
+            if result.request_id != request_id {
+                bail!(
+                    "reverse SQL echoed request_id={:?}, expected {:?}",
+                    result.request_id,
+                    request_id
+                );
+            }
+            trace.message(
+                &format!("<-- full message from {}", trace.label(&sender.to_string())),
+                Some(&env_meta),
+                &render_result(&result),
+            );
+            match result.result {
+                Some(OperatorResultBody::SqlChunk(chunk)) => {
+                    verify_reverse_sql_sender(true, sender, target_fp, dropbox_fp)?;
+                    let SqlChunk {
+                        columns: chunk_cols,
+                        rows,
+                        end,
+                        agent_fp: declared_fp,
+                    } = chunk;
+                    trace.chunk(
+                        &sender.to_string(),
+                        &hex_fp(&declared_fp),
+                        rows.len(),
+                        chunk_cols.len(),
+                        end,
+                        bytes.len(),
+                    );
+                    let agent_fp = sender.as_bytes().to_vec();
+                    let columns: Vec<String> = if chunk_cols.is_empty() {
+                        last_columns.clone()
+                    } else {
+                        last_columns.clone_from(&chunk_cols);
+                        chunk_cols
+                    };
+                    sink.header(&columns);
+                    for row in rows {
+                        sink.row(&columns, &agent_fp, &row);
+                    }
+                    if end {
+                        trace.summary();
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                }
+                Some(OperatorResultBody::Error(e)) => {
+                    verify_reverse_sql_sender(false, sender, target_fp, dropbox_fp)?;
+                    let msg = sanitize_terminal_cell(&e.message);
+                    let kind = sanitize_terminal_cell(&e.kind);
+                    trace.note(&format!(
+                        "error from {}: {} ({})",
+                        trace.label(&sender.to_string()),
+                        msg,
+                        kind
+                    ));
+                    eprintln!("reverse sql refused: {msg} ({kind})");
+                    bail!("sql query failed: {kind}");
+                }
+                other => {
+                    bail!("unexpected OperatorResult variant on reverse SQL stream: {other:?}");
+                }
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(exchange_timeout, exchange).await;
+    drop(conn);
+    endpoint.close().await;
+    match outcome {
+        Ok(Ok(())) => {
+            sink.finish();
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => bail!("reverse sql query timed out after {exchange_timeout:?}"),
+    }
+}
+
+fn verify_reverse_sql_sender(
+    is_sql_chunk: bool,
+    sender: Fingerprint,
+    target_fp: Fingerprint,
+    dropbox_fp: Fingerprint,
+) -> Result<()> {
+    if is_sql_chunk {
+        if sender != target_fp {
+            bail!(
+                "refusing SqlChunk signed by {sender}; reverse SQL rows must be signed end-to-end by target edge host {target_fp}"
+            );
+        }
+        return Ok(());
+    }
+    if sender != target_fp && sender != dropbox_fp {
+        bail!("refusing OperatorError from unexpected signer {sender}");
+    }
+    Ok(())
 }
 
 /// Output sink for SQL rows. Streaming sinks (`tsv`, `json`) print
@@ -680,11 +914,15 @@ fn render_value(v: &bowery_proto::SqlValue) -> String {
     match &v.value {
         Some(K::Integer(i)) => i.to_string(),
         Some(K::Real(f)) => format!("{f}"),
-        Some(K::Text(t)) if t.chars().count() > 48 => {
-            let head: String = t.chars().take(48).collect();
-            format!("{head:?}…")
+        Some(K::Text(t)) => {
+            let clean = sanitize_terminal_cell(t);
+            if clean.chars().count() > 48 {
+                let head: String = clean.chars().take(48).collect();
+                format!("{head:?}…")
+            } else {
+                format!("{clean:?}")
+            }
         }
-        Some(K::Text(t)) => format!("{t:?}"),
         Some(K::Blob(b)) => format!("<{} bytes>", b.len()),
         // Absent oneof means SQL NULL — prost cannot distinguish an
         // unset field from a zero integer, so absence carries it.
@@ -741,13 +979,23 @@ pub struct CollectSink {
 impl SqlSink for CollectSink {
     fn header(&mut self, columns: &[String]) {
         if self.columns.is_empty() {
-            self.columns = columns.to_vec();
+            self.columns = columns.iter().map(|c| sanitize_terminal_cell(c)).collect();
         }
     }
     fn row(&mut self, _columns: &[String], agent_fp: &[u8], row: &SqlRow) {
+        let values = row
+            .values
+            .iter()
+            .map(|v| match &v.value {
+                Some(SqlValueKind::Text(s)) => bowery_proto::SqlValue {
+                    value: Some(SqlValueKind::Text(sanitize_terminal_multiline(s))),
+                },
+                _ => v.clone(),
+            })
+            .collect();
         self.rows.push(CollectedRow {
             agent_fp: agent_fp.to_vec(),
-            values: row.values.clone(),
+            values,
         });
     }
     fn finish(&mut self) {}
@@ -774,7 +1022,7 @@ impl SqlSink for TsvSink {
             head.push("_agent_name".to_string());
             head.push("_agent_fp".to_string());
         }
-        head.extend(columns.iter().cloned());
+        head.extend(columns.iter().map(|c| sanitize_terminal_cell(c)));
         println!("{}", head.join("\t"));
         self.printed_header = true;
     }
@@ -864,7 +1112,8 @@ impl SqlSink for TableSink {
             self.columns.push("_agent_name".to_string());
             self.columns.push("_agent_fp".to_string());
         }
-        self.columns.extend(columns.iter().cloned());
+        self.columns
+            .extend(columns.iter().map(|c| sanitize_terminal_cell(c)));
     }
 
     fn row(&mut self, _columns: &[String], agent_fp: &[u8], row: &SqlRow) {
@@ -938,9 +1187,120 @@ fn value_to_text(v: &bowery_proto::SqlValue) -> String {
         None => String::new(),
         Some(SqlValueKind::Integer(i)) => i.to_string(),
         Some(SqlValueKind::Real(f)) => f.to_string(),
-        Some(SqlValueKind::Text(s)) => s.clone(),
+        Some(SqlValueKind::Text(s)) => sanitize_terminal_cell(s),
         Some(SqlValueKind::Blob(b)) => format!("<{} bytes>", b.len()),
     }
+}
+
+/// Strip terminal escape sequences (ANSI CSI, OSC 52 clipboard / OSC 8
+/// hyperlinks, DCS/APC, VT100 intermediate sequences, 8-bit C1 controls),
+/// non-printable C0/C1 control bytes (preserving `\t` and `\n`), and Unicode
+/// Bidi direction-override codepoints from untrusted host strings.
+#[must_use]
+pub fn sanitize_terminal_multiline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    while let Some(&c) = chars.peek() {
+                        if ('\x20'..='\x3f').contains(&c) {
+                            let _ = chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(&c) = chars.peek()
+                        && ('\x40'..='\x7e').contains(&c)
+                    {
+                        let _ = chars.next();
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    consume_until_string_terminator(&mut chars);
+                }
+                Some(c) if ('\x20'..='\x2f').contains(&c) => {
+                    while let Some(&ic) = chars.peek() {
+                        if ('\x20'..='\x2f').contains(&ic) {
+                            let _ = chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(&fc) = chars.peek()
+                        && ('\x30'..='\x7e').contains(&fc)
+                    {
+                        let _ = chars.next();
+                    }
+                }
+                Some(c) if ('\x30'..='\x7e').contains(&c) => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\u{009b}' {
+            while let Some(&c) = chars.peek() {
+                if ('\x20'..='\x3f').contains(&c) {
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&c) = chars.peek()
+                && ('\x40'..='\x7e').contains(&c)
+            {
+                let _ = chars.next();
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+        ) {
+            consume_until_string_terminator(&mut chars);
+            continue;
+        }
+        if (ch.is_control() && ch != '\t' && ch != '\n') || is_bidi_control(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Sanitize a single-line terminal cell (`tsv`, `table`, column headers, and
+/// error lines), folding `\t` and `\n` to spaces so untrusted text cannot
+/// forge extra columns or rows.
+#[must_use]
+pub fn sanitize_terminal_cell(input: &str) -> String {
+    sanitize_terminal_multiline(input)
+        .chars()
+        .map(|c| if c == '\t' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+fn consume_until_string_terminator(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            let _ = chars.next();
+            break;
+        }
+    }
+}
+
+const fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+    )
 }
 
 fn value_to_json(v: &bowery_proto::SqlValue) -> String {
@@ -1611,5 +1971,64 @@ mod tests {
         assert_eq!(agent_name_for(&names, &[0xaau8; 32]), "web-1");
         // Unknown fingerprint → "?" (the raw fp is still shown alongside).
         assert_eq!(agent_name_for(&names, &[0xbbu8; 32]), "?");
+    }
+
+    #[test]
+    fn sanitize_terminal_strips_csi_osc52_c1_bidi_and_folds_cell_whitespace() {
+        let hostile = concat!(
+            "\x1b[31;1mROOT\x1b[0m",
+            "\x1b]52;c;SGVsbG8=\x07",
+            "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\",
+            "\x1b(0\x1b(B",
+            "\u{009b}2J",
+            "\u{009d}0;title\u{009c}",
+            "\x08\r\x00",
+            "\u{202e}txt.exe",
+            "\tcol2\nrow2"
+        );
+        assert_eq!(
+            sanitize_terminal_multiline(hostile),
+            "ROOTlinktxt.exe\tcol2\nrow2"
+        );
+        assert_eq!(sanitize_terminal_cell(hostile), "ROOTlinktxt.exe col2 row2");
+    }
+
+    #[test]
+    fn collect_sink_sanitizes_headers_and_text_cells() {
+        let mut sink = CollectSink::default();
+        sink.header(&["col\x1b[31m_a\t1".to_string()]);
+        sink.row(
+            &["col_a 1".to_string()],
+            &[0x11; 32],
+            &SqlRow {
+                values: vec![bowery_proto::SqlValue {
+                    value: Some(SqlValueKind::Text(
+                        "ok\x1b]52;c;YWJj\x07\nline2\u{202e}".to_string(),
+                    )),
+                }],
+            },
+        );
+        assert_eq!(sink.columns, vec!["col_a 1"]);
+        assert_eq!(
+            sink.rows[0].values[0].value,
+            Some(SqlValueKind::Text("ok\nline2".to_string()))
+        );
+    }
+
+    #[test]
+    fn reverse_sql_sender_check_blocks_broker_forged_chunks() {
+        let edge = Fingerprint::from_bytes([0xaa; 32]);
+        let dropbox = Fingerprint::from_bytes([0xbb; 32]);
+        let stranger = Fingerprint::from_bytes([0xcc; 32]);
+
+        // SqlChunk MUST be signed end-to-end by the target edge host.
+        assert!(verify_reverse_sql_sender(true, edge, edge, dropbox).is_ok());
+        assert!(verify_reverse_sql_sender(true, dropbox, edge, dropbox).is_err());
+        assert!(verify_reverse_sql_sender(true, stranger, edge, dropbox).is_err());
+
+        // OperatorError may come from either the target edge host or dropbox.
+        assert!(verify_reverse_sql_sender(false, edge, edge, dropbox).is_ok());
+        assert!(verify_reverse_sql_sender(false, dropbox, edge, dropbox).is_ok());
+        assert!(verify_reverse_sql_sender(false, stranger, edge, dropbox).is_err());
     }
 }
