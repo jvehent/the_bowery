@@ -709,3 +709,95 @@ async fn canary_loopback_listener_poisons_banner_fires_canary_connect_and_popula
     client_ep.close().await;
     agent.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn reading_or_editing_agent_config_or_seed_fires_self_defense_tripwires_except_for_self_pid()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let self_pid = std::process::id();
+
+    let (source, gate) = gated_source(vec![
+        // 1. Self-PID accesses must be silently ignored (never self-alert).
+        Event::FileOpen(FileOpen {
+            pid: self_pid,
+            comm: "bowery-agent".into(),
+            path: PathBuf::from("/etc/bowery/agent.toml"),
+            flags: 0,
+            truncated: false,
+            sensitive_read: true,
+            ts: SystemTime::now(),
+        }),
+        Event::FileOpen(FileOpen {
+            pid: self_pid,
+            comm: "bowery-agent".into(),
+            path: PathBuf::from("/var/lib/bowery/honeytoken.seed"),
+            flags: 0,
+            truncated: false,
+            sensitive_read: true,
+            ts: SystemTime::now(),
+        }),
+        // 2. Non-agent process attempting to read `/etc/bowery/agent.toml` -> `recon.read_bowery_config` (0.95).
+        Event::FileOpen(FileOpen {
+            pid: 777_001,
+            comm: "claude-code".into(),
+            path: PathBuf::from("/etc/bowery/agent.toml"),
+            flags: 0,
+            truncated: false,
+            sensitive_read: true,
+            ts: SystemTime::now(),
+        }),
+        // 3. Non-agent process attempting to modify `/etc/bowery/agent.toml` -> `evade.bowery_config` (0.95).
+        Event::FileOpen(FileOpen {
+            pid: 777_002,
+            comm: "python3".into(),
+            path: PathBuf::from("/etc/bowery/agent.toml"),
+            flags: 1, // O_WRONLY
+            truncated: false,
+            sensitive_read: false,
+            ts: SystemTime::now(),
+        }),
+        // 4. Non-agent process attempting to read `/var/lib/bowery/honeytoken.seed` -> `cred.read_bowery_secret` (1.0).
+        Event::FileOpen(FileOpen {
+            pid: 777_003,
+            comm: "cat".into(),
+            path: PathBuf::from("/var/lib/bowery/honeytoken.seed"),
+            flags: 0,
+            truncated: false,
+            sensitive_read: true,
+            ts: SystemTime::now(),
+        }),
+    ]);
+
+    let ht_cfg = HoneytokensConfig {
+        enabled: true,
+        seed_path: dir.path().join("honeytoken.seed"),
+        lures_dir: dir.path().join("runtime"),
+        preset: Some(HoneytokenPreset::Breadcrumb),
+        ..HoneytokensConfig::default()
+    };
+
+    let identity = Arc::new(Identity::generate());
+    let cfg = build_ht_config(dir.path(), ht_cfg, None, None, false);
+    let agent = Agent::start(cfg, identity, source)
+        .await
+        .expect("start agent");
+    let mut rx = agent.subscribe();
+
+    gate.open();
+    let recon_alert = wait_for_rule_alert(&agent, &mut rx, "recon.read_bowery_config").await;
+    let evade_alert = wait_for_rule_alert(&agent, &mut rx, "evade.bowery_config").await;
+    let secret_alert = wait_for_rule_alert(&agent, &mut rx, "cred.read_bowery_secret").await;
+
+    assert!((recon_alert.suspicion - 0.95).abs() < f32::EPSILON);
+    assert!((evade_alert.suspicion - 0.95).abs() < f32::EPSILON);
+    assert!((secret_alert.suspicion - 1.0).abs() < f32::EPSILON);
+
+    let (all_alerts, _) = agent.inbox().read_since(0, 1024);
+    assert_eq!(
+        all_alerts.len(),
+        3,
+        "self-PID reads must not emit alerts; expected only the 3 external tripwires: {all_alerts:?}"
+    );
+
+    agent.shutdown().await.expect("shutdown");
+}

@@ -40,7 +40,7 @@ use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bowery_crypto::Fingerprint;
-use bowery_proto::{MembershipGrant, Revocation};
+use bowery_proto::{GrantRole, MembershipGrant, Revocation};
 use ed25519_dalek::{Signature, VerifyingKey};
 use thiserror::Error;
 
@@ -66,10 +66,12 @@ pub enum GrantError {
     ClusterMismatch,
     #[error("grant has expired")]
     Expired,
+    #[error("grant role does not match expected capability tier")]
+    RoleMismatch,
 }
 
-/// Verify an operator-signed membership grant against the identity that
-/// actually presented it.
+/// Verify an operator-signed membership grant for a standard mesh peer
+/// ([`GrantRole::MeshPeer`]) against the identity that actually presented it.
 ///
 /// `presenter` is the fingerprint of the peer gossiping this grant, and
 /// checking it against `grant.agent_fp` is the check that matters most:
@@ -84,6 +86,27 @@ pub fn verify_grant(
     cluster_id: &str,
     trusted_operators: &dyn Fn(&Fingerprint) -> Option<VerifyingKey>,
     now: SystemTime,
+) -> Result<(), GrantError> {
+    verify_grant_for_role(
+        grant,
+        presenter,
+        cluster_id,
+        trusted_operators,
+        now,
+        GrantRole::MeshPeer,
+    )
+}
+
+/// Verify an operator-signed membership grant requiring a specific
+/// [`GrantRole`] (`MeshPeer` for gossip peers, `EdgeIngress` for untrusted
+/// edge nodes connecting to `bowery-dropbox`).
+pub fn verify_grant_for_role(
+    grant: &MembershipGrant,
+    presenter: &Fingerprint,
+    cluster_id: &str,
+    trusted_operators: &dyn Fn(&Fingerprint) -> Option<VerifyingKey>,
+    now: SystemTime,
+    expected_role: GrantRole,
 ) -> Result<(), GrantError> {
     let agent_fp: [u8; 32] = grant
         .agent_fp
@@ -119,11 +142,18 @@ pub fn verify_grant(
         .as_slice()
         .try_into()
         .map_err(|_| GrantError::BadSignature)?;
+    // Verify signature over the grant's declared role BEFORE comparing against
+    // `expected_role`, so rewriting `role = 0` on a v2 grant reports
+    // `BadSignature` rather than masking tamper behind `RoleMismatch`.
+    let actual_role = grant.parsed_role().ok_or(GrantError::RoleMismatch)?;
     let signing_input = grant
         .to_signing_input()
         .ok_or(GrantError::MalformedFingerprint)?;
     bowery_crypto::Identity::verify(&vk, &signing_input, &Signature::from_bytes(&sig_bytes))
         .map_err(|_| GrantError::BadSignature)?;
+    if actual_role != expected_role {
+        return Err(GrantError::RoleMismatch);
+    }
     Ok(())
 }
 
@@ -393,14 +423,31 @@ mod tests {
         cluster: &str,
         expires_unix_ms: u64,
     ) -> MembershipGrant {
+        sign_grant_with_role(
+            operator,
+            agent_fp,
+            cluster,
+            expires_unix_ms,
+            GrantRole::MeshPeer,
+        )
+    }
+
+    fn sign_grant_with_role(
+        operator: &Identity,
+        agent_fp: &Fingerprint,
+        cluster: &str,
+        expires_unix_ms: u64,
+        role: GrantRole,
+    ) -> MembershipGrant {
         let op_fp = operator.fingerprint();
         let issued = 1_700_000_000_000;
-        let input = MembershipGrant::signing_input(
+        let input = MembershipGrant::signing_input_with_role(
             agent_fp.as_bytes(),
             cluster,
             issued,
             expires_unix_ms,
             op_fp.as_bytes(),
+            role,
         );
         let sig = operator.sign(&input);
         MembershipGrant {
@@ -410,6 +457,7 @@ mod tests {
             expires_unix_ms,
             operator_fp: op_fp.as_bytes().to_vec(),
             sig: sig.to_bytes().to_vec(),
+            role: role as i32,
         }
     }
 
@@ -689,5 +737,55 @@ mod tests {
             "a revocation signed by an untrusted key must not eject a healthy agent"
         );
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn edge_ingress_grant_is_refused_as_mesh_peer_and_cannot_be_downgraded_to_v1() {
+        let operator = Identity::generate();
+        let edge_agent = Identity::generate();
+        let edge_grant = sign_grant_with_role(
+            &operator,
+            &edge_agent.fingerprint(),
+            "prod",
+            0,
+            GrantRole::EdgeIngress,
+        );
+
+        assert_eq!(
+            verify_grant_for_role(
+                &edge_grant,
+                &edge_agent.fingerprint(),
+                "prod",
+                &resolver(&operator),
+                SystemTime::now(),
+                GrantRole::EdgeIngress,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_grant(
+                &edge_grant,
+                &edge_agent.fingerprint(),
+                "prod",
+                &resolver(&operator),
+                SystemTime::now(),
+            ),
+            Err(GrantError::RoleMismatch),
+            "an edge grant must never admit an untrusted node into the main mesh"
+        );
+
+        let mut rewritten = edge_grant;
+        rewritten.role = GrantRole::MeshPeer as i32;
+        assert_eq!(
+            verify_grant(
+                &rewritten,
+                &edge_agent.fingerprint(),
+                "prod",
+                &resolver(&operator),
+                SystemTime::now(),
+            ),
+            Err(GrantError::BadSignature),
+            "zeroing role on the wire must fail domain-separated signature check"
+        );
     }
 }

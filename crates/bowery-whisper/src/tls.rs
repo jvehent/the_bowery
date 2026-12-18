@@ -15,9 +15,15 @@
 //!   `ServerCertVerifier` and `ClientCertVerifier` using fingerprint
 //!   pinning instead of chain validation.
 
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
 use bowery_crypto::{Fingerprint, Identity};
+use bowery_proto::{GrantRole, MembershipGrant};
+use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use prost::Message as _;
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -31,11 +37,18 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
 use crate::envelope::FingerprintResolver;
+use crate::mesh_trust::{RevocationStore, verify_grant_for_role};
 
 /// DER encoding of the ed25519 OID (`1.3.101.112`).
 const ED25519_OID: &[u8] = &[0x2B, 0x65, 0x70];
 const ED25519_PUBKEY_LEN: usize = 32;
 const CERT_VALIDITY_DAYS: i64 = 365 * 100;
+
+/// Private X.509 non-critical extension OID carrying a prost-encoded
+/// [`MembershipGrant`] on edge client certificates so `bowery-dropbox` can
+/// enforce operator-signed `EdgeIngress` admission during the TLS 1.3
+/// handshake itself.
+pub const GRANT_CERT_EXTENSION_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 59999, 1, 1];
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -53,6 +66,12 @@ pub enum Error {
 
     #[error("ed25519 public key has unexpected length: {0}")]
     BadKeyLength(usize),
+
+    #[error("ed25519 public key point is invalid")]
+    InvalidPublicKey,
+
+    #[error("embedded membership grant failed to decode: {0}")]
+    GrantDecode(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +100,15 @@ impl TlsMaterial {
 /// the protocol, so a single pinning store covers both envelope signatures
 /// and TLS handshakes.
 pub fn build_self_signed_cert(identity: &Identity) -> Result<TlsMaterial, Error> {
+    build_self_signed_cert_with_grant(identity, None)
+}
+
+/// Build a self-signed X.509 certificate optionally embedding a prost-encoded
+/// [`MembershipGrant`] in [`GRANT_CERT_EXTENSION_OID`].
+pub fn build_self_signed_cert_with_grant(
+    identity: &Identity,
+    grant_bytes: Option<&[u8]>,
+) -> Result<TlsMaterial, Error> {
     let pkcs8_doc = identity
         .signing_key()
         .to_pkcs8_der()
@@ -99,6 +127,14 @@ pub fn build_self_signed_cert(identity: &Identity) -> Result<TlsMaterial, Error>
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(CERT_VALIDITY_DAYS);
+    if let Some(raw_grant) = grant_bytes {
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                GRANT_CERT_EXTENSION_OID,
+                raw_grant.to_vec(),
+            ));
+    }
 
     let cert = params
         .self_signed(&key_pair)
@@ -111,12 +147,14 @@ pub fn build_self_signed_cert(identity: &Identity) -> Result<TlsMaterial, Error>
 }
 
 // ---------------------------------------------------------------------------
-// Pubkey extraction
+// Pubkey & grant extraction
 // ---------------------------------------------------------------------------
 
-/// Extract the Ed25519 public key from a leaf certificate and return its
-/// SHA-256 fingerprint.
-pub fn extract_pubkey_fingerprint(cert: &CertificateDer<'_>) -> Result<Fingerprint, Error> {
+/// Extract the Ed25519 verifying key and its SHA-256 fingerprint from a leaf
+/// certificate.
+pub fn extract_verifying_key(
+    cert: &CertificateDer<'_>,
+) -> Result<(Fingerprint, VerifyingKey), Error> {
     let (_, parsed) =
         X509Certificate::from_der(cert.as_ref()).map_err(|e| Error::CertParse(e.to_string()))?;
     let spki = &parsed.tbs_certificate.subject_pki;
@@ -125,14 +163,42 @@ pub fn extract_pubkey_fingerprint(cert: &CertificateDer<'_>) -> Result<Fingerpri
         return Err(Error::UnsupportedAlgorithm);
     }
     let pubkey = spki.subject_public_key.data.as_ref();
-    if pubkey.len() != ED25519_PUBKEY_LEN {
-        return Err(Error::BadKeyLength(pubkey.len()));
-    }
+    let arr: [u8; ED25519_PUBKEY_LEN] = pubkey
+        .try_into()
+        .map_err(|_| Error::BadKeyLength(pubkey.len()))?;
+    let vk = VerifyingKey::from_bytes(&arr).map_err(|_| Error::InvalidPublicKey)?;
     let mut hasher = Sha256::new();
-    hasher.update(pubkey);
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&hasher.finalize());
-    Ok(Fingerprint::from_bytes(bytes))
+    hasher.update(arr);
+    let mut fp_bytes = [0u8; 32];
+    fp_bytes.copy_from_slice(&hasher.finalize());
+    Ok((Fingerprint::from_bytes(fp_bytes), vk))
+}
+
+/// Extract the Ed25519 public key from a leaf certificate and return its
+/// SHA-256 fingerprint.
+pub fn extract_pubkey_fingerprint(cert: &CertificateDer<'_>) -> Result<Fingerprint, Error> {
+    extract_verifying_key(cert).map(|(fp, _)| fp)
+}
+
+/// Extract an embedded [`MembershipGrant`] from [`GRANT_CERT_EXTENSION_OID`],
+/// if present on `cert`.
+pub fn extract_membership_grant(
+    cert: &CertificateDer<'_>,
+) -> Result<Option<MembershipGrant>, Error> {
+    let (_, parsed) =
+        X509Certificate::from_der(cert.as_ref()).map_err(|e| Error::CertParse(e.to_string()))?;
+    for ext in parsed.tbs_certificate.extensions() {
+        let matches_oid = ext
+            .oid
+            .iter()
+            .is_some_and(|it| it.eq(GRANT_CERT_EXTENSION_OID.iter().copied()));
+        if matches_oid {
+            let grant = MembershipGrant::decode(ext.value)
+                .map_err(|e| Error::GrantDecode(e.to_string()))?;
+            return Ok(Some(grant));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +346,126 @@ impl<R: FingerprintResolver + 'static> ClientCertVerifier for PinnedCertVerifier
     }
 }
 
+/// Server-side client-certificate verifier for `bowery-dropbox`.
+///
+/// Admits two disjoint classes of callers during the TLS 1.3 handshake:
+/// 1. **Trusted control peers** (bridges and operators) pinned in `control`.
+/// 2. **Edge ingress hosts** carrying an operator-signed [`MembershipGrant`]
+///    with [`GrantRole::EdgeIngress`] embedded in [`GRANT_CERT_EXTENSION_OID`].
+///
+/// Any identity present in `revocations` is unconditionally refused at the TLS
+/// handshake before a QUIC connection can be established.
+pub struct DropboxClientCertVerifier<C, O> {
+    control: C,
+    operators: O,
+    revocations: Arc<RevocationStore>,
+    cluster_id: String,
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+impl<C, O> std::fmt::Debug for DropboxClientCertVerifier<C, O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropboxClientCertVerifier")
+            .field("cluster_id", &self.cluster_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, O> DropboxClientCertVerifier<C, O> {
+    pub fn new(
+        control: C,
+        operators: O,
+        revocations: Arc<RevocationStore>,
+        cluster_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            control,
+            operators,
+            revocations,
+            cluster_id: cluster_id.into(),
+            supported_algs: ring_crypto_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl<C, O> DropboxClientCertVerifier<C, O>
+where
+    C: FingerprintResolver,
+    O: FingerprintResolver,
+{
+    fn check(&self, end_entity: &CertificateDer<'_>, now: UnixTime) -> Result<(), RustlsError> {
+        let (fp, _vk) = extract_verifying_key(end_entity)
+            .map_err(|e| RustlsError::General(format!("bowery cert: {e}")))?;
+        if self.revocations.is_revoked(&fp) {
+            return Err(RustlsError::General(format!(
+                "peer fingerprint {fp} is revoked"
+            )));
+        }
+        if self.control.resolve(&fp).is_some() {
+            return Ok(());
+        }
+        let grant = extract_membership_grant(end_entity)
+            .map_err(|e| RustlsError::General(format!("bowery cert grant: {e}")))?
+            .ok_or_else(|| {
+                RustlsError::General(format!(
+                    "peer fingerprint {fp} is neither pinned control nor carries an EdgeIngress grant"
+                ))
+            })?;
+        let sys_now = UNIX_EPOCH + Duration::from_secs(now.as_secs());
+        verify_grant_for_role(
+            &grant,
+            &fp,
+            &self.cluster_id,
+            &|op_fp| self.operators.resolve(op_fp),
+            sys_now,
+            GrantRole::EdgeIngress,
+        )
+        .map_err(|e| RustlsError::General(format!("edge grant rejected for {fp}: {e}")))
+    }
+}
+
+impl<C, O> ClientCertVerifier for DropboxClientCertVerifier<C, O>
+where
+    C: FingerprintResolver + 'static,
+    O: FingerprintResolver + 'static,
+{
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.check(end_entity, now)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -381,5 +567,109 @@ mod tests {
         let cert_der = cert.der().clone();
         let err = extract_pubkey_fingerprint(&cert_der).unwrap_err();
         assert!(matches!(err, Error::UnsupportedAlgorithm));
+    }
+
+    #[test]
+    fn dropbox_verifier_admits_edge_grant_rejects_mesh_grant_and_honours_revocation() {
+        use bowery_proto::Revocation;
+
+        let operator = Identity::generate();
+        let bridge = Identity::generate();
+        let edge_agent = Identity::generate();
+        let mesh_agent = Identity::generate();
+
+        let mut operators = StaticResolver::new();
+        operators.insert(operator.verifying_key());
+        let mut control = StaticResolver::new();
+        control.insert(bridge.verifying_key());
+        let revocations = Arc::new(RevocationStore::in_memory());
+
+        let verifier =
+            DropboxClientCertVerifier::new(control, operators, revocations.clone(), "prod");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_500));
+
+        // 1. Pinned bridge passes with no grant extension.
+        let bridge_cert = build_self_signed_cert(&bridge).unwrap();
+        verifier
+            .verify_client_cert(&bridge_cert.cert, &[], now)
+            .expect("pinned bridge must pass");
+
+        // 2. Edge agent with an EdgeIngress grant passes.
+        let edge_input = MembershipGrant::signing_input_with_role(
+            edge_agent.fingerprint().as_bytes(),
+            "prod",
+            1_700_000_000_000,
+            0,
+            operator.fingerprint().as_bytes(),
+            GrantRole::EdgeIngress,
+        );
+        let edge_grant = MembershipGrant {
+            agent_fp: edge_agent.fingerprint().as_bytes().to_vec(),
+            cluster_id: "prod".into(),
+            issued_unix_ms: 1_700_000_000_000,
+            expires_unix_ms: 0,
+            operator_fp: operator.fingerprint().as_bytes().to_vec(),
+            sig: operator.sign(&edge_input).to_bytes().to_vec(),
+            role: GrantRole::EdgeIngress as i32,
+        };
+        let edge_cert =
+            build_self_signed_cert_with_grant(&edge_agent, Some(&edge_grant.encode_to_vec()))
+                .unwrap();
+        assert_eq!(
+            extract_membership_grant(&edge_cert.cert).unwrap(),
+            Some(edge_grant)
+        );
+        verifier
+            .verify_client_cert(&edge_cert.cert, &[], now)
+            .expect("valid EdgeIngress grant must pass");
+
+        // 3. MeshPeer grant is rejected by DropboxClientCertVerifier.
+        let mesh_input = MembershipGrant::signing_input(
+            mesh_agent.fingerprint().as_bytes(),
+            "prod",
+            1_700_000_000_000,
+            0,
+            operator.fingerprint().as_bytes(),
+        );
+        let mesh_grant = MembershipGrant {
+            agent_fp: mesh_agent.fingerprint().as_bytes().to_vec(),
+            cluster_id: "prod".into(),
+            issued_unix_ms: 1_700_000_000_000,
+            expires_unix_ms: 0,
+            operator_fp: operator.fingerprint().as_bytes().to_vec(),
+            sig: operator.sign(&mesh_input).to_bytes().to_vec(),
+            role: GrantRole::MeshPeer as i32,
+        };
+        let mesh_cert =
+            build_self_signed_cert_with_grant(&mesh_agent, Some(&mesh_grant.encode_to_vec()))
+                .unwrap();
+        assert!(
+            verifier
+                .verify_client_cert(&mesh_cert.cert, &[], now)
+                .is_err()
+        );
+
+        // 4. Revoking the edge identity immediately blocks handshake admission.
+        let rev_input = Revocation::signing_input(
+            edge_agent.fingerprint().as_bytes(),
+            "prod",
+            1_700_000_100_000,
+            "decommissioned",
+            operator.fingerprint().as_bytes(),
+        );
+        let rev = Revocation {
+            agent_fp: edge_agent.fingerprint().as_bytes().to_vec(),
+            cluster_id: "prod".into(),
+            issued_unix_ms: 1_700_000_100_000,
+            reason: "decommissioned".into(),
+            operator_fp: operator.fingerprint().as_bytes().to_vec(),
+            sig: operator.sign(&rev_input).to_bytes().to_vec(),
+        };
+        revocations.insert(edge_agent.fingerprint(), &rev).unwrap();
+        assert!(
+            verifier
+                .verify_client_cert(&edge_cert.cert, &[], now)
+                .is_err()
+        );
     }
 }

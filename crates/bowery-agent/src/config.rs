@@ -1306,7 +1306,10 @@ fn default_bloom_k() -> u8 {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_HONEYTOKEN_SEED_PATH: &str = "/var/lib/bowery/honeytoken.seed";
-const DEFAULT_HONEYTOKEN_LURES_DIR: &str = "/var/lib/bowery/honeytokens";
+/// Neutral FHS operational path: avoids both `/var/lib/bowery` (`0700`,
+/// untraversable by non-root processes) and giveaway `"bowery"` / `"honeytoken"`
+/// path tokens that tip off reasoning LLM attackers.
+const DEFAULT_HONEYTOKEN_LURES_DIR: &str = "/var/opt/runtime";
 const DEFAULT_HONEYTOKEN_FILE_MODE: u32 = 0o644;
 
 /// Containment posture when a deployed honeytoken lure is read, replayed in
@@ -1492,15 +1495,62 @@ const fn default_peer_max_epoch() -> u64 {
 }
 
 impl Config {
-    /// Load the config file. If it doesn't exist, returns defaults.
+    /// Load the config file (`O_NOFOLLOW`), refusing symlinks and tightening
+    /// group/world-accessible permissions to `0600` so unprivileged processes
+    /// and local coding agents cannot enumerate watch rules or honeytoken paths.
+    /// If the file does not exist, returns defaults.
     pub fn load(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(contents) => {
-                toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))
+        use std::io::Read as _;
+
+        match fs::symlink_metadata(path) {
+            Ok(sym) if sym.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing to load symlinked agent config at {}",
+                    path.display()
+                );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         }
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        };
+
+        #[cfg(unix)]
+        if let Ok(md) = file.metadata() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = md.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "agent config allows group/world access (exposes watch rules and honeytoken paths); tightening to 0600"
+                );
+                if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "could not tighten agent config permissions to 0600"
+                    );
+                }
+            }
+        }
+
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))
     }
 }
 
@@ -1744,6 +1794,11 @@ interval = "5s"
         let cfg = Config::load(&dir.path().join("missing.toml")).unwrap();
         assert!(!cfg.honeytokens.enabled);
         assert_eq!(
+            cfg.honeytokens.lures_dir,
+            PathBuf::from("/var/opt/runtime"),
+            "default lures_dir must avoid /var/lib/bowery (0700) and giveaway path names"
+        );
+        assert_eq!(
             cfg.honeytokens.response,
             HoneytokenResponseMode::PoisonAndAlert,
             "default response MUST alert and poison without killing"
@@ -1769,7 +1824,7 @@ interval = "5s"
 [honeytokens]
 enabled            = true
 seed_path          = "/var/lib/bowery/honeytoken.seed"
-lures_dir          = "/var/lib/bowery/honeytokens"
+lures_dir          = "/var/opt/runtime"
 preset             = "workstation"
 response           = "{mode_str}"
 rotation_interval  = "12h"
@@ -1797,5 +1852,28 @@ template = "aws-credentials"
             assert_eq!(cfg.honeytokens.lures.len(), 1);
             assert_eq!(cfg.honeytokens.lures[0].mode, 0o644);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_load_tightens_world_readable_mode_to_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        fs::write(&path, "[heartbeat]\ninterval = \"15s\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg = Config::load(&path).expect("loads and tightens");
+        assert_eq!(cfg.heartbeat.interval, Duration::from_secs(15));
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "Config::load must tighten 0644 -> 0600");
+
+        let link = dir.path().join("agent-link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            Config::load(&link).is_err(),
+            "Config::load must refuse symlinked config files"
+        );
     }
 }

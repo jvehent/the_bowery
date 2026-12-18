@@ -193,7 +193,7 @@ not, because the exec sensor does not capture the environment.
 
 **Coverage: partial**
 
-Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.watchdog_disarm`
+Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.watchdog_disarm`, `evade.bowery_config`, `recon.read_bowery_config`
 
 Gap: the agent reports its own blindness, its neighbours report it going silent
 altogether, and stopping another host defence — the audit daemon, AppArmor, SELinux
@@ -271,9 +271,11 @@ paths outside watched lure directories remain unwatched.
 
 **Coverage: good**
 
-Rules: `cred.read_ssh_private_key`, `cred.read_ssh_host_key`, `cred.read_gnupg`, `cred.ssh_private_key`
+Rules: `cred.read_ssh_private_key`, `cred.read_ssh_host_key`, `cred.read_gnupg`, `cred.ssh_private_key`, `cred.read_bowery_secret`
 
-Gap: keys stored outside `~/.ssh` and `/etc/ssh` are missed.
+Gap: watches `~/.ssh`, `/etc/ssh`, GnuPG keyrings, and `/var/lib/bowery/`
+(`identity.key` and `*.seed`); private keys stored at custom application paths
+outside those directories are missed.
 
 ## Discovery
 

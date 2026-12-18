@@ -176,7 +176,7 @@ getent passwd bowery >/dev/null 2>&1 || \
             --comment "Bowery agent" bowery
 install -d -m 0750 -o bowery -g bowery /var/lib/bowery
 install -d -m 0750 -o bowery -g bowery /var/log/bowery
-install -d -m 0755 /etc/bowery
+install -d -m 0700 -o root -g root /etc/bowery
 
 echo "==> installing binary + unit"
 install -m 0755 "$BIN"   /usr/bin/bowery-agent
@@ -228,20 +228,24 @@ fi
 
 CFG=/etc/bowery/agent.toml
 if [[ -f "$CFG" ]]; then
-    echo "==> keeping existing $CFG (not overwritten)"
+    echo "==> keeping existing $CFG (not overwritten; tightening mode to 0600)"
+    chmod 0600 "$CFG"
     echo "    to re-generate, remove it and re-run this installer"
 else
-    echo "==> writing $CFG"
+    echo "==> writing $CFG (mode 0600)"
     [[ -n "$OPERATOR_PUBKEY" ]] || \
         echo "    WARNING: no --operator-pubkey given; the node will accept" \
              "no operator until you edit $CFG"
     op="${OPERATOR_PUBKEY:-PASTE_OPERATOR_PUBKEY_B64_HERE}"
+    umask_prev="$(umask)"
+    umask 0077
     sed -e "s|@@WHISPER_BIND@@|$WHISPER_BIND|" \
         -e "s|@@MESH_LISTEN@@|$MESH_LISTEN|" \
         -e "s|@@CLUSTER_ID@@|$CLUSTER_ID|" \
         -e "s|@@OPERATOR_PUBKEY@@|$op|" \
         "$CFG_TEMPLATE" > "$CFG"
-    chmod 0644 "$CFG"
+    umask "$umask_prev"
+    chmod 0600 "$CFG"
 fi
 
 systemctl daemon-reload

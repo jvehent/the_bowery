@@ -25,8 +25,13 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroize;
 
+pub mod ratchet;
+pub mod seal;
+
+pub use seal::{SEALED_BOX_VERSION, SealKey, SealPublicKey, SealedBox};
+
 /// Required mode for an identity key file.
-const KEY_FILE_MODE: u32 = 0o600;
+pub(crate) const KEY_FILE_MODE: u32 = 0o600;
 
 /// Schema version we currently emit. Loaders accept exactly this version.
 const CURRENT_VERSION: u32 = 1;
@@ -56,6 +61,12 @@ pub enum Error {
 
     #[error("signature verification failed")]
     BadSignature,
+
+    #[error("payload seal failed: {0}")]
+    Seal(String),
+
+    #[error("sealed box authentication or decryption failed")]
+    Open,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -314,7 +325,7 @@ struct IdentityFile {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn tmp_path_for(path: &Path) -> PathBuf {
+pub(crate) fn tmp_path_for(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     let mut name = p
         .file_name()
@@ -325,7 +336,7 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     p
 }
 
-fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub(crate) fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 

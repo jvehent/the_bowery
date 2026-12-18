@@ -316,6 +316,9 @@ const KERNEL_SECRET_SUFFIXES: &[&str] = &[
     "/.htpasswd",
     "/.dockercfg",
     "/secring.gpg",
+    "/agent.toml",
+    "/identity.key",
+    ".seed",
 ];
 
 /// A path each read rule is meant to fire on, as a real host spells it.
@@ -350,6 +353,8 @@ pub const READ_RULE_EXAMPLES: &[(&str, &str)] = &[
     ("cred.read_rails_master_key", "/srv/app/config/master.key"),
     ("cred.read_htpasswd", "/var/www/.htpasswd"),
     ("recon.read_sudoers", "/etc/sudoers"),
+    ("recon.read_bowery_config", "/etc/bowery/agent.toml"),
+    ("cred.read_bowery_secret", "/var/lib/bowery/honeytoken.seed"),
 ];
 
 /// Would the kernel probe ship a read of this path to userspace?
@@ -538,6 +543,16 @@ const RULES: &[Rule] = &[
         severity: 0.85,
         readers: NOBODY,
     },
+    Rule {
+        id: "evade.bowery_config",
+        m: Match::Prefix("/etc/bowery/"),
+        category: FileWatchCategory::DefenseEvasion,
+        why: "the agent's own configuration directory (/etc/bowery/) was opened for writing. \
+              Rewriting agent.toml can disarm response enforcement, redirect honeytoken lures, \
+              or blind detections on the next restart",
+        severity: 0.95,
+        readers: NOBODY,
+    },
 ];
 
 /// Rules for *reads* of files that hold secrets.
@@ -705,6 +720,28 @@ const READ_RULES: &[Rule] = &[
               this on every connection, anything else is enumerating access",
         severity: 0.6,
         readers: SSH_DAEMON,
+    },
+    Rule {
+        id: "recon.read_bowery_config",
+        m: Match::Prefix("/etc/bowery/"),
+        category: FileWatchCategory::DefenseEvasion,
+        why: "the agent's configuration (/etc/bowery/agent.toml) was opened for reading. \
+              Nothing outside bowery-agent at startup needs this file; opening it — even when \
+              0600 permissions deny the read — enumerates watched paths, response posture, \
+              and honeytoken decoy locations",
+        severity: 0.95,
+        readers: NOBODY,
+    },
+    Rule {
+        id: "cred.read_bowery_secret",
+        m: Match::Prefix("/var/lib/bowery/"),
+        category: FileWatchCategory::Credential,
+        why: "the agent's private identity key or honeytoken derivation seed under \
+              /var/lib/bowery/ was opened for reading. Stealing identity.key lets an attacker \
+              impersonate this host on the mesh; stealing honeytoken.seed reveals this host's \
+              active decoy credentials",
+        severity: 1.0,
+        readers: NOBODY,
     },
 ];
 
@@ -1135,6 +1172,9 @@ mod tests {
             ("/home/a/.gnupg/secring.gpg", "cred.read_gnupg"),
             ("/srv/app/config/master.key", "cred.read_rails_master_key"),
             ("/etc/sudoers", "recon.read_sudoers"),
+            ("/etc/bowery/agent.toml", "recon.read_bowery_config"),
+            ("/var/lib/bowery/identity.key", "cred.read_bowery_secret"),
+            ("/var/lib/bowery/honeytoken.seed", "cred.read_bowery_secret"),
         ] {
             let hit = classify_read(path).unwrap_or_else(|| panic!("{path} should match"));
             assert_eq!(hit.rule_id, id, "{path}");

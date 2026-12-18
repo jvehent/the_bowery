@@ -1,4 +1,4 @@
-# The Bowery agent configuration. Install at /etc/bowery/agent.toml.
+# The Bowery agent configuration. Install at /etc/bowery/agent.toml (mode 0600, root:root).
 
 [identity]
 # Path to the agent's Ed25519 identity key. Generated automatically on first
@@ -134,7 +134,9 @@ engine = "noop"
 # # argv DLP screening, and kernel/inotify/canary tripwires.
 # enabled            = true
 # seed_path          = "/var/lib/bowery/honeytoken.seed"
-# lures_dir          = "/var/lib/bowery/honeytokens"
+# # Neutral FHS path outside /var/lib/bowery (which is 0700 and contains
+# # giveaway "bowery" / "honeytoken" substrings that tip off LLM adversaries).
+# lures_dir          = "/var/opt/runtime"
 # # Built-in presets: "breadcrumb" (default), "workstation", or "server"
 # preset             = "breadcrumb"
 # # Containment mode:

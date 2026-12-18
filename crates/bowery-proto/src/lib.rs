@@ -71,7 +71,10 @@ pub const CANONICAL_SIG_DOMAIN: &[u8] = b"bowery/whisper/envelope/v2";
 /// The inner payload, with one variant per message type.
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct WhisperPayload {
-    #[prost(oneof = "Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13")]
+    #[prost(
+        oneof = "Body",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17"
+    )]
     pub body: Option<Body>,
 }
 
@@ -106,6 +109,14 @@ pub enum Body {
     CorroborationQuery(CorroborationQuery),
     #[prost(message, tag = "13")]
     CorroborationAnswer(CorroborationAnswer),
+    #[prost(message, tag = "14")]
+    DropboxPush(DropboxPush),
+    #[prost(message, tag = "15")]
+    EdgeBatch(EdgeBatch),
+    #[prost(message, tag = "16")]
+    DropboxDrainRequest(DropboxDrainRequest),
+    #[prost(message, tag = "17")]
+    DropboxDrainChunk(DropboxDrainChunk),
 }
 
 impl Body {
@@ -130,6 +141,10 @@ impl Body {
             Self::Alerts(_) => "Alerts",
             Self::CorroborationQuery(_) => "CorroborationQuery",
             Self::CorroborationAnswer(_) => "CorroborationAnswer",
+            Self::DropboxPush(_) => "DropboxPush",
+            Self::EdgeBatch(_) => "EdgeBatch",
+            Self::DropboxDrainRequest(_) => "DropboxDrainRequest",
+            Self::DropboxDrainChunk(_) => "DropboxDrainChunk",
         }
     }
 }
@@ -1380,16 +1395,243 @@ impl WhisperPayload {
             body: Some(Body::OperatorResult(r)),
         }
     }
+
+    pub fn dropbox_push(p: DropboxPush) -> Self {
+        Self {
+            body: Some(Body::DropboxPush(p)),
+        }
+    }
+
+    pub fn edge_batch(b: EdgeBatch) -> Self {
+        Self {
+            body: Some(Body::EdgeBatch(b)),
+        }
+    }
+
+    pub fn dropbox_drain_request(r: DropboxDrainRequest) -> Self {
+        Self {
+            body: Some(Body::DropboxDrainRequest(r)),
+        }
+    }
+
+    pub fn dropbox_drain_chunk(c: DropboxDrainChunk) -> Self {
+        Self {
+            body: Some(Body::DropboxDrainChunk(c)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edge diode + DMZ dropbox wire messages.
+// ---------------------------------------------------------------------------
+
+/// Outer frame sent on a unidirectional QUIC stream from an untrusted edge
+/// host to a `bowery-dropbox` broker.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct DropboxPush {
+    /// 32-byte fingerprint of the trusted bridge this batch is encrypted for.
+    #[prost(bytes = "vec", tag = "1")]
+    pub recipient_fp: Vec<u8>,
+    /// Sender's monotonic batch sequence number (bound into `SealedBox` AAD).
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    /// `bowery_crypto::SealedBox` bytes encrypting an inner `WhisperEnvelope`
+    /// signed by the edge host for `recipient_fp` carrying [`Body::EdgeBatch`].
+    #[prost(bytes = "vec", tag = "3")]
+    pub sealed_box: Vec<u8>,
+    /// Whether this edge host opted into accepting single-target reverse SQL
+    /// queries down its outbound connection.
+    #[prost(bool, tag = "4")]
+    pub allow_reverse_sql: bool,
+}
+
+/// Inner batch encrypted inside [`DropboxPush::sealed_box`] for the bridge.
+///
+/// `content_bytes` holds a prost-encoded [`EdgeBatchContent`] and is hashed
+/// directly before decoding so digest verification is byte-exact across minor
+/// protocol revisions.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct EdgeBatch {
+    /// 16-byte per-boot random session identifier.
+    #[prost(bytes = "vec", tag = "1")]
+    pub boot_id: Vec<u8>,
+    /// Monotonic batch sequence number starting at `0` for each `boot_id`.
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    /// 32-byte batch digest of `seq - 1` (all-zero on `seq == 0`).
+    #[prost(bytes = "vec", tag = "3")]
+    pub prev_digest: Vec<u8>,
+    /// 32-byte initial ratchet key `K_0` on `seq == 0`; empty on `seq > 0`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub ratchet_seed: Vec<u8>,
+    /// 32-byte HMAC-SHA256 ratchet authentication tag over the batch digest.
+    #[prost(bytes = "vec", tag = "5")]
+    pub ratchet_tag: Vec<u8>,
+    /// Prost-encoded [`EdgeBatchContent`].
+    #[prost(bytes = "vec", tag = "6")]
+    pub content_bytes: Vec<u8>,
+}
+
+/// Decoded body of [`EdgeBatch::content_bytes`].
+#[derive(Clone, PartialEq, ProstMessage)]
+pub struct EdgeBatchContent {
+    /// Events shed locally due to streamer queue backpressure since the last
+    /// emitted batch.
+    #[prost(uint64, tag = "1")]
+    pub dropped_events: u64,
+    #[prost(uint64, tag = "2")]
+    pub sent_unix_ms: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub alerts: Vec<Alert>,
+    #[prost(message, repeated, tag = "4")]
+    pub events: Vec<EdgeEvent>,
+    #[prost(message, repeated, tag = "5")]
+    pub candidates: Vec<EdgeWhisperCandidate>,
+    #[prost(message, optional, tag = "6")]
+    pub log_report: Option<LogReport>,
+}
+
+/// One high-signal `bowery-eventlog` observation streamed off an edge host.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct EdgeEvent {
+    #[prost(uint64, tag = "1")]
+    pub ts_unix_ms: u64,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(uint32, optional, tag = "3")]
+    pub pid: Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub ppid: Option<u32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub uid: Option<u32>,
+    #[prost(string, tag = "6")]
+    pub comm: String,
+    #[prost(string, tag = "7")]
+    pub parent_comm: String,
+    #[prost(string, tag = "8")]
+    pub exe_path: String,
+    #[prost(string, repeated, tag = "9")]
+    pub args: Vec<String>,
+    #[prost(int32, optional, tag = "10")]
+    pub exit_code: Option<i32>,
+    #[prost(string, tag = "11")]
+    pub net_family: String,
+    #[prost(string, tag = "12")]
+    pub dst_addr: String,
+    #[prost(uint32, optional, tag = "13")]
+    pub dst_port: Option<u32>,
+    #[prost(uint32, optional, tag = "14")]
+    pub local_port: Option<u32>,
+    #[prost(string, tag = "15")]
+    pub local_addr: String,
+    #[prost(string, tag = "16")]
+    pub direction: String,
+    #[prost(string, tag = "17")]
+    pub path: String,
+    #[prost(string, tag = "18")]
+    pub file_op: String,
+    #[prost(int32, optional, tag = "19")]
+    pub open_flags: Option<i32>,
+    #[prost(string, tag = "20")]
+    pub exe_sha256_hex: String,
+    #[prost(string, tag = "21")]
+    pub pkg: String,
+    #[prost(string, tag = "22")]
+    pub module_name: String,
+    #[prost(uint64, optional, tag = "23")]
+    pub taint_mask: Option<u64>,
+    #[prost(uint32, optional, tag = "24")]
+    pub target_pid: Option<u32>,
+    #[prost(uint32, optional, tag = "25")]
+    pub ptrace_request: Option<u32>,
+}
+
+/// Candidate observation submitted by an edge host for bridge-side proxy
+/// corroboration against the trusted mesh (zero response returned to the edge
+/// host).
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct EdgeWhisperCandidate {
+    #[prost(string, tag = "1")]
+    pub episode_id: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub exe_sha256: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub tier1_fp: Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub pkg: String,
+    #[prost(string, tag = "5")]
+    pub exe_path: String,
+    #[prost(string, tag = "6")]
+    pub platform: String,
+}
+
+/// Pull request from a trusted bridge to `bowery-dropbox`.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct DropboxDrainRequest {
+    /// Return items with `dropbox_seq >= since_seq`. `0` starts from the oldest
+    /// buffered item.
+    #[prost(uint64, tag = "1")]
+    pub since_seq: u64,
+    /// Maximum number of items to return (`0` = server default cap).
+    #[prost(uint32, tag = "2")]
+    pub max_items: u32,
+}
+
+/// Single buffered envelope returned by `bowery-dropbox` to a bridge.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct DropboxItem {
+    #[prost(uint64, tag = "1")]
+    pub dropbox_seq: u64,
+    /// TLS-authenticated 32-byte fingerprint of the edge sender.
+    #[prost(bytes = "vec", tag = "2")]
+    pub sender_fp: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub received_unix_ms: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub recipient_fp: Vec<u8>,
+    #[prost(uint64, tag = "5")]
+    pub edge_seq: u64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub sealed_box: Vec<u8>,
+}
+
+/// Chunked response stream for [`DropboxDrainRequest`].
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct DropboxDrainChunk {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<DropboxItem>,
+    /// Next `since_seq` cursor (`max_returned_seq + 1`); populated on the
+    /// terminal chunk (`end = true`).
+    #[prost(uint64, tag = "2")]
+    pub cursor_seq: u64,
+    #[prost(bool, tag = "3")]
+    pub end: bool,
 }
 
 // ---------------------------------------------------------------------------
 // Phase-3 mesh trust: membership grants and revocations.
 // ---------------------------------------------------------------------------
 
-/// Domain separator for [`MembershipGrant`] signatures. Distinct from
-/// every other signing domain so a signature minted for one purpose can
-/// never be replayed as another.
+/// Domain separator for [`MembershipGrant`] signatures (`GrantRole::MeshPeer`).
+/// Distinct from every other signing domain so a signature minted for one
+/// purpose can never be replayed as another.
 pub const MEMBERSHIP_GRANT_DOMAIN: &[u8] = b"bowery/mesh/membership-grant/v1";
+
+/// Domain separator for role-scoped [`MembershipGrant`] signatures when `role`
+/// is non-default (such as [`GrantRole::EdgeIngress`]).
+pub const MEMBERSHIP_GRANT_V2_DOMAIN: &[u8] = b"bowery/mesh/membership-grant/v2";
+
+/// Capability tier authorised by a [`MembershipGrant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum GrantRole {
+    /// Full mesh participant (`chitchat` + bidirectional whisper Q&A + relay).
+    MeshPeer = 0,
+    /// Untrusted edge host permitted only to push sealed telemetry into a
+    /// `bowery-dropbox` broker; excluded from mesh pinning, quorum voting, and
+    /// fleet fan-out.
+    EdgeIngress = 1,
+}
 
 /// Domain separator for [`Revocation`] signatures.
 pub const REVOCATION_DOMAIN: &[u8] = b"bowery/mesh/revocation/v1";
@@ -1502,15 +1744,20 @@ pub struct MembershipGrant {
     /// which configured operator key to verify against.
     #[prost(bytes = "vec", tag = "5")]
     pub operator_fp: Vec<u8>,
-    /// Ed25519 signature over [`MembershipGrant::signing_input`].
+    /// Ed25519 signature over [`MembershipGrant::signing_input`] (or
+    /// [`MembershipGrant::signing_input_with_role`] for non-zero `role`).
     #[prost(bytes = "vec", tag = "6")]
     pub sig: Vec<u8>,
+    /// Capability tier granted to `agent_fp` ([`GrantRole`]). Defaults to `0`
+    /// ([`GrantRole::MeshPeer`]) for v1 grants.
+    #[prost(enumeration = "GrantRole", tag = "7")]
+    pub role: i32,
 }
 
 impl MembershipGrant {
-    /// Bytes an operator signs. Length-prefixes `cluster_id` so a grant
-    /// for cluster `"ab"` can't be reinterpreted as one for `"a"` with
-    /// different trailing fields.
+    /// Bytes an operator signs for a standard [`GrantRole::MeshPeer`] grant.
+    /// Length-prefixes `cluster_id` so a grant for cluster `"ab"` can't be
+    /// reinterpreted as one for `"a"` with different trailing fields.
     #[must_use]
     pub fn signing_input(
         agent_fp: &[u8; 32],
@@ -1519,10 +1766,38 @@ impl MembershipGrant {
         expires_unix_ms: u64,
         operator_fp: &[u8; 32],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(
-            MEMBERSHIP_GRANT_DOMAIN.len() + 32 + 4 + cluster_id.len() + 8 + 8 + 32,
-        );
-        buf.extend_from_slice(MEMBERSHIP_GRANT_DOMAIN);
+        Self::signing_input_with_role(
+            agent_fp,
+            cluster_id,
+            issued_unix_ms,
+            expires_unix_ms,
+            operator_fp,
+            GrantRole::MeshPeer,
+        )
+    }
+
+    /// Bytes an operator signs for `role`. `GrantRole::MeshPeer` preserves the
+    /// v1 domain byte-for-byte; any other role uses
+    /// [`MEMBERSHIP_GRANT_V2_DOMAIN`] and appends the 4-byte role tag so an
+    /// `EdgeIngress` grant can never verify as a `MeshPeer` grant even if its
+    /// `role` field is zeroed on the wire.
+    #[must_use]
+    pub fn signing_input_with_role(
+        agent_fp: &[u8; 32],
+        cluster_id: &str,
+        issued_unix_ms: u64,
+        expires_unix_ms: u64,
+        operator_fp: &[u8; 32],
+        role: GrantRole,
+    ) -> Vec<u8> {
+        let domain = match role {
+            GrantRole::MeshPeer => MEMBERSHIP_GRANT_DOMAIN,
+            GrantRole::EdgeIngress => MEMBERSHIP_GRANT_V2_DOMAIN,
+        };
+        let extra = usize::from(role != GrantRole::MeshPeer) * 4;
+        let mut buf =
+            Vec::with_capacity(domain.len() + 32 + 4 + cluster_id.len() + 8 + 8 + 32 + extra);
+        buf.extend_from_slice(domain);
         buf.extend_from_slice(agent_fp);
         let len = u32::try_from(cluster_id.len()).unwrap_or(u32::MAX);
         buf.extend_from_slice(&len.to_be_bytes());
@@ -1530,20 +1805,33 @@ impl MembershipGrant {
         buf.extend_from_slice(&issued_unix_ms.to_be_bytes());
         buf.extend_from_slice(&expires_unix_ms.to_be_bytes());
         buf.extend_from_slice(operator_fp);
+        if role != GrantRole::MeshPeer {
+            buf.extend_from_slice(&(role as i32).to_be_bytes());
+        }
         buf
     }
 
-    /// This grant's own signing input.
+    /// Decode `self.role` into a known [`GrantRole`], returning `None` for
+    /// unknown wire discriminants.
+    #[must_use]
+    pub fn parsed_role(&self) -> Option<GrantRole> {
+        GrantRole::try_from(self.role).ok()
+    }
+
+    /// This grant's own signing input, or `None` if fingerprint lengths or
+    /// `role` are invalid.
     #[must_use]
     pub fn to_signing_input(&self) -> Option<Vec<u8>> {
         let agent: [u8; 32] = self.agent_fp.as_slice().try_into().ok()?;
         let operator: [u8; 32] = self.operator_fp.as_slice().try_into().ok()?;
-        Some(Self::signing_input(
+        let role = self.parsed_role()?;
+        Some(Self::signing_input_with_role(
             &agent,
             &self.cluster_id,
             self.issued_unix_ms,
             self.expires_unix_ms,
             &operator,
+            role,
         ))
     }
 }
@@ -2144,5 +2432,107 @@ mod tests {
         let bytes = env.encode_to_vec();
         let decoded = WhisperEnvelope::decode(bytes.as_slice()).unwrap();
         assert_eq!(env, decoded);
+    }
+
+    #[test]
+    fn grant_role_separates_signing_domains_while_keeping_mesh_peer_v1_compatible() {
+        let agent = [0x11; 32];
+        let operator = [0x22; 32];
+        let v1 = MembershipGrant::signing_input(&agent, "prod", 100, 200, &operator);
+        let mesh = MembershipGrant::signing_input_with_role(
+            &agent,
+            "prod",
+            100,
+            200,
+            &operator,
+            GrantRole::MeshPeer,
+        );
+        let edge = MembershipGrant::signing_input_with_role(
+            &agent,
+            "prod",
+            100,
+            200,
+            &operator,
+            GrantRole::EdgeIngress,
+        );
+        assert_eq!(v1, mesh);
+        assert_ne!(mesh, edge);
+
+        let unknown_role_grant = MembershipGrant {
+            agent_fp: agent.to_vec(),
+            cluster_id: "prod".into(),
+            issued_unix_ms: 100,
+            expires_unix_ms: 200,
+            operator_fp: operator.to_vec(),
+            sig: vec![0; 64],
+            role: 99,
+        };
+        assert!(unknown_role_grant.to_signing_input().is_none());
+    }
+
+    #[test]
+    fn dropbox_and_edge_batch_messages_roundtrip() {
+        let content = EdgeBatchContent {
+            dropped_events: 3,
+            sent_unix_ms: 1_700_000_000_000,
+            alerts: Vec::new(),
+            events: vec![EdgeEvent {
+                ts_unix_ms: 1_700_000_000_000,
+                kind: "exec".into(),
+                pid: Some(1234),
+                ppid: Some(1),
+                uid: Some(0),
+                comm: "curl".into(),
+                parent_comm: "systemd".into(),
+                exe_path: "/usr/bin/curl".into(),
+                args: vec!["curl".into(), "-s".into(), "https://example.com".into()],
+                exit_code: None,
+                net_family: String::new(),
+                dst_addr: String::new(),
+                dst_port: None,
+                local_port: None,
+                local_addr: String::new(),
+                direction: String::new(),
+                path: String::new(),
+                file_op: String::new(),
+                open_flags: None,
+                exe_sha256_hex: "deadbeef".into(),
+                pkg: "curl".into(),
+                module_name: String::new(),
+                taint_mask: None,
+                target_pid: None,
+                ptrace_request: None,
+            }],
+            candidates: vec![EdgeWhisperCandidate {
+                episode_id: "ep-1".into(),
+                exe_sha256: vec![0xab; 32],
+                tier1_fp: vec![0xcd; 12],
+                pkg: "curl".into(),
+                exe_path: "/usr/bin/curl".into(),
+                platform: "x86_64/linux".into(),
+            }],
+            log_report: None,
+        };
+        let batch = EdgeBatch {
+            boot_id: vec![0x01; 16],
+            seq: 0,
+            prev_digest: vec![0x00; 32],
+            ratchet_seed: vec![0x55; 32],
+            ratchet_tag: vec![0x66; 32],
+            content_bytes: content.encode_to_vec(),
+        };
+        let encoded_batch = WhisperPayload::edge_batch(batch.clone()).encode_to_vec();
+        let decoded_batch = WhisperPayload::decode(encoded_batch.as_slice()).unwrap();
+        assert_eq!(decoded_batch.body, Some(Body::EdgeBatch(batch)));
+
+        let push = DropboxPush {
+            recipient_fp: vec![0x33; 32],
+            seq: 0,
+            sealed_box: vec![0x99; 64],
+            allow_reverse_sql: true,
+        };
+        let encoded_push = WhisperPayload::dropbox_push(push.clone()).encode_to_vec();
+        let decoded_push = WhisperPayload::decode(encoded_push.as_slice()).unwrap();
+        assert_eq!(decoded_push.body, Some(Body::DropboxPush(push)));
     }
 }

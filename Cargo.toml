@@ -58,8 +58,11 @@ bowery-whisper = { path = "crates/bowery-whisper", version = "0.2.0" }
 bowery-yara = { path = "crates/bowery-yara", version = "0.2.0" }
 
 # Crypto
+curve25519-dalek = "4"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize", "pkcs8"] }
+ring = "0.17"
 sha2 = "0.10"
+subtle = "2"
 md-5 = "0.10"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }

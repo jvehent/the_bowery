@@ -14,18 +14,60 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bowery_crypto::{Fingerprint, Identity};
-use bowery_proto::{MembershipGrant, Revocation};
+use bowery_proto::{GrantRole, MembershipGrant, Revocation};
+use clap::ValueEnum;
 use prost::Message as _;
 
-/// Mint an operator-signed membership grant for `agent_fp`.
-///
-/// The grant is written base64-encoded, which is what the agent's
-/// `[known_neighbors] grant_path` expects and what pastes cleanly into
-/// a deploy script.
+/// CLI-selectable capability tier for [`mint_grant`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CliGrantRole {
+    /// Standard full mesh peer (`GrantRole::MeshPeer`).
+    #[default]
+    Mesh,
+    /// Untrusted edge ingress sender (`GrantRole::EdgeIngress`) for
+    /// `bowery-dropbox`.
+    Edge,
+}
+
+impl CliGrantRole {
+    #[must_use]
+    pub fn to_proto(self) -> GrantRole {
+        match self {
+            Self::Mesh => GrantRole::MeshPeer,
+            Self::Edge => GrantRole::EdgeIngress,
+        }
+    }
+}
+
+/// Mint an operator-signed standard mesh peer grant for `agent_fp`.
 pub fn mint_grant(
     operator_key: &Path,
     agent_fp_hex: &str,
     cluster_id: &str,
+    valid_for: Option<Duration>,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    mint_grant_with_role(
+        operator_key,
+        agent_fp_hex,
+        cluster_id,
+        CliGrantRole::Mesh,
+        valid_for,
+        out,
+    )
+}
+
+/// Mint an operator-signed membership grant for `agent_fp` with explicit
+/// [`CliGrantRole`].
+///
+/// The grant is written base64-encoded, which is what the agent's
+/// `[known_neighbors] grant_path` (or `[edge] grant_path`) expects and what
+/// pastes cleanly into a deploy script.
+pub fn mint_grant_with_role(
+    operator_key: &Path,
+    agent_fp_hex: &str,
+    cluster_id: &str,
+    role: CliGrantRole,
     valid_for: Option<Duration>,
     out: Option<PathBuf>,
 ) -> Result<()> {
@@ -45,12 +87,14 @@ pub fn mint_grant(
     };
     let operator_fp = operator.fingerprint();
 
-    let signing_input = MembershipGrant::signing_input(
+    let proto_role = role.to_proto();
+    let signing_input = MembershipGrant::signing_input_with_role(
         agent_fp.as_bytes(),
         cluster_id,
         issued_unix_ms,
         expires_unix_ms,
         operator_fp.as_bytes(),
+        proto_role,
     );
     let sig = operator.sign(&signing_input);
 
@@ -61,6 +105,7 @@ pub fn mint_grant(
         expires_unix_ms,
         operator_fp: operator_fp.as_bytes().to_vec(),
         sig: sig.to_bytes().to_vec(),
+        role: proto_role as i32,
     };
     let encoded = BASE64.encode(grant.encode_to_vec());
 
@@ -71,6 +116,7 @@ pub fn mint_grant(
             println!("wrote membership grant to {}", path.display());
             println!("  agent    : {agent_fp}");
             println!("  cluster  : {cluster_id}");
+            println!("  role     : {role:?}");
             println!(
                 "  expires  : {}",
                 if expires_unix_ms == 0 {
@@ -158,7 +204,9 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use bowery_whisper::mesh_trust::{GrantError, verify_grant, verify_revocation};
+    use bowery_whisper::mesh_trust::{
+        GrantError, verify_grant, verify_grant_for_role, verify_revocation,
+    };
     use ed25519_dalek::VerifyingKey;
 
     use super::*;
@@ -269,6 +317,56 @@ mod tests {
         assert_eq!(
             verify_revocation(&rev, "prod", &resolve),
             Ok(target.fingerprint())
+        );
+    }
+
+    #[test]
+    fn a_minted_edge_grant_verifies_for_edge_ingress_and_not_mesh_peer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key_path = dir.path().join("operator.key");
+        let operator = Identity::generate();
+        operator.save(&key_path).unwrap();
+        let edge_agent = Identity::generate();
+        let out = dir.path().join("edge-grant.b64");
+
+        mint_grant_with_role(
+            &key_path,
+            &edge_agent.fingerprint().to_hex(),
+            "prod",
+            CliGrantRole::Edge,
+            None,
+            Some(out.clone()),
+        )
+        .unwrap();
+        let raw = BASE64
+            .decode(std::fs::read_to_string(&out).unwrap().trim())
+            .unwrap();
+        let grant = MembershipGrant::decode(raw.as_slice()).unwrap();
+
+        let op_fp = operator.fingerprint();
+        let op_vk = operator.verifying_key();
+        let resolve =
+            move |fp: &Fingerprint| -> Option<VerifyingKey> { (*fp == op_fp).then_some(op_vk) };
+        assert_eq!(
+            verify_grant_for_role(
+                &grant,
+                &edge_agent.fingerprint(),
+                "prod",
+                &resolve,
+                SystemTime::now(),
+                GrantRole::EdgeIngress,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_grant(
+                &grant,
+                &edge_agent.fingerprint(),
+                "prod",
+                &resolve,
+                SystemTime::now()
+            ),
+            Err(GrantError::RoleMismatch)
         );
     }
 }

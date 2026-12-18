@@ -769,6 +769,11 @@ fn is_secret_path(buf: &[u8; FILE_PATH_LEN], len: usize) -> bool {
         || ends_with(buf, len, b"/.htpasswd")
         || ends_with(buf, len, b"/.dockercfg")
         || ends_with(buf, len, b"/secring.gpg")
+        // Bowery's own config, mesh identity key, and honeytoken seeds:
+        // opening these enumerates watched paths/honeytokens or steals node keys.
+        || ends_with(buf, len, b"/agent.toml")
+        || ends_with(buf, len, b"/identity.key")
+        || ends_with(buf, len, b".seed")
 }
 
 #[inline(always)]

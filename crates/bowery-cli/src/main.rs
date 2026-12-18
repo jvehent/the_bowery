@@ -247,6 +247,10 @@ enum TrustCommand {
         /// Mesh cluster id. Must match the agent's `[mesh] cluster_id`.
         #[arg(long, default_value = "bowery")]
         cluster_id: String,
+        /// Capability tier (`mesh` for standard peers, `edge` for untrusted
+        /// edge nodes pushing into `bowery-dropbox`).
+        #[arg(long, value_enum, default_value_t = mesh_trust::CliGrantRole::Mesh)]
+        role: mesh_trust::CliGrantRole,
         /// Validity window (`30d`, `1y`). Omit for a grant that never
         /// expires.
         #[arg(long, value_parser = parse_duration)]
@@ -751,6 +755,18 @@ enum KeyCommand {
         /// Path to the key file.
         path: PathBuf,
     },
+    /// Generate a new X25519 seal keypair (for a bridge decrypting edge
+    /// telemetry) and write it with mode 0600.
+    GenerateSeal {
+        /// Path to write the new seal key. Refuses to overwrite an existing file.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print the base64 X25519 public key for an existing seal key file.
+    SealInfo {
+        /// Path to the seal key file.
+        path: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -779,14 +795,30 @@ impl Cli {
                 key_info(&path)?;
                 Ok(ExitCode::SUCCESS)
             }
+            Command::Key(KeyCommand::GenerateSeal { out }) => {
+                key_generate_seal(&out)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Key(KeyCommand::SealInfo { path }) => {
+                key_seal_info(&path)?;
+                Ok(ExitCode::SUCCESS)
+            }
             Command::Trust(TrustCommand::Grant {
                 operator_key,
                 agent_fp,
                 cluster_id,
+                role,
                 valid_for,
                 out,
             }) => {
-                mesh_trust::mint_grant(&operator_key, &agent_fp, &cluster_id, valid_for, out)?;
+                mesh_trust::mint_grant_with_role(
+                    &operator_key,
+                    &agent_fp,
+                    &cluster_id,
+                    role,
+                    valid_for,
+                    out,
+                )?;
                 Ok(ExitCode::SUCCESS)
             }
             Command::Trust(TrustCommand::Revoke {
@@ -1299,6 +1331,23 @@ fn key_info(path: &PathBuf) -> Result<()> {
     println!("path:        {}", path.display());
     println!("fingerprint: {}", identity.fingerprint());
     println!("pubkey_b64:  {pubkey_b64}");
+    Ok(())
+}
+
+fn key_generate_seal(path: &std::path::Path) -> Result<()> {
+    let seal = bowery_crypto::SealKey::generate();
+    seal.save(path)
+        .with_context(|| format!("writing seal key to {}", path.display()))?;
+    println!("wrote seal key to {}", path.display());
+    println!("seal_pubkey_b64: {}", seal.public_key().to_base64());
+    Ok(())
+}
+
+fn key_seal_info(path: &std::path::Path) -> Result<()> {
+    let seal = bowery_crypto::SealKey::load(path)
+        .with_context(|| format!("loading seal key from {}", path.display()))?;
+    println!("path:            {}", path.display());
+    println!("seal_pubkey_b64: {}", seal.public_key().to_base64());
     Ok(())
 }
 

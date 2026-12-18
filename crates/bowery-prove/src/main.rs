@@ -119,6 +119,10 @@ fn provocations() -> Vec<Provocation> {
             act: Act::WriteIntent("/etc/ld.so.preload"),
         },
         Provocation {
+            rule: "evade.bowery_config",
+            act: Act::WriteIntent("/etc/bowery/bowery-prove.toml"),
+        },
+        Provocation {
             rule: "persist.systemd_unit",
             act: Act::WriteIntent("/etc/systemd/system/bowery-prove.service"),
         },

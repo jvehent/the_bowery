@@ -259,6 +259,8 @@ pub const TECHNIQUES: &[Technique] = &[
             "defense_evasion.mac_disabled",
             "evade.event_log_rollback",
             "evade.watchdog_disarm",
+            "evade.bowery_config",
+            "recon.read_bowery_config",
         ],
         gap: "the agent reports its own blindness, its neighbours report it going \
               silent altogether, and stopping another host defence — the audit daemon, \
@@ -364,8 +366,11 @@ pub const TECHNIQUES: &[Technique] = &[
             "cred.read_ssh_host_key",
             "cred.read_gnupg",
             "cred.ssh_private_key",
+            "cred.read_bowery_secret",
         ],
-        gap: "keys stored outside `~/.ssh` and `/etc/ssh` are missed",
+        gap: "watches `~/.ssh`, `/etc/ssh`, GnuPG keyrings, and `/var/lib/bowery/` \
+              (`identity.key` and `*.seed`); private keys stored at custom application \
+              paths outside those directories are missed",
     },
     // -- Discovery ---------------------------------------------------------
     Technique {

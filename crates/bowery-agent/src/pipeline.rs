@@ -756,6 +756,17 @@ async fn process_file_open(
         return;
     };
 
+    // Never self-alert if this `bowery-agent` process itself re-reads its own
+    // config or state files; any other PID (including root shells, coding
+    // agents, or unprivileged processes hitting EACCES) still fires.
+    if matches!(
+        hit.rule_id,
+        "recon.read_bowery_config" | "evade.bowery_config" | "cred.read_bowery_secret"
+    ) && open.pid == std::process::id()
+    {
+        return;
+    }
+
     // Who read it, and does a package vouch for them?
     //
     // Both answers are best-effort and both fail towards alerting: a

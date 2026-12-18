@@ -10,6 +10,10 @@ Bowery's honeytoken subsystem deploys deterministic, high-flatness decoy credent
    - **BPF-LSM hosts (`lsm/file_open`)**: Matches `(kernel_dev, ino)` in `HONEYTOKEN_INODES` regardless of symlinks, hardlinks, relative `openat`, or `openat2`, and can optionally deny reads synchronously with `-EACCES` in `deny-and-kill` mode.
    - **Non-BTF / Raspberry Pi 5 hosts (`sys_enter_openat`)**: Populates `HONEYTOKEN_BASENAMES` in `sys_enter_openat`, catching both absolute and relative decoy reads with zero `CAP_SYS_ADMIN` or `CAP_MAC_ADMIN` requirement.
 4. **5-encoding Aho-Corasick DFA & mandatory DLP scrubbing**: Active, grace-window (`epoch - 1`), burned, and configured peer-host tokens are compiled into a single linear-time DFA covering raw ASCII, **all three Base64 byte-offset phase alignments** (`offset % 3 ∈ {0, 1, 2}`), and lowercase/uppercase hex. Any match in `ProcessExec.args` is scrubbed to `<REDACTED:honeytoken:{host}:{lure}:gen-{epoch}>` *before* writing to `events.db`, `bowery_alerts`, logs, or LLM prompts.
+5. **Anti-enumeration & config self-defense**:
+   - `/etc/bowery` (`0700`) and `/etc/bowery/agent.toml` (`0600`, `root:root`) block non-root processes from reading `[honeytokens]` lure paths; `Config::load` refuses symlinks (`O_NOFOLLOW`) and automatically tightens loose config permissions to `0600` on startup.
+   - Kernel `sys_enter_openat` and `file_watch` monitor `/etc/bowery/` and `/var/lib/bowery/` directly (`recon.read_bowery_config` at `0.95`, `evade.bowery_config` at `0.95`, and `cred.read_bowery_secret` at `1.0`). Because `sys_enter_openat` fires at syscall entry *before* DAC checks return `-EACCES`, even a failed `Permission denied` attempt by an unprivileged rogue agent to inspect `/etc/bowery/agent.toml` or `/var/lib/bowery/*.seed` immediately alerts.
+   - Preset decoys default to `/var/opt/runtime` (an inconspicuous FHS path outside `0700` `/var/lib/bowery` with zero `"bowery"` or `"honeytoken"` substrings that could tip off reasoning LLM adversaries).
 
 ---
 
@@ -23,7 +27,7 @@ Add `[honeytokens]` to `/etc/bowery/agent.toml`:
 [honeytokens]
 enabled            = true
 seed_path          = "/var/lib/bowery/honeytoken.seed"
-lures_dir          = "/var/lib/bowery/honeytokens"
+lures_dir          = "/var/opt/runtime"
 # Presets:
 #   "breadcrumb"  — .00-deploy.env, credentials, z_k8s_bootstrap_secret.yaml
 #   "workstation" — .00-deploy.env, credentials, .git-credentials, 99-corp-bastion.conf
@@ -84,6 +88,8 @@ Restart the agent and verify deployment:
 ```bash
 sudo systemctl restart bowery-agent
 ```
+
+> **Note on systemd sandboxing (`ProtectSystem=strict` / `ProtectHome=yes`)**: `bowery-agent.service` permits `/var/lib/bowery`, `/var/log/bowery`, and `-/var/opt` out of the box. If you place custom `[[honeytokens.lures]]` under other system or home paths (such as `/opt/internal-api` or `/srv/ci-runner`), grant write access to their parent directories via a drop-in (`/etc/systemd/system/bowery-agent.service.d/honeytoken-paths.conf`) with `ReadWritePaths=-/opt/internal-api -/srv/ci-runner`. Avoid path names containing `"bowery"` or `"honeytoken"` (`bowery-agent` emits a startup warning if detected).
 
 ---
 
@@ -169,7 +175,7 @@ bowery exec sql --fanout \
 
 1. **Test file-read detection (`honeytoken.file_read`)**:
    ```bash
-   head -n 1 /var/lib/bowery/honeytokens/.00-deploy.env >/dev/null
+   head -n 1 /var/opt/runtime/.00-deploy.env >/dev/null
    ```
    - `bowery_alerts` immediately records `rule_id = 'honeytoken.file_read'` at `suspicion = 1.0` with `actor_class`, `ancestry`, and `token_blind_hash`.
    - `bowery_honeytokens` increments `hits` to `1` and advances `epoch` to `2` (`rotate_on_hit = true`).
@@ -182,8 +188,8 @@ bowery exec sql --fanout \
 
 3. **Test tamper self-healing (`honeytoken.tampered`)**:
    ```bash
-   sudo rm /var/lib/bowery/honeytokens/z_k8s_bootstrap_secret.yaml
-   ls -la /var/lib/bowery/honeytokens/z_k8s_bootstrap_secret.yaml
+   sudo rm /var/opt/runtime/z_k8s_bootstrap_secret.yaml
+   ls -la /var/opt/runtime/z_k8s_bootstrap_secret.yaml
    ```
    - `inotify` immediately emits `honeytoken.tampered` (`1.0`) and atomically re-materializes a fresh `epoch + 1` decoy file on disk.
 

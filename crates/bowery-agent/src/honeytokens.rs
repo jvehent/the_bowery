@@ -333,6 +333,16 @@ impl HoneytokenManager {
             .collect();
 
         for plan in plans {
+            let lower_path = plan.path.to_string_lossy().to_ascii_lowercase();
+            if !lower_path.starts_with("/tmp/")
+                && (lower_path.contains("bowery") || lower_path.contains("honeytoken"))
+            {
+                warn!(
+                    lure_id = %plan.spec.lure_id,
+                    path = %plan.path.display(),
+                    "honeytoken path contains `bowery` or `honeytoken`; prefer a neutral operational directory (e.g. /var/opt/runtime or /opt/<service>) so paths do not tip off attackers"
+                );
+            }
             let prev = persisted.get(&plan.spec.lure_id);
             mgr.initialise_single_lure(plan, prev)?;
         }

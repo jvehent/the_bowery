@@ -71,9 +71,12 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadWritePaths=/var/lib/bowery /var/log/bowery
+# `-/var/opt` allows optional `[honeytokens]` decoys to materialize under the
+# neutral default `/var/opt/runtime` without exposing `/var/lib/bowery` (`0700`);
+# the leading `-` skips cleanly on minimal systems without `/var/opt`.
+ReadWritePaths=/var/lib/bowery /var/log/bowery -/var/opt
 ConfigurationDirectory=bowery
-ConfigurationDirectoryMode=0750
+ConfigurationDirectoryMode=0700
 StateDirectory=bowery
 StateDirectoryMode=0700
 LogsDirectory=bowery

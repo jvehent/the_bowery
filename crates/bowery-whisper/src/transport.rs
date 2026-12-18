@@ -17,7 +17,7 @@ use bowery_crypto::{Fingerprint, Identity};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig};
 use rustls::client::danger::ServerCertVerifier;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::danger::ClientCertVerifier;
 use thiserror::Error;
 
@@ -26,6 +26,11 @@ use crate::tls::{self, PinnedCertVerifier, TlsMaterial};
 
 /// ALPN identifier — pinned per major protocol version.
 pub const ALPN: &[u8] = b"bowery/1";
+
+/// Standard HTTP/3 ALPN offered alongside [`ALPN`] on `bowery-dropbox` so
+/// public-cloud edge agents dialing `UDP/443` blend with ordinary QUIC egress.
+pub const ALPN_H3: &[u8] = b"h3";
+const DEFAULT_SNI: &str = "bowery.local";
 
 /// Hard cap on a single envelope length-prefix. 64 KiB is well above
 /// any expected envelope today (heartbeats are ~150 B; the largest
@@ -86,8 +91,73 @@ pub enum Error {
 }
 
 // ---------------------------------------------------------------------------
-// Endpoint
+// Endpoint & transport options
 // ---------------------------------------------------------------------------
+
+/// Per-endpoint QUIC stream-credit, ALPN/SNI, and client-certificate extension
+/// settings.
+#[derive(Debug, Clone)]
+pub struct TransportOptions {
+    /// ALPN identifiers offered during the TLS 1.3 handshake.
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// SNI string sent on outbound dials.
+    pub sni: String,
+    /// Maximum concurrent inbound unidirectional streams permitted from the
+    /// remote peer (`0` blocks peer-opened uni streams at the QUIC layer).
+    pub max_concurrent_uni_streams: u32,
+    /// Maximum concurrent inbound bidirectional streams permitted from the
+    /// remote peer (`0` blocks peer-opened bidi streams at the QUIC layer).
+    pub max_concurrent_bidi_streams: u32,
+    /// Optional prost-encoded [`bowery_proto::MembershipGrant`] embedded into
+    /// the local self-signed Ed25519 leaf certificate.
+    pub grant_extension: Option<Vec<u8>>,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        Self {
+            alpn_protocols: vec![ALPN.to_vec()],
+            sni: DEFAULT_SNI.to_string(),
+            max_concurrent_uni_streams: MAX_CONCURRENT_UNI_STREAMS,
+            max_concurrent_bidi_streams: MAX_CONCURRENT_UNI_STREAMS,
+            grant_extension: None,
+        }
+    }
+}
+
+impl TransportOptions {
+    /// Hardened client profile for untrusted edge hosts dialing `UDP/443`.
+    ///
+    /// Never permits remote bidirectional streams. Remote unidirectional
+    /// streams are zero unless `allow_reverse_uni` is explicitly enabled for
+    /// single-target SQL inspection.
+    #[must_use]
+    pub fn edge_client(allow_reverse_uni: bool, grant_bytes: Vec<u8>) -> Self {
+        Self {
+            alpn_protocols: vec![ALPN_H3.to_vec(), ALPN.to_vec()],
+            sni: DEFAULT_SNI.to_string(),
+            max_concurrent_uni_streams: if allow_reverse_uni { 2 } else { 0 },
+            max_concurrent_bidi_streams: 0,
+            grant_extension: Some(grant_bytes),
+        }
+    }
+
+    /// Hardened server profile for `bowery-dropbox` on `UDP/443`.
+    ///
+    /// Sets `max_concurrent_bidi_streams = 0` unconditionally so no connected
+    /// peer can open `Question` or `CorroborationQuery` streams, while
+    /// accepting both `h3` and `bowery/1` ALPNs.
+    #[must_use]
+    pub fn dropbox_server() -> Self {
+        Self {
+            alpn_protocols: vec![ALPN_H3.to_vec(), ALPN.to_vec()],
+            sni: DEFAULT_SNI.to_string(),
+            max_concurrent_uni_streams: MAX_CONCURRENT_UNI_STREAMS,
+            max_concurrent_bidi_streams: 0,
+            grant_extension: None,
+        }
+    }
+}
 
 /// A bidirectional QUIC endpoint.
 ///
@@ -101,6 +171,7 @@ pub struct BoweryEndpoint {
     identity: Arc<Identity>,
     fingerprint: Fingerprint,
     material: Arc<TlsMaterial>,
+    options: TransportOptions,
 }
 
 impl BoweryEndpoint {
@@ -115,10 +186,29 @@ impl BoweryEndpoint {
     where
         R: FingerprintResolver + 'static,
     {
-        let material = Arc::new(tls::build_self_signed_cert(&identity)?);
+        Self::bind_with_options(
+            identity,
+            client_verifier as Arc<dyn ClientCertVerifier>,
+            addr,
+            TransportOptions::default(),
+        )
+    }
+
+    /// Bind a server+client endpoint with an arbitrary [`ClientCertVerifier`]
+    /// and custom [`TransportOptions`].
+    pub fn bind_with_options(
+        identity: Arc<Identity>,
+        client_verifier: Arc<dyn ClientCertVerifier>,
+        addr: SocketAddr,
+        options: TransportOptions,
+    ) -> Result<Self, Error> {
+        let material = Arc::new(tls::build_self_signed_cert_with_grant(
+            &identity,
+            options.grant_extension.as_deref(),
+        )?);
         let fingerprint = identity.fingerprint();
 
-        let server_config = build_server_config(&material, client_verifier)?;
+        let server_config = build_server_config(&material, client_verifier, &options)?;
 
         let socket = std::net::UdpSocket::bind(addr)?;
         let inner = Endpoint::new(
@@ -133,6 +223,39 @@ impl BoweryEndpoint {
             identity,
             fingerprint,
             material,
+            options,
+        })
+    }
+
+    /// Bind a client-only QUIC endpoint with no [`ServerConfig`].
+    ///
+    /// Incoming QUIC Initial packets sent to `addr` are dropped by Quinn at the
+    /// UDP socket layer without initiating a TLS handshake.
+    pub fn bind_client_only(
+        identity: Arc<Identity>,
+        addr: SocketAddr,
+        options: TransportOptions,
+    ) -> Result<Self, Error> {
+        let material = Arc::new(tls::build_self_signed_cert_with_grant(
+            &identity,
+            options.grant_extension.as_deref(),
+        )?);
+        let fingerprint = identity.fingerprint();
+
+        let socket = std::net::UdpSocket::bind(addr)?;
+        let inner = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
+
+        Ok(Self {
+            inner,
+            identity,
+            fingerprint,
+            material,
+            options,
         })
     }
 
@@ -163,10 +286,27 @@ impl BoweryEndpoint {
     where
         R: FingerprintResolver + 'static,
     {
-        let client_config = build_client_config(&self.material, server_verifier)?;
-        let connecting = self
-            .inner
-            .connect_with(client_config, addr, "bowery.local")?;
+        self.dial_with_options(server_verifier, addr, &self.options)
+            .await
+    }
+
+    /// Dial a peer at `addr` overriding endpoint-level [`TransportOptions`].
+    pub async fn dial_with_options<R>(
+        &self,
+        server_verifier: Arc<PinnedCertVerifier<R>>,
+        addr: SocketAddr,
+        options: &TransportOptions,
+    ) -> Result<BoweryConnection, Error>
+    where
+        R: FingerprintResolver + 'static,
+    {
+        let client_config = build_client_config(&self.material, server_verifier, options)?;
+        let sni = if options.sni.is_empty() {
+            DEFAULT_SNI
+        } else {
+            options.sni.as_str()
+        };
+        let connecting = self.inner.connect_with(client_config, addr, sni)?;
         let connection = connecting.await?;
         Ok(BoweryConnection { inner: connection })
     }
@@ -336,6 +476,31 @@ impl BoweryConnection {
     pub fn stable_id(&self) -> usize {
         self.inner.stable_id()
     }
+
+    /// Leaf certificate presented by the remote peer during the TLS 1.3
+    /// handshake, if available.
+    #[must_use]
+    pub fn peer_cert(&self) -> Option<CertificateDer<'static>> {
+        let any = self.inner.peer_identity()?;
+        let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+        certs.into_iter().next()
+    }
+
+    /// TLS-authenticated `(Fingerprint, VerifyingKey)` extracted from the
+    /// remote peer's leaf certificate.
+    pub fn peer_verifying_key(
+        &self,
+    ) -> Result<(Fingerprint, ed25519_dalek::VerifyingKey), tls::Error> {
+        let cert = self
+            .peer_cert()
+            .ok_or_else(|| tls::Error::CertParse("missing peer certificate".into()))?;
+        tls::extract_verifying_key(&cert)
+    }
+
+    /// Immediately terminate this connection with an application error code.
+    pub fn close(&self, error_code: u32, reason: &[u8]) {
+        self.inner.close(error_code.into(), reason);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +521,7 @@ impl BoweryConnection {
 /// Plus `max_concurrent_uni_streams` to cap per-connection
 /// fan-out — the protocol is sequential one-stream-per-envelope so
 /// 8 is plenty.
-fn hardened_transport_config() -> TransportConfig {
+fn hardened_transport_config(options: &TransportOptions) -> TransportConfig {
     let mut cfg = TransportConfig::default();
     cfg.max_idle_timeout(Some(
         QUIC_IDLE_TIMEOUT
@@ -364,37 +529,36 @@ fn hardened_transport_config() -> TransportConfig {
             .expect("QUIC_IDLE_TIMEOUT fits in VarInt"),
     ));
     cfg.keep_alive_interval(Some(QUIC_KEEPALIVE_INTERVAL));
-    cfg.max_concurrent_uni_streams(MAX_CONCURRENT_UNI_STREAMS.into());
-    // Defense in depth — bidirectional streams aren't used today, but
-    // future protocol additions might. Cap them at the same value.
-    cfg.max_concurrent_bidi_streams(MAX_CONCURRENT_UNI_STREAMS.into());
+    cfg.max_concurrent_uni_streams(options.max_concurrent_uni_streams.into());
+    cfg.max_concurrent_bidi_streams(options.max_concurrent_bidi_streams.into());
     cfg
 }
 
-fn build_server_config<R>(
+fn build_server_config(
     material: &Arc<TlsMaterial>,
-    client_verifier: Arc<PinnedCertVerifier<R>>,
-) -> Result<ServerConfig, Error>
-where
-    R: FingerprintResolver + 'static,
-{
+    client_verifier: Arc<dyn ClientCertVerifier>,
+    options: &TransportOptions,
+) -> Result<ServerConfig, Error> {
     let provider = Arc::new(tls::ring_crypto_provider());
     let mut rustls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(Error::Rustls)?
-        .with_client_cert_verifier(client_verifier as Arc<dyn ClientCertVerifier>)
+        .with_client_cert_verifier(client_verifier)
         .with_single_cert(vec![material.cert.clone()], material.key.clone_key())?;
-    rustls_cfg.alpn_protocols = vec![ALPN.to_vec()];
+    rustls_cfg
+        .alpn_protocols
+        .clone_from(&options.alpn_protocols);
 
     let quic_cfg = QuicServerConfig::try_from(rustls_cfg).map_err(Error::NoQuicCrypto)?;
     let mut server = ServerConfig::with_crypto(Arc::new(quic_cfg));
-    server.transport_config(Arc::new(hardened_transport_config()));
+    server.transport_config(Arc::new(hardened_transport_config(options)));
     Ok(server)
 }
 
 fn build_client_config<R>(
     material: &Arc<TlsMaterial>,
     server_verifier: Arc<PinnedCertVerifier<R>>,
+    options: &TransportOptions,
 ) -> Result<ClientConfig, Error>
 where
     R: FingerprintResolver + 'static,
@@ -406,11 +570,13 @@ where
         .dangerous()
         .with_custom_certificate_verifier(server_verifier as Arc<dyn ServerCertVerifier>)
         .with_client_auth_cert(vec![material.cert.clone()], material.key.clone_key())?;
-    rustls_cfg.alpn_protocols = vec![ALPN.to_vec()];
+    rustls_cfg
+        .alpn_protocols
+        .clone_from(&options.alpn_protocols);
 
     let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(Error::NoQuicCrypto)?;
     let mut client = ClientConfig::new(Arc::new(quic_cfg));
-    client.transport_config(Arc::new(hardened_transport_config()));
+    client.transport_config(Arc::new(hardened_transport_config(options)));
     Ok(client)
 }
 
@@ -554,5 +720,130 @@ mod tests {
 
         endpoint_alpha.close().await;
         endpoint_beta.close().await;
+    }
+
+    #[tokio::test]
+    async fn edge_client_only_dials_dropbox_server_delivers_uni_and_cannot_open_bidi_or_reverse_uni()
+     {
+        use crate::mesh_trust::RevocationStore;
+        use crate::tls::DropboxClientCertVerifier;
+        use bowery_proto::{GrantRole, MembershipGrant};
+        use prost::Message as _;
+
+        let operator = Identity::generate();
+        let dropbox_id = Arc::new(Identity::generate());
+        let edge_id = Arc::new(Identity::generate());
+
+        let mut operators = StaticResolver::new();
+        operators.insert(operator.verifying_key());
+        let control = StaticResolver::new();
+        let revocations = Arc::new(RevocationStore::in_memory());
+
+        let dropbox_verifier = Arc::new(DropboxClientCertVerifier::new(
+            control,
+            operators,
+            revocations,
+            "prod",
+        ));
+        let dropbox_ep = BoweryEndpoint::bind_with_options(
+            dropbox_id.clone(),
+            dropbox_verifier,
+            loopback(),
+            TransportOptions::dropbox_server(),
+        )
+        .expect("bind dropbox");
+        let dropbox_addr = dropbox_ep.local_addr().unwrap();
+
+        // Mint an EdgeIngress grant and bind a client-only endpoint with
+        // allow_reverse_uni = false (0 inbound streams permitted).
+        let grant_input = MembershipGrant::signing_input_with_role(
+            edge_id.fingerprint().as_bytes(),
+            "prod",
+            1_700_000_000_000,
+            0,
+            operator.fingerprint().as_bytes(),
+            GrantRole::EdgeIngress,
+        );
+        let grant = MembershipGrant {
+            agent_fp: edge_id.fingerprint().as_bytes().to_vec(),
+            cluster_id: "prod".into(),
+            issued_unix_ms: 1_700_000_000_000,
+            expires_unix_ms: 0,
+            operator_fp: operator.fingerprint().as_bytes().to_vec(),
+            sig: operator.sign(&grant_input).to_bytes().to_vec(),
+            role: GrantRole::EdgeIngress as i32,
+        };
+        let mut edge_opts = TransportOptions::edge_client(false, grant.encode_to_vec());
+        edge_opts.sni = "telemetry.example.com".into();
+
+        let edge_ep = BoweryEndpoint::bind_client_only(edge_id.clone(), loopback(), edge_opts)
+            .expect("bind client-only edge");
+
+        let mut dropbox_pin = StaticResolver::new();
+        dropbox_pin.insert(dropbox_id.verifying_key());
+        let dial_verifier = Arc::new(PinnedCertVerifier::expecting(
+            dropbox_pin,
+            dropbox_id.fingerprint(),
+        ));
+
+        let expected_edge_fp = edge_id.fingerprint();
+        let dropbox_ep_clone = dropbox_ep.clone();
+        let server_task = tokio::spawn(async move {
+            let conn = dropbox_ep_clone
+                .accept()
+                .await
+                .expect("incoming")
+                .expect("handshake ok");
+            let (peer_fp, peer_vk) = conn.peer_verifying_key().expect("peer identity");
+            assert_eq!(peer_fp, expected_edge_fp);
+
+            let mut dynamic_resolver = StaticResolver::new();
+            dynamic_resolver.insert(peer_vk);
+            let verifier = Verifier::new(dynamic_resolver, dropbox_ep_clone.fingerprint());
+            let raw = conn.recv_envelope().await.expect("recv uni");
+            let opened = verifier.open(&raw).expect("verify envelope");
+            assert_eq!(opened.sender, expected_edge_fp);
+
+            // Dropbox attempting to open a reverse uni stream to an edge node
+            // with allow_reverse_uni = false must fail or block; confirm via a
+            // short timeout that Quinn withholds stream credit.
+            let rev = tokio::time::timeout(
+                Duration::from_millis(75),
+                conn.send_envelope(b"reverse-blocked"),
+            )
+            .await;
+            assert!(
+                rev.is_err(),
+                "edge node with 0 uni stream credit must not accept reverse uni streams"
+            );
+        });
+
+        let conn = edge_ep
+            .dial(dial_verifier, dropbox_addr)
+            .await
+            .expect("edge dial");
+        let sealer = Sealer::new(edge_id.clone());
+        let msg = sealer.seal_for(
+            &dropbox_id.fingerprint(),
+            &WhisperPayload::heartbeat("edge"),
+        );
+        conn.send_envelope(&msg).await.expect("send uni");
+
+        // Attempting to open a bidirectional request stream from the edge node
+        // must not obtain stream credit because dropbox sets bidi = 0.
+        let bidi_attempt =
+            tokio::time::timeout(Duration::from_millis(75), conn.request(&msg)).await;
+        assert!(
+            bidi_attempt.is_err(),
+            "dropbox with 0 bidi stream credit must block edge bidi queries"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task timeout")
+            .expect("server_task join");
+
+        edge_ep.close().await;
+        dropbox_ep.close().await;
     }
 }
