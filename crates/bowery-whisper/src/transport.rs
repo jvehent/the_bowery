@@ -723,6 +723,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn edge_client_only_dials_dropbox_server_delivers_uni_and_cannot_open_bidi_or_reverse_uni()
      {
         use crate::mesh_trust::RevocationStore;
@@ -805,8 +806,7 @@ mod tests {
             assert_eq!(opened.sender, expected_edge_fp);
 
             // Dropbox attempting to open a reverse uni stream to an edge node
-            // with allow_reverse_uni = false must fail or block; confirm via a
-            // short timeout that Quinn withholds stream credit.
+            // with allow_reverse_uni = false must block on withheld stream credit.
             let rev = tokio::time::timeout(
                 Duration::from_millis(75),
                 conn.send_envelope(b"reverse-blocked"),
@@ -814,8 +814,11 @@ mod tests {
             .await;
             assert!(
                 rev.is_err(),
-                "edge node with 0 uni stream credit must not accept reverse uni streams"
+                "edge node with 0 uni stream credit must not accept reverse uni streams: {rev:?}"
             );
+            // Return `conn` so the server half stays open while the client
+            // verifies outbound bidirectional stream blocking below.
+            conn
         });
 
         let conn = edge_ep
@@ -829,20 +832,21 @@ mod tests {
         );
         conn.send_envelope(&msg).await.expect("send uni");
 
-        // Attempting to open a bidirectional request stream from the edge node
-        // must not obtain stream credit because dropbox sets bidi = 0.
-        let bidi_attempt =
-            tokio::time::timeout(Duration::from_millis(75), conn.request(&msg)).await;
-        assert!(
-            bidi_attempt.is_err(),
-            "dropbox with 0 bidi stream credit must block edge bidi queries"
-        );
-
-        tokio::time::timeout(Duration::from_secs(5), server_task)
+        let server_conn = tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("server_task timeout")
             .expect("server_task join");
 
+        // Attempting to open a bidirectional request stream from the edge node
+        // while `server_conn` is open must block on 0 bidi stream credit.
+        let bidi_attempt =
+            tokio::time::timeout(Duration::from_millis(75), conn.request(&msg)).await;
+        assert!(
+            bidi_attempt.is_err(),
+            "dropbox with 0 bidi stream credit must block edge bidi queries: {bidi_attempt:?}"
+        );
+
+        drop(server_conn);
         edge_ep.close().await;
         dropbox_ep.close().await;
     }
