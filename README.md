@@ -1,5 +1,7 @@
 # The Bowery
 
+**[Online Technical Manual](https://jvehent.github.io/the_bowery/)** · **[Download Printable Book PDF (US Letter & A4)](https://jvehent.github.io/the_bowery/the-bowery-manual.pdf)**
+
 ![The Bowery](assets/hero.png)
 
 A distributed Linux EDR built around a peer-to-peer **whispering protocol**: agents validate anomalies with their neighbors instead of phoning home to a central backend.
@@ -17,7 +19,7 @@ A distributed Linux EDR built around a peer-to-peer **whispering protocol**: age
 
 ## Getting started
 
-[**Technical Manual (GitHub Pages)**](https://jvehent.github.io/the_bowery/) ([source](manual/src/SUMMARY.md)) is the complete technical manual and operator reference — covering system architecture, the Edge Diode & `bowery-dropbox` DMZ relay, split-key Honeytokens & 5-encoding DLP, eBPF sensors, configuration, the 30-table SQL surface, incident playbooks, threat model, and FAQ.
+[**Technical Manual (GitHub Pages)**](https://jvehent.github.io/the_bowery/) ([**Printable PDF**](https://jvehent.github.io/the_bowery/the-bowery-manual.pdf) · [source](manual/src/SUMMARY.md)) is the complete technical manual and operator reference — covering system architecture, the Edge Diode & `bowery-dropbox` DMZ relay, split-key Honeytokens & 5-encoding DLP, eBPF sensors, configuration, the 30-table SQL surface, incident playbooks, threat model, and FAQ.
 
 [**USAGE.md**](USAGE.md) walks a new operator from an empty machine to a
 running fleet: concepts, build (including the pinned `bpf-linker` and the

@@ -20,30 +20,51 @@ concurrency:
 
 jobs:
   build:
-    name: Build mdBook manual
+    name: Build mdBook manual & printable PDF
     runs-on: ubuntu-latest
     env:
       MDBOOK_VERSION: "v0.5.4"
       MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+      TYPST_VERSION: "v0.15.1"
+      TYPST_SHA256: "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned mdBook
+      - name: Ensure DejaVu fonts
         run: |
-          URL="https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          curl -sSL "$URL" -o /tmp/mdbook.tar.gz
-          echo "${MDBOOK_SHA256}  /tmp/mdbook.tar.gz" | sha256sum -c -
+          if ! fc-list | grep -q "DejaVu Sans Mono"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig
+          fi
+
+      - name: Install pinned mdBook & Typst
+        run: |
           mkdir -p "$HOME/.local/bin"
+
+          MDBOOK_URL="https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "$MDBOOK_URL" -o /tmp/mdbook.tar.gz
+          echo "${MDBOOK_SHA256}  /tmp/mdbook.tar.gz" | sha256sum -c -
           tar -xzf /tmp/mdbook.tar.gz -C "$HOME/.local/bin"
+
+          TYPST_URL="https://github.com/typst/typst/releases/download/${TYPST_VERSION}/typst-x86_64-unknown-linux-musl.tar.xz"
+          curl -fsSL "$TYPST_URL" -o /tmp/typst.tar.xz
+          echo "${TYPST_SHA256}  /tmp/typst.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/typst.tar.xz --strip-components=1 -C "$HOME/.local/bin" typst-x86_64-unknown-linux-musl/typst
+
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build manual
+      - name: Build HTML manual & printable PDF book
         run: |
-          # Replace symlinked hero asset with concrete copy for artifact tar
-          rm -f manual/src/assets/hero.png
-          mkdir -p manual/src/assets
-          cp assets/hero.png manual/src/assets/hero.png
           mdbook build manual
+          python3 manual/scripts/build_pdf.py --output manual/book/the-bowery-manual.pdf
+          test -s manual/book/the-bowery-manual.pdf
+
+      - name: Upload printable manual PDF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: the-bowery-manual-pdf
+          path: manual/book/the-bowery-manual.pdf
+          if-no-files-found: error
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

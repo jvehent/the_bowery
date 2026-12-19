@@ -2,6 +2,8 @@
 
 ![Three pigeons conferring on a New York City rooftop](assets/pigeons-rooftop.jpg)
 
+*Prefer paper or an e-reader? Download the full single-volume [**Printable Book PDF (US Letter & European A4)**](https://jvehent.github.io/the_bowery/the-bowery-manual.pdf).*
+
 Imagine it is 02:40 UTC on a Tuesday. On one of your production API servers, a worker process spawns `/bin/sh`, downloads a small ELF binary into `/var/tmp/.cache-sync`, runs it once, and deletes it from disk.
 
 If you run a traditional centralized Endpoint Detection and Response (EDR) platform, every host in your fleet has been streaming gigabytes of process executions, socket connections, and file opens to a cloud vendor all month just to prepare for this moment. You pay to ship, index, and store millions of routine `cron` runs and compiler invocations so that a rules engine in someone else's data center can decide whether `/var/tmp/.cache-sync` is unusual. Worse, if the link to that cloud control plane goes down, your hosts lose their brain—and if that central control plane is ever breached, an attacker inherits a live map and remote-execution channel across your entire estate.
