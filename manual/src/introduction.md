@@ -1,6 +1,6 @@
 # Preface & Introduction: A Neighborhood Watch for Linux Fleets
 
-![The Bowery](assets/hero.png)
+![Three pigeons conferring on a New York City rooftop](assets/pigeons-rooftop.jpg)
 
 Imagine it is 02:40 UTC on a Tuesday. On one of your production API servers, a worker process spawns `/bin/sh`, downloads a small ELF binary into `/var/tmp/.cache-sync`, runs it once, and deletes it from disk.
 
