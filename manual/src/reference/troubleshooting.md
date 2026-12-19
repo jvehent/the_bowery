@@ -1,41 +1,49 @@
-# Troubleshooting & Diagnostic Runbooks
+# Chapter 18: Troubleshooting & Diagnostic Runbooks
 
-When an observation, mesh vote, or daemon behavior looks unexpected, follow these targeted diagnostic procedures.
+When something in a distributed system behaves unexpectedly, guessing wastes hours. Every symptom below comes from real operational experience running The Bowery across Ubuntu servers, cloud VMs, and Raspberry Pis—paired with the exact query or command that proves the root cause in seconds.
 
 ---
 
-## 1. Sensor & eBPF Diagnostics
+## 1. Sensor & Kernel Probe Symptoms
 
-### 1.1 Alert: `probe.sensor_blind` (`suspicion = 0.95`)
+### Symptom: You Receive a `probe.sensor_blind` Alert (`suspicion = 0.95`)
 
-**Meaning**: One or more of the 7 kernel sensor slots is unattached, no eBPF object was found (`NoopEventSource`), the ring-buffer reader stopped, or `kernel_drops` incremented.
+**What it means:** The agent is running and reachable, and one or more of its seven kernel eBPF probes is **not observing the host** (missing BPF object, failed tracepoint attachment, stopped ring reader, or kernel ring-buffer drops).
 
-**Runbook**:
-1. Query live probe self-attestation:
-   ```sql
-   SELECT probe, watching, attached, emitted, parse_failed, kernel_drops,
-          stopped_reason, object_path, object_sha256
-   FROM bowery_probe_status
-   ```
-2. **`object_path` is NULL / missing**: Install the architecture-neutral BPF ELF (`./scripts/build-ebpf`) to `/usr/lib/bowery/bowery-ebpf` or `/usr/local/lib/bowery/bowery-ebpf` owned by `root:root` (`0644`, never a symlink or group/world-writable).
-3. **`attached = 0` on specific tracepoints**: Run `sudo bowery doctor` to check `tracefs` (`/sys/kernel/tracing`), `CAP_BPF` + `CAP_PERFMON` in `bowery-agent.service`, and journal logs (`sudo journalctl -u bowery-agent -n 100`) for tracepoint format verification mismatches.
-4. **`kernel_drops > 0`**: The host experienced an extreme syscall burst exceeding ring-buffer drain rate; check CPU contention inside `bowery.slice`.
+**Diagnose in 10 seconds:**
 
-### 1.2 All 7 Probes Report `attached = 1`, Yet Newer Detections Never Fire
-
-**Cause**: `bowery-agent` and `bowery-ebpf` deploy as separate files. Upgrading the userspace binary while leaving an older `bowery-ebpf` ELF on disk yields 7 attached probes missing newer kernel filters (e.g., secret-read suffixes or honeytoken basename maps).
-
-**Diagnosis**: Check sensor hash parity across the fleet:
-```sql
-SELECT _agent_name, DISTINCT object_sha256 FROM bowery_probe_status
+```bash
+$ bowery exec sql ... --format table \
+    --sql "SELECT probe, watching, attached, emitted, kernel_drops, stopped_reason, object_path
+           FROM bowery_probe_status"
 ```
-More than one `object_sha256` across hosts built from the same commit indicates deploy skew. Rebuild with `./scripts/build-ebpf` and redeploy the `.deb` / tarball.
 
-### 1.3 `bpf-linker` Succeeds, But `bowery-agent` Rejects the BPF Object (Missing `.BTF`)
+- **`object_path` is empty / NULL**: `bowery-agent` couldn't find `bowery-ebpf` at `/usr/lib/bowery/bowery-ebpf` or `/usr/local/lib/bowery/bowery-ebpf` (or rejected it because it was a symlink or group/world-writable). Build `./scripts/build-ebpf` and install it `0644` owned by `root:root`.
+- **Every probe shows `attached = 0`**: Run `sudo bowery doctor` and `sudo journalctl -u bowery-agent -n 80`. Usually either `/sys/kernel/tracing` isn't mounted, or a custom systemd unit stripped `CAP_BPF` / `CAP_PERFMON`.
+- **`kernel_drops > 0`**: An intense fork/open storm temporarily outran userspace ring draining. Check whether `bowery.slice` CPU weight was throttled.
 
-**Cause**: Running unpinned `cargo install bpf-linker` installed a version linked against a newer LLVM major than `crates/bowery-ebpf/rust-toolchain.toml`, silently dropping the `.BTF` ELF section.
+---
 
-**Fix**:
+### Symptom: All 7 Probes Say `attached = 1`, Yet a Newer Rule Never Fires
+
+**What happened:** `bowery-agent` (userspace) and `bowery-ebpf` (kernel bytecode) live in two separate files on disk. If you upgraded `/usr/bin/bowery-agent` by hand and forgot to copy the newer `bowery-ebpf` ELF, all seven old tracepoints attach happily—without the new kernel filter logic!
+
+**Prove it across the whole fleet:**
+
+```bash
+$ bsql "SELECT _agent_name, DISTINCT object_sha256 FROM bowery_probe_status"
+```
+
+If five servers built from the same git commit return two different `object_sha256` hashes, you found the stale node. Redeploy the full `.deb` package.
+
+---
+
+### Symptom: `bpf-linker` Exits 0, Yet `build-ebpf` Refuses the Output (Missing `.BTF`)
+
+**What happened:** Unpinned `cargo install bpf-linker` pulled a version linked against a newer LLVM major than `crates/bowery-ebpf/rust-toolchain.toml`, causing `bpf-linker` to silently strip `.BTF`.
+
+**Fix:**
+
 ```bash
 cargo install bpf-linker --version 0.10.4 --locked --force
 ./scripts/build-ebpf
@@ -43,81 +51,90 @@ cargo install bpf-linker --version 0.10.4 --locked --force
 
 ---
 
-## 2. Systemd, `llama.cpp` & Crashloop Diagnostics
+## 2. Startup Crashes & `systemd` Sandbox Symptoms
 
-### 2.1 `bowery-agent` or `bowery-console` Exits With `SIGILL` (`status=4/ILL`, `Illegal instruction`)
+### Symptom: `bowery-agent` or `bowery-console` Crashes Immediately With `SIGILL` (`Illegal instruction`)
 
-**Cause**: Built with `--features llm-llama-cpp` on a workstation with AVX-512 / AVX2 (or newer ARM extensions) without matching the deployment target's CPU instruction set.
+**What happened:** The binary was compiled with `--features llm-llama-cpp` and `-C target-cpu=native` on a machine with AVX2 / AVX-512 instructions, then copied onto an older VM or different CPU generation that lacks them.
 
-**Fix**: Either compile directly on the target microarchitecture with `RUSTFLAGS='-C target-cpu=native'` (as `./scripts/build-console` does), or omit `-C target-cpu=native` when building portable multi-host packages.
+**Fix:** Either build directly on the target CPU family with `RUSTFLAGS='-C target-cpu=native'`, or omit `-C target-cpu=native` when building portable multi-host packages.
 
-### 2.2 `bowery-agent.service` Exits With `SIGSYS` (`status=31/SYS`) at Startup
+---
 
-**Cause**: Systemd `SystemCallFilter` blocked a required syscall (historically `@chown` during SQLite WAL creation as root, or `bpf` / `perf_event_open` / `pidfd_open` on older unit files).
+### Symptom: `systemd` Reports `code=killed, status=31/SYS` (`SIGSYS`) on Startup
 
-**Fix**: Ensure `/etc/systemd/system/bowery-agent.service` (or `/lib/systemd/system/bowery-agent.service`) matches `deploy/systemd/bowery-agent.service`, specifically keeping `SystemCallFilter=@chown` and `SystemCallFilter=bpf perf_event_open pidfd_open pidfd_send_signal` **after** `SystemCallFilter=~@privileged @resources`, then run `sudo systemctl daemon-reload && sudo systemctl restart bowery-agent`.
+**What happened:** Linux seccomp (`SystemCallFilter` in `bowery-agent.service`) killed the process for calling a blocked syscall—almost always `fchown` (called by SQLite when creating `-wal`/`-shm` files as root) or `bpf` / `perf_event_open` / `pidfd_open` on an outdated unit file.
 
-### 2.3 Agent Refuses to Boot When `[response] engine = "bpf-lsm"` Is Set on a Raspberry Pi
+**Fix:** Sync `/lib/systemd/system/bowery-agent.service` with `deploy/systemd/bowery-agent.service`, making sure the re-allow lines appear **after** `~@privileged @resources`:
 
-**Cause**: Raspberry Pi OS kernels ship `CONFIG_BPF_LSM=n`. When an operator explicitly configures `engine = "bpf-lsm"`, Bowery fails closed at startup rather than pretending execution blocking is active.
+```ini
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=@chown
+SystemCallFilter=bpf perf_event_open pidfd_open pidfd_send_signal
+```
 
-**Fix**: Use `engine = "process-kill"` on non-LSM ARM hosts (`pidfd` `SIGKILL` works on all modern Linux kernels without BPF-LSM). For `[honeytokens]`, `"deny-and-kill"` automatically degrades gracefully to userspace `pidfd` `SIGKILL` + `1.0` alert when `CONFIG_BPF_LSM=n`.
+Then run `sudo systemctl daemon-reload && sudo systemctl restart bowery-agent`.
 
-### 2.4 Custom `[[honeytokens.lures]]` Fail to Materialize With `EROFS` (`Read-only file system`)
+---
 
-**Cause**: `bowery-agent.service` enforces `ProtectSystem=strict` and `ProtectHome=yes`, allowing writes only to `/var/lib/bowery`, `/var/log/bowery`, and `-/var/opt`.
+### Symptom: Agent Refuses to Start on a Raspberry Pi When `engine = "bpf-lsm"` Is Configured
 
-**Fix**: Add a systemd drop-in `/etc/systemd/system/bowery-agent.service.d/honeytoken-paths.conf` granting write access to the custom parent directory:
+**What happened:** Raspberry Pi kernels ship `CONFIG_BPF_LSM=n`. When you explicitly ask `[response]` for `engine = "bpf-lsm"`, Bowery fails closed at boot rather than letting you believe exec-blocking is armed when it isn't.
+
+**Fix:** Switch `[response] engine = "process-kill"` on non-LSM ARM nodes (`pidfd` `SIGKILL` works everywhere without BPF-LSM).
+
+---
+
+### Symptom: Custom `[[honeytokens.lures]]` Fail With `Read-only file system (os error 30)`
+
+**What happened:** `bowery-agent.service` runs under `ProtectSystem=strict` and `ProtectHome=yes`, permitting writes only to `/var/lib/bowery`, `/var/log/bowery`, and `-/var/opt`.
+
+**Fix:** Add a systemd drop-in `/etc/systemd/system/bowery-agent.service.d/honeytoken-paths.conf`:
+
 ```ini
 [Service]
-ReadWritePaths=-/opt/my-app -/srv/runner/.aws
+ReadWritePaths=-/opt/my-service -/srv/ci-runner
 ```
 
-### 2.5 Local LLM Inference Logs `model spent max_tokens inside <think>` or Truncated JSON
-
-**Cause**: Running a custom reasoning GGUF model whose filename does not contain `"qwen3"` or `"qwq"` (so automatic `<think></think>` pre-closure did not engage) with a small `max_tokens`.
-
-**Fix**: Raise `[llm.llama_cpp] max_tokens = 512` (or `1024`) in `/etc/bowery/agent.toml`, or rename/use the curated `qwen3-0.6b-q4_k_m` artifact.
+Reload systemd and restart `bowery-agent`.
 
 ---
 
-## 3. Noise, Mesh Voting & Enrollment Diagnostics
+## 3. Alert Noise & Mesh Voting Symptoms
 
-### 3.1 Agent Alerts at `1.00` on Ordinary Distro Utilities (`/usr/bin/nice`, `/usr/bin/bowery`)
+### Symptom: Every Ordinary Binary (`/usr/bin/nice`, `/usr/bin/bowery`) Alerts at `1.00`
 
-**Two Distinct Causes**:
-1. **Unpackaged Manual `scp` Install**: If `/usr/bin/bowery` alerts at `1.00`, check `dpkg -S /usr/bin/bowery`. Installing binaries into `/usr/bin` via `cp`/`scp` leaves them unowned by `dpkg`, which genuinely matches Bowery's unpackaged-system-binary heuristic. Reinstall via `.deb` (`./scripts/build-install-operator` or `./deploy/remote/install-agent.sh`).
-2. **Provenance Index Failed to Load**: Check startup logs (`journalctl -u bowery-agent`) for `package provenance index loaded executables=N`. On non-dpkg distros where `/var/lib/dpkg/info/*.md5sums` is absent, rarity is undamped until local `baseline.db` warms up.
+Check two things in order:
+1. **Was `/usr/bin/bowery` copied with `scp` instead of installed via `.deb`?** Run `dpkg -S /usr/bin/bowery`. If `dpkg` says `no path found matching pattern`, the binary genuinely has no package owner—reinstall via `./scripts/build-install-operator` or `install-agent.sh` so `dpkg` tracks its `.md5sums`.
+2. **Did the provenance index load at startup?** Check `sudo journalctl -u bowery-agent | grep "package provenance"`. On Debian/Ubuntu you should see `package provenance index loaded executables=...`. (On non-dpkg distributions without `/var/lib/dpkg/info/*.md5sums`, first executions score pure baseline rarity until `baseline.db` warms up.)
 
-### 3.2 Peers Return `Refused` (`peers_refused`) Instead of Confirming Whisper Rounds
+---
 
-**Cause**: Working as designed (`CoverageBar`). A peer refuses to vote *"never seen it"* until its baseline holds at least `min_baseline_binaries = 64` distinct executables **and** spans `min_baseline_age = 72h`. Newly installed hosts watch and alert locally immediately, abstaining from peer quorum votes for 72 hours until their `"no"` carries statistical weight.
+### Symptom: Neighbors Keep Returning `Refused` (`peers_refused`) Instead of Confirming Alerts
 
-### 3.3 Alerts Read `?0/2` (`"could not check"`, `peers_incomparable`)
+**What happened:** Nothing is broken—those peers are under 3 days old! Remember `CoverageBar`: an agent refuses to vote *"never seen it"* until its baseline holds `>= 64` binaries (`min_baseline_binaries`) **and** is at least `72h` old (`min_baseline_age`). Leave them running; once their baseline crosses 72 hours, they join quorum voting automatically.
 
-**Cause**: Every queried peer runs a different CPU architecture (`x86_64/linux` vs. `aarch64/linux`), and the binary was unpackaged (so `Familiar` package recognition did not match). Verify fleet architecture mix:
+---
+
+### Symptom: Alerts Display `?0/2` (`"could not check"`) in `bowery alerts history`
+
+**What happened:** You ran an unpackaged binary on an `x86_64` host and the only peers asked were `aarch64` Pis (or vice versa). Because unpackaged binaries have no `dpkg` package name for `Familiar` matching and raw ELF hashes never match across CPU architectures, peers land in `peers_incomparable`. Check your cluster's architecture balance with:
+
 ```sql
 SELECT platform, COUNT(*) AS peers, SUM(comparable) AS can_compare
-FROM bowery_mesh_peers GROUP BY platform
+FROM bowery_mesh_peers GROUP BY platform;
 ```
-
-### 3.4 `bowery_corroboration_status` Shows High `raised` and `no_audience`, Zero `rounds`
-
-**Cause**: Normal on edge-facing or workstation-accessed servers. `net.inbound_connect` raises a claim on every inbound TCP connection and checks whether the connecting source IP matches a pinned peer in `bowery_mesh_peers`. Connections from developer laptops or the public internet have no Bowery agent at the source IP, incrementing `no_audience` and dropping cleanly in `O(peers)`.
-
-### 3.5 Mesh Partitioned After Flipping `enrollment = "grant"`
-
-**Cause**: One or more nodes switched to `enrollment = "grant"` before `grant_path` was distributed and gossiped on every peer, or `cluster_id` in `bowery trust grant --cluster-id ...` did not match `[mesh] cluster_id`.
-
-**Fix**: Temporarily set `enrollment = "tofu"` if needed, distribute valid grants to all nodes, confirm every row in `SELECT _agent_name, fingerprint_hex, grant_state FROM bowery_mesh_peers` reads `valid`, and then re-enable `enrollment = "grant"`.
 
 ---
 
-## 4. Edge Diode & `bowery-dropbox` Reverse-SQL Errors
+## 4. Quick Lookup: `--via` Dropbox Reverse-SQL Error Codes
 
-| Error Code Returned by `--via` | Root Cause & Resolution |
+When running `bowery exec sql --via <dropbox:443> ...` against an untrusted `[edge]` node:
+
+| Error Returned | Meaning & Fix |
 |---|---|
-| `peer_unreachable` | Target `[edge]` host is not currently connected to `bowery-dropbox`, or has not yet sent its initial registration frame. Check `journalctl -u bowery-agent` on the edge node and UDP/443 reachability. |
-| `policy_denied` | Either `[edge] allow_reverse_sql` is `false` on the target edge host (default), you passed `--fanout` / multiple peers (forbidden over dropbox), or the operator pubkey is missing from `operators_pubkeys_b64` in `dropbox.toml` / `agent.toml`. |
-| `rate_limited` | More than `MAX_INFLIGHT_SQL_PER_EDGE = 2` concurrent reverse-SQL queries are already running against that edge host. Wait for completion. |
-| `resource_exhausted` | Query output exceeded `reverse_sql_max_chunks = 512` (~131k rows). Narrow your SQL query with a `WHERE` filter or `LIMIT`. |
+| `peer_unreachable` | Target edge agent isn't connected to `bowery-dropbox:443` right now. Check UDP/443 firewall rules and `journalctl -u bowery-agent` on the edge box. |
+| `policy_denied` | Either `[edge] allow_reverse_sql` is still `false` (the default!) on the edge host, you passed `--fanout` (forbidden over dropbox), or your operator key isn't in `operators_pubkeys_b64` on **both** `dropbox.toml` and the edge host's `agent.toml`. |
+| `rate_limited` | Two reverse-SQL queries (`MAX_INFLIGHT_SQL_PER_EDGE = 2`) are already running on that edge host. Wait a few seconds and retry. |
+| `resource_exhausted` | Result exceeded `reverse_sql_max_chunks` (`512` chunks, ~131,000 rows). Add a `WHERE` clause or `LIMIT`. |

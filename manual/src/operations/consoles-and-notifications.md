@@ -1,87 +1,132 @@
-# Interactive Consoles (`bowery-console` & `bowery-web`) & Email Notifications
+# Chapter 15: Interactive Consoles (`bowery-console` & `bowery-web`) & Email Notifications
 
-The Bowery provides three operator workflows built on top of the exact same `bowery-cli` library, `~/.bowery/peers.toml` manifest, and `~/.bowery/alerts.db` local archive:
-1. **`bowery-console`** — an 8-pane `ratatui` terminal workspace with single-key forensic pivots and an on-host Gemma 4 SQL copilot.
-2. **`bowery-web`** — a loopback-bound, zero-CDN 9-pane browser console rendering live federated mesh graphs and hub-and-spoke whisper verdicts.
-3. **`bowery notify`** — a single-shot systemd-timer digest mailer with `multipart/alternative` HTML escaping and optional fail-open VirusTotal screening.
+Command-line one-liners are unbeatable for scripting and quick checks, yet three moments call for a different interface:
+1. **Live investigation**, where you want to browse alerts, open an untruncated record, and pivot to that binary's running processes or baseline sightings with a single keystroke (**`bowery-console`**).
+2. **Visualizing mesh topology and Whisper verdicts**, where seeing *which peers can see each other* and *what each neighbor actually said on a spoke diagram* turns an abstract quorum count into an instant picture (**`bowery-web`**).
+3. **03:00 UTC**, when nobody has a laptop open at all (**`bowery notify`**).
+
+All three tools share your exact same `~/.bowery/operator.key`, `~/.bowery/peers.toml` manifest, and `~/.bowery/alerts.db` local SQLite archive—so switching between terminal, browser, and email never loses context.
 
 ---
 
-## 1. Terminal Console (`bowery-console`)
+## 1. Driving `bowery-console` in the Terminal
+
+Launch `bowery-console` pointed at any reachable relay agent in your mesh:
 
 ```bash
-bowery-console \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 \
-  --agent-fp <relay-hex> \
-  --agent-pubkey-b64 <relay-b64> \
-  [--chat-model ~/.bowery/models/gemma-4-e2b-it-q4_k_m.gguf]
+$ bowery-console \
+    --operator-key ~/.bowery/operator.key \
+    --agent-addr 100.64.0.10:9902 \
+    --agent-fp 25781c94907396bd... \
+    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --chat-model ~/.bowery/models/gemma-4-e2b-it-q4_k_m.gguf
 ```
 
-### 1.1 The 8 Workspace Panes (Hotkeys `1`–`8`)
+```text
+┌── bowery │ relay=otter1 (100.64.0.10:9902) │ 12 of 4318 archived alerts ─────────────┐
+│  [1] Query  [2] Alerts*  [3] Map  [4] Audit  [5] Peers  [6] Doctor  [7] Chat  [8] Help│
+│ ┌──────────────────────────────────────────────────────────────────────────────────┐ │
+│ │ time (UTC)            agent    conf   susp  rule_id                        exe   │ │
+│ │ 2026-12-18T03:12:09Z  api-1    ✓4/4   0.95  lineage.service_spawned_shell  /bin/sh│ │
+│ │ 2026-12-18T02:58:41Z  otter1   ~2/2   0.28  cred.read_sudoers              dpkg  │ │
+│ └──────────────────────────────────────────────────────────────────────────────────┘ │
+│ ┌── filter (empty = browse with ↑/↓, Enter = detail, : = palette) ─────────────────┐ │
+│ │ alerts > min:0.25 since:24h_                                                     │ │
+│ └──────────────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
 
-| Hotkey & Pane | Function |
-|---|---|
-| **`[1] Query`** | Interactive SQL REPL against the relay (or fleet). Shows the `bowery tables` schema reference when idle; `:schema <table>` inspects live agent columns. |
-| **`[2] Alerts`** | Live-polled view backed by `~/.bowery/alerts.db`. Displays all manifest agents in one time-ordered stream, renders `"N of TOTAL"` filter counts, and supports instant search (`watchdog`, `agent:otter1`, `rule:cred.read_aws`, `min:0.8`, `since:7d`). |
-| **`[3] Map`** | 1-hop gossip discovery tree (`◆` pinned vs. `◇` unpinned, version, role-vector/bloom presence). |
-| **`[4] Audit`** | Browsable snapshot of `bowery_audit` enforcement / `would_execute` records. |
-| **`[5] Peers`** | Browsable `~/.bowery/peers.toml` manifest with full fingerprint/pubkey inspection. |
-| **`[6] Doctor`** | Dual readiness check: **LOCAL** kernel/BPF check + **REMOTE** `SELECT 1` round-trip latency. |
-| **`[7] Chat`** | Multi-turn natural-language SQL copilot (`Gemma-4-E2B-it`). Drafts schema-grounded SQL into a `DRAFT SQL` box — press **`x`** to execute immediately in `[1] Query`. |
-| **`[8] Help`** | In-pane operator handbook (`docs/CONSOLE.md`). |
+### Hotkeys & Single-Key Forensic Pivots
 
-### 1.2 Navigation, Detail Overlays & Single-Key Forensic Pivots
+Press keys **`1` through `8`** (when the bottom input prompt is empty) to jump across panes:
+- **`[1] Query`** — Interactive SQL REPL (shows the `bowery tables` cheat-sheet when idle; type `:schema processes` to inspect live agent columns).
+- **`[2] Alerts`** — Searches and live-polls `~/.bowery/alerts.db` across *every* server in your manifest (`agent:api-1`, `rule:honeytoken`, `min:0.8`, `since:7d`). Notice the header always says `"12 of 4318"` so a tight filter never tricks you into thinking your fleet is quiet.
+- **`[3] Map`** — Live gossip discovery tree (`◆` pinned vs. `◇` unpinned).
+- **`[4] Audit`**, **`[5] Peers`**, **`[6] Doctor`** (runs *both* local kernel checks and remote relay ping latency), and **`[8] Help`**.
 
-When the input bar is empty on browsable panes (`1`–`5`):
-- `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` move the cursor; `r` refreshes; `:` opens the command palette (`:connect`, `:peers add/remove/reload`, `:schema`, `:export`, `:quit`); `Enter` opens an untruncated **Detail Overlay**.
-- Inside a Detail Overlay, single-key **Pivots** generate and run follow-up queries automatically:
-  - From **Alerts**: `a` → `bowery_audit` for that episode; `b` → `bowery_baseline_binaries` for its SHA-256; `p` → live `processes` running that `exe_path`; `f` → live on-disk `bowery_file_*` metadata & SHA-256.
-  - From **Peers / Map**: `n` → alerts raised by that peer; `m` → that peer's `bowery_mesh_peers` status.
+Press **`Enter`** on any row in `Query`, `Alerts`, `Map`, `Audit`, or `Peers` to open a full-screen **Detail Overlay** showing every SHA-256, full `argv`, rationale, and peer vote untruncated. From an **Alert Detail Overlay**, single keys pivot straight into follow-up SQL queries:
+- Press **`p`** → Lists every currently running process matching that `exe_path`.
+- Press **`b`** → Pulls the host's `bowery_baseline_binaries` sighting record for that SHA-256.
+- Press **`f`** → Runs `bowery_file_*` on disk right now (does the file still exist? size, mode, owner, current SHA-256).
+- Press **`a`** → Opens `bowery_audit` enforcement records for that episode.
+
+### Drafting SQL in Plain English (`[7] Chat` + Gemma 4)
+
+Built with `./scripts/build-console`, pane **`[7] Chat`** embeds a local `Gemma-4-E2B-it` model primed with Bowery's exact 30-table schema. Ask a question in plain English, refine it across turns, and press **`x`** to execute the proposed `DRAFT SQL` directly against your relay:
+
+```text
+you  > show processes listening on TCP ports that are NOT owned by root
+bot  > SELECT p.pid, p.uid, p.name, l.port, p.exe_path
+       FROM listening_ports l
+       JOIN process_open_sockets s ON s.inode = l.inode
+       JOIN processes p ON p.pid = s.pid
+       WHERE l.protocol = 'tcp' AND l.uid != 0;
+[Press Esc then 'x' to run in Query pane]
+```
 
 ---
 
-## 2. Browser Console (`bowery-web`)
+## 2. Visualizing the Fleet in `bowery-web`
+
+Some things a terminal grid simply cannot draw cleanly. `bowery-web` brings the entire operator workspace—plus a ninth **`[Hunts]`** tab—to your browser with zero external dependencies:
 
 ```bash
-bowery-web \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 \
-  --agent-fp <relay-hex> \
-  --agent-pubkey-b64 <relay-b64> \
-  [--cluster-id prod-eu] \
-  [--listen 127.0.0.1:8787]
+$ bowery-web \
+    --operator-key ~/.bowery/operator.key \
+    --agent-addr 100.64.0.10:9902 \
+    --agent-fp 25781c94907396bd... \
+    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --cluster-id prod-eu
+The Bowery — browser console on http://127.0.0.1:8787
 ```
 
-### 2.1 Visual Capabilities Beyond the Terminal
+Three visual tools make `bowery-web` shine during incidents:
+1. **Live Federated Mesh Graph**: Instead of showing one relay's opinion of the cluster, `bowery-web` fans `SELECT * FROM bowery_mesh_peers` across *every* node and overlays their directed edges—instantly exposing asymmetric firewall partitions (where `otter1` sees `legolas`, while `legolas` cannot reach `db-1`) and drawing hollow circles for nodes rumored via gossip that failed to answer for themselves. Nodes display friendly nicknames from `peers.toml` (`?` if unnamed) with full hex fingerprints on hover.
+2. **Hub-and-Spoke Whisper Round Diagrams**: Click any alert to see the originating host at the hub surrounded by each queried neighbor on a color-coded spoke, labeled with the exact sentence that peer returned alongside the episode's full score history (`1.00 → 0.85 → 0.34`).
+3. **Point-and-Click Table Browser & Non-Destructive Field Picker**: Pick any of the 30 tables down the sidebar, tick columns, and add filters to draft SQL—then freely edit the SQL textarea by hand to add custom `JOIN`s (a *hand-edited* badge protects your query from ever being overwritten behind your back).
 
-1. **Live Federated Mesh Graph**: Queries `bowery_mesh_peers` with `--fanout` to draw every agent's own belief about its neighbors — exposing asymmetric partitions (Peer A sees Peer B, Peer B cannot see Peer A) and rendering hollow nodes for gossip-rumored hosts that never answered for themselves. Resolves 64-hex fingerprints to `~/.bowery/peers.toml` nicknames (`?` if unnamed) with full hex on hover.
-2. **Hub-and-Spoke Whisper Round Visualizer & Episode Timeline**: Clicking an alert draws the originating host at the center and every queried peer on a spoke colored by its reply (`unseen`, `seen`, `familiar`/`habitual`, `incomparable`, `refused`, `no_reply`) labeled with the exact sentence returned, alongside every superseding score transition (`1.00 → 0.85 → 0.34`) from `~/.bowery/alerts.db`.
-3. **Interactive Table Browser, Field Picker & `[Hunts]` Tab**: Browse all 30 tables, tick columns, add typed filters (`contains`, `=`, `!=`, `>`, `<`), or pick any of the **20 curated hunts**. Hand-editing the SQL textarea raises a *hand-edited* badge and never clobbers custom joins unless Rebuild is clicked.
-
-### 2.2 Loopback Security Boundary & Zero-External-Fetch Hardening
-
-- **Refuses Routable Binds by Default**: `bowery-web` holds your `operator.key` and serves an unauthenticated HTTP UI. Passing `--listen 0.0.0.0:8787` or a LAN IP **aborts at startup** unless `--i-understand-this-is-unauthenticated` is explicitly passed. To reach a remote jumpbox console safely, forward loopback over SSH:
-  ```bash
-  ssh -L 8787:127.0.0.1:8787 operator@jumpbox
-  # Open http://127.0.0.1:8787 locally
-  ```
-- **Zero CDN, Zero Fonts, Zero `innerHTML`**: Every byte of HTML, CSS, and JS is compiled into the Rust binary (`assets.rs`). Opening an alert works completely offline, leaks zero timing beacons to third-party CDNs, and assigns zero untrusted host strings (`rationale`, `argv`, `exe_path`) to `innerHTML`.
+> **Security Boundary — Why `bowery-web` Refuses `0.0.0.0:8787`:**
+> `bowery-web` holds your `operator.key` in RAM and serves an unauthenticated local UI. If you try `--listen 0.0.0.0:8787`, **it refuses to start** rather than exposing fleet SQL and silence-signing authority to your LAN! Running `bowery-web` on a remote jumpbox? Keep `--listen 127.0.0.1:8787` and tunnel over SSH:
+>
+> ```bash
+> ssh -L 8787:127.0.0.1:8787 julien@jumpbox
+> ```
+>
+> Furthermore, **every byte of HTML, CSS, and JavaScript is compiled inside the binary**—zero CDNs, zero Google Fonts, and zero `innerHTML` assignments—so opening an alert works on air-gapped networks and never leaks a timing beacon to third parties.
 
 ---
 
-## 3. Headless Email Digests (`bowery notify`) & VirusTotal Screening
+## 3. Waking Up at 03:00 UTC: Headless Email Digests (`bowery notify`)
 
-Alerts sit in each agent's 72-hour RAM inbox until polled. Running `bowery notify` on an always-on operator box via `deploy/notify/bowery-notify.{service,timer}` drains every agent in `peers.toml`, archives **100% of polled alerts** into `~/.bowery/alerts.db` *before* filtering, and mails a single digest when new alerts clear `[filter] min_suspicion` (`0.9`).
+Why don't Bowery agents just POST alerts directly to a Slack webhook or SMTP relay themselves?
 
-### 3.1 Why Agents Never Send Notifications or Call VirusTotal Directly
+Think through what happens the day one of your fifty servers gets rooted: if every server holds your SMTP password or webhook URL in `/etc/bowery`, **the attacker now holds that credential too**. They can flood your inbox with 50,000 bogus alerts to bury the real one, or read your notification config to learn exactly what wakes you up.
 
-- **Zero Secrets on Monitored Hosts**: Placing SMTP passwords, Slack webhooks, or VirusTotal API keys on every server gives an attacker who roots *one* node the credentials to spam/blind your alerting channel or burn your quota.
-- **No Adversary Tip-Offs**: Attackers monitor VirusTotal for lookups of their custom implants. Running VT hash checks exclusively opt-in on the operator box (`[virustotal] enabled = true` in `notify.toml`, or manual `bowery vt <sha256>`) keeps disclosure under operator control.
-- **Strict Fail-Open Suppression Rule**: VirusTotal screening may **only ever suppress on a positive known-clean verdict**. Missing API keys, HTTP 429 quota exhaustion, network outages, or hashes VT has never seen **always fail open and deliver the alert**, counting unknown hashes explicitly in the digest summary.
+Instead, `bowery notify` runs on **one trusted box you own** (an operator jumpbox or home server), kicked off every few minutes by `deploy/notify/bowery-notify.timer`. It dials every peer in `~/.bowery/peers.toml` over the signed `Subscribe` channel, archives 100% of raw alerts into `~/.bowery/alerts.db`, collapses superseding updates to one clean entry per episode, and emails a single `multipart/alternative` (plain-text + inline-HTML) digest when something clears `[filter] min_suspicion`.
 
-### 3.2 Hostile-Input Email Hardening
+### Testing & Enabling the Systemd Timer
 
-- **Header-Injection Immunity by Construction**: The `Subject:` line is built strictly from `peers.toml` nicknames and integer counts — zero bytes from monitored hosts ever enter an email header.
-- **Sanitize-Cap-Then-Escape HTML Ordering**: Sends `multipart/alternative` (78-col hanging-indent plain text + inline-styled zero-external-resource HTML). Host strings are control-stripped and length-capped (`RATIONALE_CAP = 4096`, `CONTEXT_CAP = 1024`, `FIELD_CAP = 512`) **before** HTML entity escaping so truncation can never slice `&amp;` mid-entity, and each alert includes a copy-pasteable `bowery alerts silence <episode-id> --reason CHANGE_ME` template whose unedited placeholder fails shell parsing safely rather than signing an empty justification.
-- **Crash-Safe Cursors**: `notify-cursor.json` updates **only** after the SMTP server accepts the message, and `bowery notify` exits non-zero if SMTP fails or if archiving fails across all agents.
+1. Write `~/.bowery/notify.toml` (`0600` — see Chapter 12 Profile D; for Gmail, generate a 16-character App Password and save it in a `0600` `password_file`).
+2. Preview your exact text and HTML digest safely without SMTP credentials or advancing cursors:
+   ```bash
+   $ bowery notify --dry-run --html-out /tmp/digest-preview.html
+   ```
+3. Install and enable the user/system timer from `deploy/notify/`:
+   ```bash
+   sudo cp deploy/notify/bowery-notify.{service,timer} /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now bowery-notify.timer
+   ```
+
+Every email is hardened against hostile strings coming from a compromised server:
+- **Zero header injection**: `Subject:` lines are built strictly from your own `peers.toml` host nicknames and integer counts—attacker-controlled `exe_path` or `argv` bytes never touch mail headers.
+- **Zero remote tracking pixels or fonts**: All HTML styles are inline so opening an alert email never triggers an external HTTP fetch.
+- **Ready-to-paste triage**: Every alert in the email includes process ancestry, open TCP peers, neighborhood votes, `model says:` (if an LLM ran), and a pre-filled `bowery alerts silence <episode-id> --reason CHANGE_ME` command whose placeholder deliberately fails shell syntax if pasted unedited.
+
+### Optional Operator-Side VirusTotal Screening (`bowery vt`)
+
+Pair package provenance with optional `[virustotal] enabled = true` in `notify.toml` (or manual `bowery vt <sha256>`), and known-clean third-party binaries disappear from your pager—leaving only binaries that are **rare on your fleet, unowned by any OS package, and unknown or flagged across the security industry**.
+
+Two ironclad rules govern VirusTotal in Bowery:
+1. **Hash lookups only, operator-side only**: No binary is ever uploaded, and agents never call VT automatically (preventing early tip-offs to adversaries monitoring VT for their own custom implants).
+2. **Fail open, always**: VT may *only* suppress an alert when engines return a positive known-clean record. Spent API quotas (`4/min` on free keys), network errors, or hashes VirusTotal has never seen before **always send the alert anyway** and highlight unknown hashes separately in your digest.

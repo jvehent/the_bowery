@@ -1,94 +1,134 @@
-# Active Response, Silencing & Tamper-Evident Audit
+# Chapter 10: Active Response, Silencing & Tamper-Evident Audit
 
-Disabling a process or silencing a detection rule on production servers carries asymmetric risk: a bug or attacker-induced false trigger can lock operators out of SSH or blind the fleet during an active intrusion. `crates/bowery-response` and `crates/bowery-agent/src/silence_store.rs` enforce strict separation of powers, race-free kernel primitives, and cryptographic auditability.
+Giving a daemon the power to kill processes (`SIGKILL`), block kernel `execve` calls (`-EPERM`), or silence security alerts across fifty servers is where good intentions cause production outages.
+
+Think about the ways automated response and alert muting go wrong in real life:
+- A noisy rule fires on `sshd`, an automated responder adds `"sshd"` to a kernel blocklist, and suddenly nobody can SSH into any server in the data center.
+- A malicious process exits a microsecond before `kill(pid, SIGKILL)` runs, the Linux kernel wraps PID numbers around to a freshly spawned PostgreSQL worker, and your security agent kills your database.
+- An engineer silences a noisy alert on `/usr/local/bin/sync-job` by file path alone—and six months later, an attacker overwrites `/usr/local/bin/sync-job` with a reverse shell that inherits the permanent silence!
+
+`crates/bowery-response` and `AlertSilence` (`crates/bowery-analysis/src/silence.rs`) are engineered specifically so **none of those three disasters can happen**.
 
 ---
 
-## 1. Active Response Engine (`bowery-response`)
+## 1. Active Response: Looking Before You Leap (`off` → `dry-run` → `enforce`)
 
-### 1.1 Orthogonal `mode` and `engine` Controls
+Most security agents have a single switch for enforcement: either it is off (and you have zero idea what it *would* have killed on your workload), or it is on (and you find out in production). Understandably, most sane operators leave it off forever.
 
-Bowery deliberately separates **whether** the agent may alter host state (`[response] mode`) from **how** it acts (`[response] engine`):
+Bowery splits active response into **three distinct knobs** so an upgrade can never accidentally arm a server, and so you can soak your policy safely on real traffic first:
 
-| `[response] mode` | Behavior | Audit Log `outcome` |
-|---|---|---|
-| **`"off"`** *(default)* | Never evaluates or executes actions. Upgrades never arm a host implicitly. | *(None)* |
-| **`"dry-run"`** | Runs every policy gate, deny-list check, and quorum requirement against live production traffic, skipping only the final kernel side-effect. | **`would_execute`** (distinct from `suppressed`!) |
-| **`"enforce"`** | Armed: executes permitted actions after policy and quorum gates pass. | `executed` / `already_gone` / `suppressed` |
+1. **`[response] mode`** — *Whether* the agent may touch the host: `"off"` (default), `"dry-run"`, or `"enforce"`.
+2. **`[response] engine`** — *How* it acts when armed: `"noop"` (default), `"process-kill"`, or `"bpf-lsm"`.
+3. **`[response] policy_path`** — *Which* specific action IDs are permitted (`/etc/bowery/response-policy.toml`; missing file = **deny-all**).
 
-*(When `[whisper.qa] quorum > 0`, candidate actions wait in `PendingActions` until a neighborhood quorum confirms the episode before firing.)*
+> **Tip — Always Soak in `"dry-run"` First:**
+> Setting `mode = "dry-run"` with `engine = "process-kill"` runs every single policy check, critical-process deny-list check, and Whisper quorum wait against your live production workload, stopping just shy of delivering the kernel signal. In the audit log and `bowery_audit` SQL table, approved dry-run actions record as **`would_execute`**—never `suppressed`, so you can clearly tell *"this policy would have killed PID 18422"* apart from *"policy denied the action."*
 
-### 1.2 Default-Deny `ResponsePolicy` & Critical `comm` Protection
+### Configuring Policy & Non-Overridable Self-Lockout Protection
 
-Even with `mode = "enforce"` and `engine = "process-kill"`, an agent without `[response] policy_path` defaults to **`ResponsePolicy::default()` (deny-all)**. Operators opt into specific action IDs in `/etc/bowery/response-policy.toml`:
+Create `/etc/bowery/response-policy.toml`:
 
 ```toml
 # /etc/bowery/response-policy.toml
 allowed_actions = ["kill_process", "block_exec"]
-disabled = false   # Emergency per-host panic switch: halts all autonomy when true
-block_exec_deny_list = ["haproxy", "postgres", "keepalived"]
+
+# Emergency panic switch: flip to `true` during an incident to halt all autonomous actions
+disabled = false
+
+# Add your own mission-critical service names to the built-in protected list:
+block_exec_deny_list = ["postgres", "haproxy", "keepalived", "vault"]
 ```
 
-**Anti-Self-DoS `DEFAULT_BLOCK_EXEC_DENY_LIST`**: Because any unprivileged local process can call `prctl(PR_SET_NAME, "sshd")` to try tricking an automated responder into blocking `"sshd"` fleet-wide, `ResponsePolicy` maintains a **non-overridable** built-in deny-list (normalized to 15-byte trailing-whitespace-stripped kernel `comm` semantics) protecting:
-- Remote access & auth: `sshd`, `sshd-session`, `sshd-auth`, `login`, `agetty`, `su`, `sudo`, `polkitd`
-- Recovery shells: `sh`, `bash`, `dash`, `zsh`
-- Init & core supervisors: `init`, `systemd`, `systemd-executor`, `(sd-executor)`, `systemd-journald`, `systemd-logind`, `systemd-udevd`, `systemd-networkd`, `systemd-resolved`, `openrc-init`, `dbus-daemon`, `dbus-broker`, `cron`, `crond`
-- Kernel & self: `kthreadd`, `kworker`, `bowery-agent`, `bowery`
+Wire it into `/etc/bowery/agent.toml`:
 
-### 1.3 Response Executors (`engine`)
+```toml
+[response]
+mode           = "dry-run"                          # Flip to "enforce" only after auditing would_execute!
+engine         = "process-kill"                     # Or "bpf-lsm" on kernels with CONFIG_BPF_LSM=y
+policy_path    = "/etc/bowery/response-policy.toml"
+audit_log_path = "/var/log/bowery/audit.jsonl"
+```
 
-1. **`"noop"` *(default)***: Observe-only stub.
-2. **`"process-kill"` (Race-Free `pidfd` `SIGKILL`)**:
-   - Classic `kill(pid, SIGKILL)` suffers from PID-wraparound races where a short-lived malicious process exits and the kernel reassigns `pid` to an innocent daemon microseconds before the signal arrives.
-   - `ProcessKillEngine` (`crates/bowery-response/src/process_kill.rs`):
-     1. Rejects `FORBIDDEN_PIDS` (`0`, `1`, `2`).
-     2. Pins the exact kernel `struct pid` via **`pidfd_open(pid, 0)`** (`OwnedFd`).
-     3. Reads `/proc/<pid>/stat` (anchored after `rfind(')')`) while holding `pidfd`: rejects kernel threads via the unforgeable `PF_KTHREAD` (`0x0020_0000`) flag bit and verifies `starttime` ticks match the enriched event's birth timestamp.
-     4. Verifies `/proc/<pid>/exe` `(kernel_dev, ino)` matches the offending executable and is not a protected system daemon inode.
-     5. Delivers `SIGKILL` exclusively through **`pidfd_send_signal(pidfd, SIGKILL)`** (`CAP_KILL`).
-3. **`"bpf-lsm"` (Kernel `bprm_check_security` Execution Blocking)**:
-   - Requires a kernel with `CONFIG_BPF_LSM=y`, `lsm=...,bpf` in `/proc/cmdline`, and `CAP_BPF` + `CAP_MAC_ADMIN` + `CAP_SYS_ADMIN` (verify with `sudo bowery doctor`; **do not enable on Raspberry Pi kernels lacking BPF-LSM**, as the agent fails closed at startup if a requested blocker cannot attach).
-   - Populates `BLOCKED_INODES` (`4,096`-entry LRU keyed by BTF-resolved `(s_dev, i_ino)`) and `BLOCKED_COMMS` (`4,096`-entry LRU), returning `-EPERM` (`-1`) synchronously inside `lsm/bprm_check_security` before `execve` maps the binary.
+What if an attacker calls `prctl(PR_SET_NAME, "sshd")` inside their malware, hoping your LLM suggests `block_exec("sshd")` and locks you out of the box? `ResponsePolicy` enforces a **hardcoded, non-overridable deny-list** (`DEFAULT_BLOCK_EXEC_DENY_LIST`) covering `sshd` (including OpenSSH 9.8's `sshd-session`/`sshd-auth`), `login`, `sudo`, `su`, `polkitd`, `sh`/`bash`/`dash`/`zsh`, `init`, `systemd` (and `systemd-executor`), `dbus`, `cron`, kernel threads, and `bowery-agent` itself. Even if you put `"block_exec"` in `allowed_actions`, Bowery refuses to block critical recovery binaries.
+
+*(Note too: when `[whisper.qa] quorum > 0`, candidate response actions wait in `PendingActions` until a neighborhood quorum confirms the episode before firing!)*
+
+### How `process-kill` Beats PID-Reuse Races With `pidfd`
+
+Never trust a raw integer PID when sending `SIGKILL`. Between the instant an event fires and the instant userspace acts, `ProcessKillEngine` (`process_kill.rs`) executes a strict five-step verification sequence:
+1. Refuses PIDs `0`, `1` (`init`), and `2` (`kthreadd`) unconditionally.
+2. Calls Linux **`pidfd_open(pid, 0)`**, acquiring a kernel file descriptor pinned to that *exact* `struct pid` task instance in kernel memory.
+3. While holding that `pidfd`, parses `/proc/<pid>/stat` (anchored safely after the last `')'`): rejects genuine kernel threads via the unforgeable `PF_KTHREAD` flag bit and verifies `starttime` clock ticks match the offending process's birth timestamp.
+4. Checks `/proc/<pid>/exe`'s `(kernel_dev, inode)` pair to ensure the executable hasn't morphed into a protected system daemon.
+5. Sends `SIGKILL` exclusively via **`pidfd_send_signal(pidfd, SIGKILL)`**—guaranteeing the kernel can never deliver the signal to a recycled PID!
+
+> **From the Field — Why `Failed` and `Suppressed` Are Separate Words:**
+> Early on, `bowery-agent.service` lacked `CAP_KILL` in its systemd capability bounding set. Whenever the agent tried to kill a malicious process owned by `www-data`, `kill` returned `EPERM`—and an early audit mapper recorded it as `Suppressed`, making a broken capability look like a deliberate policy decision! Today, `bowery-agent.service` includes `CAP_KILL`, and any kernel error records explicitly as `Failed` so broken containment never masquerades as policy.
 
 ---
 
-## 2. Hash-Chained Tamper-Evident Audit Log (`audit.rs`)
+## 2. Tamper-Evident Hash-Chained Audit Logs (`bowery audit verify`)
 
-When `[response] audit_log_path = "/var/log/bowery/audit.jsonl"` is configured, every action evaluation (including `dry-run` and `suppressed` attempts, plus honeytoken `poison-and-kill` / `deny-and-kill` terminations) writes an fsynced newline-delimited JSON **`AuditEnvelope`** (`AuditRecord::VERSION = 2`):
+Every action attempt—whether `Executed`, `would_execute` (`dry-run`), `AlreadyGone`, `Suppressed`, or `Failed` (including honeytoken `poison-and-kill` / `deny-and-kill` kills)—writes an `fsync`ed JSON line to `/var/log/bowery/audit.jsonl`.
 
-```json
-{
-  "record": {
-    "version": 2,
-    "host_fp_hex": "25781c94907396bd...",
-    "seq": 14,
-    "prev_sig_hex": "9a04c1e8...",
-    "engine": "process-kill",
-    "episode_id": "ep-8f31a2...",
-    "action_id": "kill_process",
-    "action": { "KillProcess": { "pid": 41892, "start_ticks": 9182731 } },
-    "outcome": { "Executed": { "at_unix_ms": 1766078412109 } },
-    "recorded_at_unix_ms": 1766078412110
-  },
-  "sig_hex": "4d18b7e2..."
-}
+Signing each line individually with the host's Ed25519 key prevents an attacker from *forging* lines, **unless** they simply delete inconvenient lines with `sed -i '/dropper/d' audit.jsonl`! To make line deletion and reordering immediately obvious, `AuditRecord` v2 links every record into a **per-host cryptographic hash chain** via monotonic `seq` (`0, 1, 2...`) and `prev_sig_hex` (the previous entry's 64-byte Ed25519 signature).
+
+Verify an audit log anytime from your workstation:
+
+```bash
+$ bowery audit verify /tmp/pulled-web1-audit.jsonl \
+    --pubkey-b64 MCowBQYDK2VwAyEA...
 ```
 
-- **Deletion & Reorder Resistance**: Each entry signs `b"bowery/audit/envelope/v1" || serde_json(record)` using the agent's Ed25519 `Identity` (`verify_strict`), embedding monotonic `seq` (`0, 1, 2, ...`) and `prev_sig_hex` (the previous line's 64-byte Ed25519 signature). Deleting a line (`sed -i '/evil/d'`) breaks both `seq` contiguity and `prev_sig_hex` linkage.
-- **Offline Verification**: Operators audit logs offline via `bowery audit verify /var/log/bowery/audit.jsonl --pubkey-b64 <agent-pubkey>` (or live via `SELECT * FROM bowery_audit`).
+```text
+verified 18 audit envelope(s) for host 25781c94907396bd... (seq 0..=17, hash-chain intact)
+```
+
+If a single line was deleted, edited, or reordered, `bowery audit verify` pinpoints the broken `seq` / `prev_sig_hex` link and exits non-zero.
 
 ---
 
-## 3. Operator-Signed Alert Silencing (`AlertSilence`)
+## 3. Silencing False Positives Without Creating Permanent Blind Spots
 
-Disabling a noisy alert across a distributed fleet is a security-critical operation: an overly broad regex or a permanent path-only rule creates a permanent blind spot an attacker can hide inside.
+Sooner or later, a legitimate internal tool—say, a custom backup binary reading `/root/.pgpass` every night—will trigger an alert you don't want waking you up.
 
-`bowery alerts silence <episode-id>` (`crates/bowery-analysis/src/silence.rs`, `silence_store.rs`) implements **seven structural safety invariants**:
+Most tools let operators write broad regex allowlists (`path =~ /.*backup.*/`) with no expiration date. Six months later, nobody remembers why the rule exists, and any malware named `backup-helper` runs completely invisible.
 
-1. **Episode-Derived Blast-Radius Preview**: The operator passes an `episode_id` handle; the CLI extracts `(cluster_id, rule_id, exe_sha256_hex, exe_path)`, queries the relay to show **how many historical alerts that exact pattern would have matched**, and asks for confirmation before signing.
-2. **Hash-Pinned Binaries by Default**: Silences bind `exe_sha256_hex` by default and **refuse** to omit it unless `--any-binary` is passed explicitly — so if an attacker later overwrites `/usr/local/bin/backup.sh`, the new hash does **not** inherit the silence.
-3. **Zero Regexes or Globs**: Fields match by exact equality or empty-field wildcard only, and at least one of `(rule_id, exe_sha256_hex, exe_path, host_fp_hex)` must be non-empty (`SilenceRejected::Unconstrained`).
-4. **Mandatory Expiry & Reason**: Every silence requires a human `reason` and a hard `expires_unix_ms` (default `90d`, CLI hard cap `365d`).
-5. **Cluster Binding & Disk Re-Verification**: Bound to `cluster_id` (staging silences never quiet production) and persisted in `/var/lib/bowery/silences.b64` (`0600`), where **every line is re-verified against `[operators] pubkeys_b64` on load** so local root tampering cannot forge silences.
-6. **CRDT Multi-Hop Convergence & `unsilence`**: Content-addressed ID `sil-<32hex>` converges on newest `issued_unix_ms`; when multiple silences match an alert, the **most specific** pattern (`SilenceSpec::constrains`) wins. `bowery alerts unsilence <sil-id>` **re-issues the identical spec with `weight = 1.0`** rather than deleting a row, guaranteeing revocation propagates cleanly across multi-hop mesh relays!
-7. **Transparent Choke-Point Accounting**: Applied solely in `AlertInbox::append` *after* `bowery_detections` increments, recording every suppressed or damped hit in `bowery_silences.matched` (`SELECT id, rule_id, weight, matched, reason FROM bowery_silences`).
+Bowery's **`bowery alerts silence`** command enforces **seven structural safety rails** before muting a single alert:
+
+```bash
+$ bowery alerts silence ep-7b29c41f \
+    --operator-key ~/.bowery/operator.key \
+    --agent-addr 100.64.0.10:9902 \
+    --agent-fp 25781c94907396bd... \
+    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --cluster-id prod-eu \
+    --reason "nightly pg_dump wrapper reads /var/backups/.pgpass" \
+    --expires 90d \
+    --fanout
+```
+
+```text
+Silence pattern derived from episode ep-7b29c41f:
+  cluster:    prod-eu
+  rule_id:    cred.read_pgpass
+  exe_sha256: 4f8a19c0e3b7...   (hash-pinned!)
+  exe_path:   /usr/local/bin/pg-nightly-backup
+  host:       * (all hosts in prod-eu)
+  weight:     0.00 (suppress)
+  expires:    2027-03-18T23:14:00Z (90d)
+
+Blast-radius preview: matches 14 of 1,208 current inbox alerts.
+Sign and push this silence? [y/N] y
+```
+
+Look at what just protected you:
+1. **Live Blast-Radius Preview**: You pass an `episode_id` (even pre-filled for you at the bottom of every `bowery notify` email!); the CLI derives the exact pattern and shows **how many alerts it would cover** before asking you to sign.
+2. **Hash-Pinned Binaries by Default**: Notice `exe_sha256` is pinned automatically! If an attacker overwrites `/usr/local/bin/pg-nightly-backup` tomorrow, the SHA-256 changes and **the attacker's binary does not inherit your silence**. (Omitting the hash requires passing `--any-binary` explicitly.)
+3. **No Regexes, Mandatory Expiry, Mandatory Reason**: Patterns use exact field equality only (zero regex footguns), require a non-empty `--reason`, bind to `--cluster-id` (staging silences never quiet production), and expire within at most `365d` (`90d` default).
+4. **Damping Weights (`--weight`)**: Don't want total silence? Pass `--weight 0.3` to damp the score by 70% so it stays quiet alone while still surfacing if combined with other suspicious signals—or `--weight 1.0` to change no score at all and simply count matches!
+5. **Re-Verified on Disk & Auditable via SQL**: Stored in `/var/lib/bowery/silences.b64`, every silence's operator signature is re-verified on every agent startup (editing the file as `root` cannot forge a silence), and every muted hit increments `matched` in `bowery_silences`:
+   ```sql
+   SELECT id, rule_id, exe_path, weight, matched, reason FROM bowery_silences ORDER BY matched DESC;
+   ```
+6. **CRDT `unsilence` Across Offline Nodes**: Need to undo a silence across a multi-hop mesh? `bowery alerts unsilence sil-9a04c1... --fanout` **re-issues the identical pattern with a newer timestamp at `weight = 1.0`** instead of deleting a row—guaranteeing every peer converges cleanly even across temporary network partitions!

@@ -1,229 +1,145 @@
-# Operator CLI Reference (`bowery`)
+# Chapter 13: Working With the `bowery` CLI
 
-The `bowery` binary (`crates/bowery-cli`) is the signed operator frontend for key management, host diagnostics, mesh trust ceremonies, honeytoken seed derivation, live SQL & YARA execution, alert archiving/silencing, and headless SMTP digests.
+Because The Bowery has no central web backend, your operator workstation is the control plane—and the `bowery` CLI is your everyday Swiss Army knife. Every command you run signs its request with `~/.bowery/operator.key` and pins the target agent's TLS certificate by fingerprint, so an attacker sitting on an untrusted Wi-Fi network or cloud router can neither intercept nor forge your sessions.
 
-Every binary embeds its exact build commit in `--version` (`bowery 0.2.0+<git_sha>` or `...-dirty` if built with uncommitted edits).
-
----
-
-## 1. Operator Workstation State (`~/.bowery/`)
-
-| File | Mode | Created / Updated By | Purpose |
-|---|---|---|---|
-| `~/.bowery/operator.key` | `0600` | `bowery key generate` | Operator Ed25519 signing identity (never leaves workstation). |
-| `~/.bowery/honeytoken-master.seed` | `0600` | `bowery honeytokens init-master` | Offline 256-bit `OrgMasterSeed` for deriving per-host decoy seeds. |
-| `~/.bowery/peers.toml` | `0600`/`0644` | `bowery peers add/remove` | Operator peer manifest mapping 64-hex fingerprints to human nicknames, Ed25519 pubkeys (used to verify `--fanout` chunks), and optional `whisper_addr`s. |
-| `~/.bowery/alerts.db` | `0600` | `bowery notify`, `bowery-console` | Durable operator-side SQLite alert archive retaining every polled version of every episode (survives agent 72h ring eviction or host wipe). |
-| `~/.bowery/notify.toml` | `0600` | Operator | SMTP credentials, alert threshold filters, and optional VirusTotal config. |
-| `~/.bowery/notify-cursor.json` | `0600` | `bowery notify` | Per-agent `since_ms` high-water cursors (advanced *only* after SMTP delivery succeeds). |
-| `~/.bowery/console-history` | `0600` | `bowery-console` | Persistent SQL REPL and command-palette history across TUI sessions. |
-| `~/.bowery/models/*.gguf` | `0644` | `bowery model fetch` | SHA-256-verified GGUF cache (`Qwen3-0.6B-Q4_K_M`, `gemma-4-E2B-it-Q4_K_M`). |
+This chapter walks through setting up an ergonomic operator environment, reading and archiving alerts, measuring whether a tuning change actually reduced noise, and mastering every subcommand in `bowery`.
 
 ---
 
-## 2. Subcommand Reference
+## 1. Setting Up an Ergonomic Workstation (`~/.bowery/`)
 
-### 2.1 `bowery key` — Ed25519 Identity & X25519 Seal Keys
-
-```bash
-# Generate a new Ed25519 identity key (refuses to overwrite existing files):
-bowery key generate --out ~/.bowery/operator.key
-
-# Print 64-char hex SHA-256 fingerprint only:
-bowery key fingerprint ~/.bowery/operator.key
-
-# Print fingerprint + base64 Ed25519 public key (for [operators] pubkeys_b64 or peers.toml):
-bowery key info ~/.bowery/operator.key
-
-# Generate a static 0600 X25519 SealKey for an internal [bridge] agent:
-sudo bowery key generate-seal --out /var/lib/bowery/bridge-seal.key
-
-# Print base64 X25519 SealPublicKey (for [edge] bridge_seal_pubkey_b64):
-sudo bowery key seal-info /var/lib/bowery/bridge-seal.key
-```
-
-### 2.2 `bowery doctor` — Host & Kernel Readiness Audit
+Typing a 64-character hex fingerprint and a base64 public key on every command gets old after approximately three queries. The first thing every Bowery operator does is register their servers in `~/.bowery/peers.toml` and define a short shell helper pointing at their favorite **relay node** (any reachable mesh agent):
 
 ```bash
-sudo bowery doctor          # Human-readable [OK] / [WARN] / [FAIL] checklist
-sudo bowery doctor --json   # Machine-readable JSON report
-```
-Checks kernel version, `/sys/kernel/btf/vmlinux`, `bpffs`, `/proc/cmdline` `lsm=` active modules, `CONFIG_BPF_LSM`, and in-process Phase-9 SQL engine smoke tests. Exits `0` if ready (warnings allowed), `1` on fatal prerequisite failure.
+# 1. Register your fleet once in ~/.bowery/peers.toml:
+bowery peers add --name otter1  --fp 25781c94907396bd... --pubkey-b64 MCowBQ... --addr 100.64.0.10:9902
+bowery peers add --name legolas --fp 4290a9c29f8e36c7... --pubkey-b64 AbCdEf... --addr 100.64.0.11:9902
+bowery peers add --name db-1    --fp 9e511c8a3b3c2f00... --pubkey-b64 ZyXwVu... --addr 100.64.0.12:9902
 
-### 2.3 `bowery peers` — Fleet Manifest & Reachability
+# 2. Add a shell function to ~/.bashrc or ~/.zshrc pointing at your primary relay:
+BSQL_RELAY=(
+  --operator-key ~/.bowery/operator.key
+  --agent-addr 100.64.0.10:9902
+  --agent-fp 25781c94907396bd...
+  --agent-pubkey-b64 MCowBQ...
+)
+alias bsql='bowery exec sql "${BSQL_RELAY[@]}" --fanout --format table --sql'
+```
+
+Now asking your entire fleet a question is a single readable line:
 
 ```bash
-bowery peers add --name otter1 --fp <64-hex> --pubkey-b64 <base64> [--addr 100.64.0.10:9902] [--path <manifest>]
-bowery peers remove --fp <64-hex> [--path <manifest>]
-bowery peers list [--path <manifest>]
-bowery peers check --operator-key ~/.bowery/operator.key [--timeout 5s] [--path <manifest>]
+$ bsql "SELECT _agent_name, pretty_name FROM os_version"
+_agent_name  pretty_name
+-----------  --------------------------
+otter1       Ubuntu 24.04.1 LTS
+legolas      Debian GNU/Linux 12 (bookworm)
+db-1         Ubuntu 24.04.1 LTS
 ```
-`peers check` dials every manifest entry with an `addr`, performs the pinned QUIC TLS 1.3 handshake, authenticates the operator envelope, runs `SELECT 1`, and prints per-host round-trip latency.
 
-### 2.4 `bowery trust` — Signed Mesh Grants & Permanent Revocations
+### What Lives Inside `~/.bowery/`
 
-Both commands work **completely offline** (air-gapped signing supported); `revoke` can optionally dial a live relay or `bowery-dropbox` to push immediately:
+| Path | Purpose |
+|---|---|
+| `operator.key` (`0600`) | Your Ed25519 private signing key. Guard it like an SSH root key. |
+| `honeytoken-master.seed` (`0600`) | Offline 256-bit `OrgMasterSeed` for deriving per-host decoy seeds. |
+| `peers.toml` | Maps 64-hex agent fingerprints to friendly names (`otter1`) and pubkeys so `--fanout` chunks verify automatically. |
+| `alerts.db` (`0600`) | Durable SQLite archive filled automatically whenever `bowery notify` or `bowery-console` polls your fleet. |
+| `notify.toml` & `notify-cursor.json` | SMTP settings, suspicion filters, VirusTotal toggle, and crash-safe delivery cursors. |
+| `models/*.gguf` | Local SHA-256-verified cache for `Qwen3-0.6B` and `Gemma-4-E2B-it`. |
+
+---
+
+## 2. Tailing, Archiving & Measuring Alert Trends
+
+### Why Alert History Lives on *Your* Machine, Not Just the Server
+
+An agent's `AlertInbox` (`bowery_alerts`) is a bounded 72-hour in-memory ring buffer that resets whenever the daemon restarts. That is a deliberate security choice: **a record kept only on the server it accuses is a record that server's attacker can erase**. If someone roots `web-1` on Friday night and restarts `bowery-agent`, its in-memory ring comes up clean.
+
+Whenever `bowery notify` (running every few minutes on a systemd timer) or `bowery-console` polls your fleet, it writes **every alert it drains—before threshold filtering and keeping every superseding score transition**—into `~/.bowery/alerts.db`.
+
+Let's search that archive with `bowery alerts history`:
 
 ```bash
-# Mint an enrollment grant (--role mesh for internal peers, --role edge for DMZ diode nodes):
-bowery trust grant \
-  --operator-key ~/.bowery/operator.key \
-  --agent-fp <64-hex> \
-  [--cluster-id bowery] \
-  [--role mesh|edge] \
-  [--valid-for 365d] \
-  [--out grant.b64]
+# Show newest verdict per episode across all hosts in the last 7 days:
+$ bowery alerts history --since 7d
 
-# Permanently revoke a compromised identity (offline file AND/OR live multi-hop push):
-bowery trust revoke \
-  --operator-key ~/.bowery/operator.key \
-  --agent-fp <victim-64-hex> \
-  [--cluster-id bowery] \
-  [--reason "compromised host"] \
-  [--out revoke.b64] \
-  [--agent-addr 100.64.0.10:9902 --relay-fp <relay-hex> --relay-pubkey-b64 <relay-b64> --fanout --ttl 4 --timeout 10s]
+# Filter by substring, host nickname, rule, or quorum confirmation:
+$ bowery alerts history shadow --agent otter1 --min-suspicion 0.8
+$ bowery alerts history --confirmed
+
+# Watch how an episode's score evolved (e.g., 0.95 pre-filter -> 0.15 after peers corroborated):
+$ bowery alerts history ep-8f31a2 --all-versions
 ```
 
-### 2.5 `bowery honeytokens` — Split-Key Honeychecker Seeds
-
-```bash
-# Initialize offline 256-bit organization master seed (keep strictly on workstation!):
-bowery honeytokens init-master [--out ~/.bowery/honeytoken-master.seed]
-
-# Derive scoped 0600 HostSeed for one agent's fingerprint:
-bowery honeytokens derive-host-seed \
-  [--master ~/.bowery/honeytoken-master.seed] \
-  --agent-fp <64-hex> \
-  --out /tmp/node.honeytoken.seed
-```
-
-### 2.6 `bowery exec` — Live SQL Queries (`sql`) & YARA Distribution (`yara`)
-
-#### `bowery exec sql` (Direct, Multi-Agent `--fanout`, or DMZ Reverse `--via`)
-
-```bash
-# Single host or fleet-wide fan-out (--format tsv | json | table):
-bowery exec sql \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 \
-  --agent-fp <relay-hex> \
-  --agent-pubkey-b64 <relay-b64> \
-  [--fanout] \
-  [--verbose-whisper] \
-  [--peer-pubkey-b64 <extra-peer-b64>...] \
-  [--timeout 10s] \
-  [--format table] \
-  --sql "SELECT _agent_name, probe, attached, kernel_drops FROM bowery_probe_status"
-
-# Single-target reverse SQL to an opt-in [edge] host through bowery-dropbox:
-bowery exec sql \
-  --operator-key ~/.bowery/operator.key \
-  --via 203.0.113.10:443 \
-  --dropbox-fp <dropbox-hex> \
-  --dropbox-pubkey-b64 <dropbox-b64> \
-  --agent-fp <edge-hex> \
-  --agent-pubkey-b64 <edge-b64> \
-  --format table \
-  --sql "SELECT pid, name, exe_path FROM processes"
-```
-- `--verbose-whisper` logs every chunk envelope, signer check, timing, and per-agent row tally to `stderr` while keeping `stdout` clean for piping.
-
-#### `bowery exec yara`
-
-```bash
-bowery exec yara \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 \
-  --agent-fp <relay-hex> \
-  --agent-pubkey-b64 <relay-b64> \
-  --rules ./implant.yar \
-  [--target /tmp --target /var/tmp] \
-  [--fanout --ttl 4] \
-  [--timeout 30s]
-```
-*(Omitting `--target` distributes and stores the compiled rule across the mesh without running an immediate directory walk.)*
-
-### 2.7 `bowery tables` & `bowery hunts` — Schema Discovery & Incident Templates
-
-```bash
-# Print all 30 queryable tables/views, their columns, and 23 starter SQL examples:
-bowery tables
-
-# List all 20 curated incident-response hunts:
-bowery hunts
-
-# Render a parameterized hunt's SQL ready to pipe into bowery exec sql --fanout:
-bowery hunts --sql ioc-path --set needle=/etc/ld.so.preload --set hours=72
-```
-
-### 2.8 `bowery alerts` — Live Tail, Archive Search, Daily Trends & Silencing
-
-```bash
-# 1. Drain or follow an agent's live 72h inbox ring:
-bowery alerts tail \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 \
-  --agent-fp <hex> --agent-pubkey-b64 <b64> \
-  [--since-ms 0] [--follow --interval 2s] [--json]
-
-# 2. Search the durable operator-side archive (~/.bowery/alerts.db):
-bowery alerts history [SUBSTRING] \
-  [--agent otter1] [--rule cred.read_shadow] [--min-suspicion 0.8] \
-  [--confirmed] [--since 7d] [--all-versions] [--limit 100] [--stats] [--json]
-
-# 3. View daily episode counts per rule ("did that tuning deployment help?"):
-bowery alerts trend [--since 14d] [--rule baseline.rarity] [--agent otter1] [--all-versions]
-
-# 4. Preview blast radius and sign a hash-pinned fleet silence (or damping weight):
-bowery alerts silence <EPISODE_ID> \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 --agent-fp <hex> --agent-pubkey-b64 <b64> \
-  --cluster-id prod-eu \
-  --reason "prometheus node_exporter reads host network stats" \
-  [--weight 0.0] [--expires 90d] [--any-path] [--any-binary] [--this-host-only] \
-  [--fanout --ttl 3] [--yes]
-
-# 5. Revoke an active silence across the mesh (re-issues spec at weight = 1.0):
-bowery alerts unsilence <SILENCE_ID> \
-  --operator-key ~/.bowery/operator.key \
-  --agent-addr 100.64.0.10:9902 --agent-fp <hex> --agent-pubkey-b64 <b64> \
-  --cluster-id prod-eu [--reason "no longer needed"] [--fanout --ttl 3]
-```
-
-**Confirmation Badges in `bowery alerts history`**:
-- `✓4/5` — Quorum of comparable peers has **never** seen the artifact (confirmed anomaly).
-- `~2/2` — Peers recognize the same program/package at another build or staggered schedule (`Familiar` / `Habitual`).
-- `?0/2` — Round ran, but no peer was comparable (`peers_incomparable` / `peers_refused` — *"could not check"*).
-- `·1/3` — Comparable peers checked without reaching quorum.
+In `bowery alerts history`, the five-state neighborhood badge tells you at a glance what peers thought:
+- **`✓4/5`** — Confirmed! A quorum of comparable peers has **never** seen this artifact.
+- **`~2/2`** — Recognized (`Familiar` / `Habitual`): peers run the same package at another build or staggered schedule.
+- **`?0/2`** — *"Could not check"*: round ran, and every peer was either a different architecture or under 72h maturity.
+- **`·1/3`** — Checked comparable peers without reaching confirmation quorum.
 - *(blank)* — No whisper round ran.
 
-### 2.9 `bowery notify` & `bowery vt` — Email Digests & Hash Lookups
+### Answering "Did That Tuning Change Actually Help?" (`bowery alerts trend`)
+
+Suppose you deploy a config change or package update on Wednesday to quiet a noisy credential rule. Querying live `bowery_detections.fired` counters won't tell you if it worked, because restarting the agents during Wednesday's deploy reset `fired` to zero!
+
+`bowery alerts trend` computes daily episode rates directly from `~/.bowery/alerts.db`:
 
 ```bash
-# Preview digest text + HTML without SMTP credentials or advancing cursors:
-bowery notify --dry-run --html-out /tmp/digest.html
+$ bowery alerts trend --since 7d
+alerts per rule per day (UTC), 2026-12-12 .. 2026-12-18
 
-# Production timer invocation (drains manifest, archives all to alerts.db, mails filtered digest):
-bowery notify \
-  [--operator-key ~/.bowery/operator.key] \
-  [--config ~/.bowery/notify.toml] \
-  [--cursor-file ~/.bowery/notify-cursor.json]
+                                    12   13   14   15   16   17   18  total
+cred.read_shadow                    14   12   15    1    .    .    .     42
+baseline.rarity                      3    2    4    1    2    1    1     14
+lineage.service_spawned_shell        .    .    .    .    .    1    .      1
 
-# Operator-side hash-only VirusTotal lookup (NEVER uploads files!):
-# Exit codes: 0 = known clean, 1 = flagged by >=1 engine, 2 = unknown hash or API error
-bowery vt <64-hex-sha256> [--api-key-file ~/.bowery/virustotal.key]
+all rules                           17   14   19    2    2    2    1     57
 ```
 
-### 2.10 `bowery model` & `bowery audit`
+Look at columns `15..18` on `cred.read_shadow`: `15 → 1 → . → . → .`. You can see the exact day the fix landed—and if `bowery notify` had stopped polling altogether on the 17th, `bowery alerts trend` explicitly calls out unarchived days beneath the footer so a dead poller never masquerades as a quiet week.
+
+---
+
+## 3. Debugging Mesh Fan-Out Live (`--verbose-whisper`)
+
+When a `--fanout` query returns fewer rows than you expected, did every server actually have zero matching rows, or did one peer time out behind a firewall? Add `--verbose-whisper`—it narrates every signed envelope and per-agent row tally to `stderr` while keeping `stdout` clean:
 
 ```bash
-# List and fetch SHA-256-pinned GGUF models:
-bowery model list
-bowery model fetch qwen3-0.6b-q4_k_m [--out /var/lib/bowery/models] [--force]
-bowery model fetch gemma-4-e2b-it-q4_k_m
-
-# Verify signature + monotonic seq + prev_sig_hex hash chain of an enforcement audit log:
-# Exits 0 if intact, 1 on any tampering, deletion gap, or signature mismatch.
-bowery audit verify /var/log/bowery/audit.jsonl --pubkey-b64 <agent-b64> [--json]
-bowery audit verify /var/log/bowery/audit.jsonl --pubkey-from /var/lib/bowery/identity.key
+$ bowery exec sql "${BSQL_RELAY[@]}" --fanout --verbose-whisper --sql "SELECT 1" >/dev/null
+[whisper] -> otter1 (100.64.0.10:9902) OperatorCommand::Sql (fanout=true, req=91a4...)
+[whisper] <- otter1 SqlChunk rows=1 eof=true (verified direct signature, 6ms)
+[whisper] <- legolas SqlChunk rows=1 eof=true (verified direct signature, 19ms)
+[whisper] <- db-1 SqlChunk rows=1 eof=true (verified direct signature, 11ms)
+[whisper] complete: 3 agent(s) reported, 3 total row(s) in 21ms
 ```
+
+---
+
+## 4. Complete `bowery` Command Reference
+
+| Command | Key Flags & Usage |
+|---|---|
+| **`bowery key generate`** | `--out <path>` — Generate a mode-`0600` Ed25519 identity key (refuses to overwrite). |
+| **`bowery key fingerprint`** | `<path>` — Print 64-char lowercase hex SHA-256 fingerprint. |
+| **`bowery key info`** | `<path>` — Print both hex fingerprint and base64 Ed25519 public key. |
+| **`bowery key generate-seal`** | `--out <path>` — Generate a mode-`0600` X25519 `SealKey` for an internal `[bridge]`. |
+| **`bowery key seal-info`** | `<path>` — Print base64 X25519 `SealPublicKey` for `[edge] bridge_seal_pubkey_b64`. |
+| **`bowery doctor`** | `[--json]` — Audit kernel version, BTF, `tracefs`, `bpffs`, `BPF-LSM`, and SQL smoke tests. |
+| **`bowery peers`** | `add --name <n> --fp <hex> --pubkey-b64 <b64> [--addr host:9902]` · `remove --fp <hex>` · `list` · `check --operator-key <k> [--timeout 5s]`. |
+| **`bowery trust grant`** | `--operator-key <k> --agent-fp <hex> [--cluster-id bowery] [--role mesh\|edge] [--valid-for 365d] [--out grant.b64]` (works offline). |
+| **`bowery trust revoke`** | `--operator-key <k> --agent-fp <victim_hex> [--cluster-id bowery] [--reason "..."] [--out rev.b64]` — add `--agent-addr <relay> --relay-fp <hex> --relay-pubkey-b64 <b64> [--fanout --ttl 4]` for live push. |
+| **`bowery honeytokens`** | `init-master [--out ~/.bowery/honeytoken-master.seed]` · `derive-host-seed [--master <m>] --agent-fp <hex> --out <host.seed>`. |
+| **`bowery exec sql`** | `--operator-key <k> --agent-fp <hex> --agent-pubkey-b64 <b64> --sql "SELECT ..."` with either `--agent-addr <host:9902> [--fanout] [--verbose-whisper]` **or** `--via <dropbox:443> --dropbox-fp <hex> --dropbox-pubkey-b64 <b64>` (`--format tsv\|json\|table`, `--timeout 10s`). |
+| **`bowery exec yara`** | `--operator-key <k> --agent-addr <host:9902> --agent-fp <hex> --agent-pubkey-b64 <b64> --rules <file.yar> [--target /tmp ...] [--fanout --ttl 4] [--timeout 30s]`. |
+| **`bowery tables`** | Print all 30 queryable SQL tables, their column lists, and 23 starter example queries. |
+| **`bowery hunts`** | List all 20 curated incident-response hunts, or `--sql <hunt-id> [--set key=val ...]` to render SQL. |
+| **`bowery alerts tail`** | `--operator-key <k> --agent-addr <addr> --agent-fp <hex> --agent-pubkey-b64 <b64> [--since-ms 0] [--follow --interval 2s] [--json]`. |
+| **`bowery alerts history`** | `[QUERY] [--agent <n>] [--rule <id>] [--min-suspicion 0.8] [--confirmed] [--since 7d] [--all-versions] [--stats] [--json]`. |
+| **`bowery alerts trend`** | `[--since 14d] [--rule <id>] [--agent <n>] [--all-versions]` — Daily episode histogram from `alerts.db`. |
+| **`bowery alerts silence`** | `<episode-id> ... --cluster-id <c> --reason "..." [--weight 0.0] [--expires 90d] [--any-path] [--any-binary] [--this-host-only] [--fanout]`. |
+| **`bowery alerts unsilence`** | `<silence-id> ... --cluster-id <c> [--reason "..."] [--fanout]` — Re-issues spec at `weight = 1.0`. |
+| **`bowery notify`** | `[--config ~/.bowery/notify.toml] [--dry-run] [--html-out /tmp/preview.html] [--no-archive]` — Drain manifest, archive to `alerts.db`, and mail digest. |
+| **`bowery vt`** | `<sha256> [--api-key-file ~/.bowery/virustotal.key]` — Hash-only VT lookup (exits `0` clean, `1` flagged, `2` unknown/error). |
+| **`bowery model`** | `list` · `fetch <qwen3-0.6b-q4_k_m \| gemma-4-e2b-it-q4_k_m> [--out <dir>] [--force]`. |
+| **`bowery audit verify`** | `<audit.jsonl> <--pubkey-b64 <b64> \| --pubkey-from <identity.key>> [--json]` — Verify Ed25519 hash chain. |

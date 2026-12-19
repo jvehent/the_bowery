@@ -1,183 +1,165 @@
-# Cryptography, Identity & Envelope Wire Format
+# Chapter 2: Cryptography, Identity & Envelope Wire Format
 
-Every network message, membership grant, peer revocation, alert silence, edge telemetry batch, and response audit entry in The Bowery is cryptographically authenticated. All cryptographic primitives live in `crates/bowery-crypto` and `crates/bowery-whisper`, built exclusively on pure-Rust / `ring` implementations (`ed25519-dalek`, `curve25519-dalek`, `ring`, `sha2`, `subtle`, `zeroize`) so every binary cross-compiles statically to `aarch64-unknown-linux-musl` without OpenSSL.
+In most distributed systems, identity starts with a Certificate Authority (CA), DNS names, and TLS certificate chains that expire on a holiday weekend. In a peer-to-peer security tool with no central server, a central CA would reintroduce the exact single point of catastrophic compromise we set out to eliminate: whoever steals the root CA private key can impersonate every server and every operator at once.
+
+The Bowery replaces hierarchical PKI with **direct cryptographic key pinning**, **recipient-bound signed envelopes**, **zero-knowledge X25519 payload sealing**, and a **forward-secure symmetric key ratchet**. Every cryptographic primitive in `crates/bowery-crypto` and `crates/bowery-whisper` is pure Rust or `ring`—meaning zero OpenSSL dependencies and effortless static builds for `aarch64` Raspberry Pis.
 
 ---
 
-## 1. Ed25519 Identities & Fingerprints (`bowery-crypto`)
+## 1. An Agent Is a Keypair, Not a Hostname
 
-### 1.1 Non-Cloneable Signing Keys
+Hostnames collide, IP addresses change when DHCP leases renew, and `/etc/hostname` is writable by anyone with root. In The Bowery, every principal—an agent, a `bowery-dropbox` broker, or you as the human operator—is an **Ed25519 keypair**.
 
-Every principal in the system — mesh agent, edge agent, bridge agent, `bowery-dropbox` broker, and human operator — holds an `Identity` (`crates/bowery-crypto/src/lib.rs`) wrapping a single `ed25519_dalek::SigningKey` generated from the OS CSPRNG (`OsRng`):
+When you install `bowery` on your laptop, your very first act is minting your operator identity:
 
-- **Single In-Memory Copy**: `Identity` deliberately does **not** implement `Clone`. Private key bytes exist in exactly one allocation in RAM and are wiped on drop via `ed25519-dalek`'s `zeroize` feature.
-- **Universal 32-Byte Fingerprint**: A principal's permanent name is `Fingerprint([u8; 32])`, defined as `Fingerprint = SHA-256(verifying_key_bytes[32])`.
-  Rendered as 64 lowercase hexadecimal characters (`to_hex()`), this fingerprint keys gossip node IDs, mTLS SPKI pins, replay-guard tables, operator manifests (`peers.toml`), edge SQLite mirror filenames (`<edge_fp>.db`), and revocation stores.
-- **Strict RFC 8032 Verification**: Every signature check in The Bowery calls `VerifyingKey::verify_strict` (RFC 8032 §5.1.7), rejecting malleable scalar components (`s >= L`) and small-order torsion points `R`. Because audit chains and deduplication caches index or chain signatures, rejecting signature malleability guarantees a valid message cannot be re-encoded with a distinct signature byte sequence.
+```bash
+$ mkdir -p ~/.bowery && chmod 0700 ~/.bowery
+$ bowery key generate --out ~/.bowery/operator.key
+$ bowery key info ~/.bowery/operator.key
+```
 
-### 1.2 Atomic `0600` Key Files
+```text
+fingerprint: 8a4e91c0d7f23b18e65a9c0412f7d8b349c1a0e2f5b678d901c2e3f4a5b6c7d8
+public_key:  MCowBQYDK2VwAyEA7x9K2mPqR4vL8nWzY1cT5jF0hB3gD6sA9eU2iO4pQ7w=
+```
 
-On disk, `Identity` is stored as a versioned TOML `IdentityFile`:
+That 64-character hex **fingerprint** is simply `SHA-256(verifying_key_bytes)`. It is your permanent cryptographic name everywhere in the system. On disk, `operator.key` (and every agent's `/var/lib/bowery/identity.key`) is a human-readable TOML file written atomically with strict `0600` permissions:
 
 ```toml
 version = 1
 algorithm = "ed25519"
-fingerprint = "25781c94907396bd..."
-public_key = "base64-32-bytes..."
-private_key = "base64-32-bytes..."
+fingerprint = "8a4e91c0d7f23b18e65a9c0412f7d8b349c1a0e2f5b678d901c2e3f4a5b6c7d8"
+public_key = "df1f4ada63ea478bcbf275b3635713e63174841de00fa..." # base64
+private_key = "..."                                              # base64, 32B
 ```
 
-- **Atomic Creation**: `Identity::save` creates `<filename>.tmp` using `OpenOptions::create_new(true)` with Unix mode `0o600`, writes and `sync_all()`s the file, and atomically `rename`s it into place — refusing to overwrite an existing key (`Error::AlreadyExists`).
-- **Load Validation**: `Identity::load` refuses any file whose permissions have group or world bits set (`mode & 0o077 != 0` → `Error::InsecurePermissions`), checks `version == 1` and `algorithm == "ed25519"`, reconstructs the `VerifyingKey` from the 32-byte seed, and asserts that the recomputed SHA-256 fingerprint matches the stored `fingerprint` field.
+Three small implementation choices in `bowery-crypto` prevent common key-handling bugs:
+- **Never `Clone`able in RAM**: The `Identity` struct deliberately omits Rust's `Clone` trait and derives `ZeroizeOnDrop`. Private key bytes exist in a single heap/stack location for the process lifetime and are wiped when dropped.
+- **Refuses loose permissions or overwrites**: `Identity::save` uses `create_new(true)` on a mode-`0600` temp file before `fsync` + `rename` so you can never accidentally clobber an existing identity. `Identity::load` refuses to start if `chmod` ever widened the file past `0600`, and re-derives the public key and SHA-256 fingerprint on load to catch file corruption.
+- **Strict RFC 8032 signature verification**: Standard Ed25519 implementations sometimes accept "malleable" signatures where an attacker tweaks high-order scalar bits to create a second distinct 64-byte signature over the same message. Because Bowery chains signatures together in audit logs, every check uses `verify_strict` (RFC 8032 §5.1.7) so one signed message has exactly one valid byte representation.
 
 ---
 
-## 2. Recipient-Bound `WhisperEnvelope` Wire Format
+## 2. Inside a `WhisperEnvelope`: Stopping Cross-Peer Replay
 
-All QUIC streams between agents, bridges, dropboxes, and operators carry length-prefixed (`u32` big-endian, capped at `MAX_FRAME_BYTES = 64 KiB`) Protocol Buffer `WhisperEnvelope` messages (`crates/bowery-proto/src/lib.rs`, `crates/bowery-whisper/src/envelope.rs`).
+Whenever two agents whisper—or when your CLI sends a SQL query—the message rides inside a Protocol Buffer `WhisperEnvelope` capped at `64 KiB` on the wire.
 
-### 2.1 Protobuf Schema
+Suppose Agent A sends a valid signed command or heartbeat to Agent B, and Agent B has been compromised by an attacker. What stops Agent B from taking that exact signed packet and forwarding it verbatim to Agent C, pretending Agent A sent it to C?
 
-| Field Tag | Name | Type | Description |
-|---|---|---|---|
-| `1` | `sender_fingerprint` | `bytes` (32 B) | `SHA-256(sender_verifying_key)` |
-| `2` | `nonce` | `uint64` | Monotonic per-sender counter seeded from `current_unix_ms()` at process start |
-| `3` | `ts_unix_ms` | `uint64` | Sender wall-clock timestamp in Unix milliseconds |
-| `4` | `payload` | `bytes` | Encoded `WhisperPayload` protobuf (`oneof Body`) |
-| `5` | `signature` | `bytes` (64 B) | Ed25519 signature over the canonical v2 signing input |
-
-*(Note: `WhisperPayload` tags `10` and `11` are permanently retired; active tags span `1..=9` and `12..=17`.)*
-
-### 2.2 Implicit Recipient Binding (Cross-Peer Replay Defense)
-
-A naive signed envelope (`sign(sender || nonce || ts || payload)`) allows a malicious peer B who receives a legitimate message from A to forward that exact envelope verbatim to peer C, impersonating A to C.
-
-To make cross-recipient forwarding cryptographically impossible without adding wire bloat, `Sealer::seal_for(&recipient_fp, payload)` signs a canonical v2 buffer containing **`recipient_fp`**, which is **never transmitted on the wire**:
+If the envelope simply signed `(sender_fp || nonce || timestamp || payload)`, Agent C would verify Agent A's signature and accept the replayed packet! Adding a `recipient_fp` field on the wire solves the problem, *or* we can do one better: **sign the recipient's fingerprint without sending it on the wire at all**.
 
 ```text
-┌──────────────────────────────────┬───────────────────┬─────────────────┬──────────────┬──────────────┬───────────────┐
-│ "bowery/whisper/envelope/v2"     │ recipient_fp      │ sender_fp       │ nonce_be64   │ ts_be64      │ payload_bytes │
-│ (26 bytes)                       │ (32 bytes, LOCAL) │ (32 bytes)      │ (8 bytes)    │ (8 bytes)    │ (N bytes)     │
-└──────────────────────────────────┴───────────────────┴─────────────────┴──────────────┴──────────────┴───────────────┘
+What goes over the QUIC stream (WhisperEnvelope):
+┌────────────────────┬──────────────┬──────────────┬────────────────────┬────────────────────┐
+│ sender_fingerprint │ nonce (u64)  │ ts_unix_ms   │ payload (protobuf) │ signature (64 B)   │
+└────────────────────┴──────────────┴──────────────┴────────────────────┴────────────────────┘
+
+What Ed25519 actually signs and verifies in memory:
+┌──────────────────────────────┬────────────────────────┬───────────────┬─────────┬─────────┬─────────┐
+│ "bowery/whisper/envelope/v2" │ recipient_fp (32 B)    │ sender_fp     │ nonce   │ ts_ms   │ payload │
+│ (domain separator)           │ (SUPPLIED LOCALLY!)    │ (32 B)        │ (8 B)   │ (8 B)   │ (N B)   │
+└──────────────────────────────┴────────────────────────┴───────────────┴─────────┴─────────┴─────────┘
 ```
 
-When recipient C runs `Verifier::open`, it substitutes its **own** `self_fp` into slot 2 before calling `verify_strict`. Any envelope originally sealed for B fails immediately on C with `Error::BadSignature`.
+When Agent A seals a message for Agent B (`sealer.seal_for(&b_fp, payload)`), it includes `b_fp` in the bytes it signs. When Agent C receives a packet, `Verifier::open` plugs **its own fingerprint (`c_fp`)** into slot 2 before verifying the signature. A packet sealed for B fails signature verification on C immediately—saving 32 bytes on every frame while making cross-peer forwarding cryptographically impossible.
 
-### 2.3 Six-Stage Verification Pipeline & Sliding-Window Replay Guard
+### Surviving Out-of-Order QUIC Streams Without Replays
 
-`Verifier::open` (`crates/bowery-whisper/src/envelope.rs`, `replay.rs`) enforces strict ordering so unauthenticated bytes never touch stateful maps:
+Once the signature verifies, `Verifier::open` checks two freshness gates before decoding the inner payload:
 
-1. **Structural Check**: Decode `WhisperEnvelope`; assert `sender_fingerprint.len() == 32` and `signature.len() == 64`.
-2. **Trust Resolution**: Look up `VerifyingKey` for `sender_fingerprint` via `FingerprintResolver` (`KnownNeighbors` + `[operators]`). Unknown senders fail immediately (`Error::UnknownSender`).
-3. **Strict Signature Verification**: Reconstruct canonical v2 input using `self_fp` and run `vk.verify_strict`.
-4. **Clock Skew Gate**: Require `|local_unix_ms - env.ts_unix_ms| <= 5 minutes` (`DEFAULT_SKEW`), bounding the lifetime of any captured packet.
-5. **128-Bit Sliding-Window `ReplayGuard`**:
-   - Tracks `PerSenderState { highest: u64, bitmap: u128 }` per authenticated sender (bounded in memory by `max_pinned_peers = 1024` + configured operators).
-   - Because QUIC delivers independent streams out of order, a strict monotonic check would drop valid concurrent RPCs. Bit `i` (`0..=127`) of `bitmap` records whether nonce `highest - i` has been seen:
-     - If `nonce > highest`: shift `bitmap` left by `nonce - highest` (or reset to `1` if `shift >= 128`), set `highest = nonce`.
-     - If `highest - nonce >= 128`: reject with `Replay::TooOld`.
-     - If `(bitmap >> (highest - nonce)) & 1 == 1`: reject with `Replay::AlreadySeen`.
-     - Otherwise set the bit and accept.
-   - Seeding `Sealer`'s atomic nonce counter from `current_unix_ms()` at startup ensures a restarted agent's nonces jump ahead of its pre-crash `highest` rather than colliding with `Replay::TooOld` (provided message rate stayed below 1,000 msg/sec sustained).
-6. **Payload Decode**: Decode inner `WhisperPayload` only after all five authenticity and freshness checks pass.
+1. **5-Minute Clock Skew Window**: Packets older or further in the future than 5 minutes (`DEFAULT_SKEW`) are dropped (`Error::ClockSkew`).
+2. **128-Bit Sliding-Window Replay Guard**: Over QUIC, five concurrent bidirectional streams opened at the same millisecond (`nonces 101..=105`) often arrive out of order (`103, 101, 105, 102, 104`). A naive `nonce > last_seen` counter would falsely drop `101`, `102`, and `104`!
+   Instead, each authenticated sender gets a `u128` bitmap anchored at `highest`: bit `i` records whether `highest - i` has already arrived. Out-of-order packets within 128 nonces of the front land cleanly, duplicates fail with `Replay::AlreadySeen`, and ancient packets fail with `Replay::TooOld`. And because `Sealer` initializes its nonce counter from `current_unix_ms()` at process startup, restarting `bowery-agent` jumps its nonces forward in time rather than resetting to `0` and tripping neighbors' replay guards.
 
 ---
 
-## 3. Asymmetric Payload Sealing (`SealedBox`)
+## 3. Sealing Telemetry Across an Untrusted DMZ (`SealedBox`)
 
-Untrusted `[edge]` agents push telemetry through `bowery-dropbox`, which sits in an exposed DMZ and must hold **zero** decryption keys. `crates/bowery-crypto/src/seal.rs` implements an ephemeral-static X25519 + HKDF-SHA256 + ChaCha20-Poly1305 construction (`SealKey`, `SealPublicKey`, `SealedBox`).
+Inside your trusted mesh, QUIC mTLS encrypts traffic hop-by-hop between peers. Across the **Edge Diode**, however, there is a deliberate middleman: `bowery-dropbox`, sitting on an exposed DMZ host (`UDP/443`).
 
-### 3.1 Encryption Construction (`SealPublicKey::seal(aad, plaintext)`)
+Think of `bowery-dropbox` as a **steel dead-drop locker in a train station**. Untrusted edge servers drop packages into the locker; an internal bridge server comes by every half-second to pick them up. If the train station is raided—if an attacker gets `root` on the DMZ dropbox—they must not be able to read a single process execution, alert, or command argument sitting in memory.
 
-1. **Ephemeral X25519 Key Agreement**:
-   - Sample fresh 32-byte `eph_secret` and 12-byte `nonce` from `OsRng`.
-   - Compute `ephemeral_pk = X25519(eph_secret, basepoint)` and `shared_secret = X25519(eph_secret, recipient_pk)`.
-   - **Constant-Time Small-Subgroup Check**: Compare `shared_secret` against `[0u8; 32]` using `subtle::ConstantTimeEq` (RFC 7748 §6.1), rejecting low-order points.
-2. **Domain-Separated HKDF-SHA256 Key Derivation**:
-   - Construct 96-byte input keying material binding both public keys to prevent public-key substitution attacks:
-     ```text
-     IKM = shared_secret[32] || ephemeral_pk[32] || recipient_pk[32]
-     ```
-   - Extract and expand with `SEAL_KDF_SALT = b"bowery/crypto/x25519-seal/salt/v1"` and `SEAL_KDF_INFO = b"bowery/crypto/x25519-seal/key/v1"` to derive a 32-byte AEAD key.
-   - Immediately `zeroize` `eph_secret`, `shared_secret`, `IKM`, and the raw 32-byte AEAD key buffer once loaded into `ring::aead::LessSafeKey`.
-3. **ChaCha20-Poly1305 AEAD**:
-   - Encrypt `plaintext` with the 12-byte `nonce` and caller-supplied Associated Authenticated Data (`aad`).
-   - For Edge Diode batches, `aad` binds sender, recipient bridge, and batch sequence number:
-     ```text
-     bowery/edge-seal/v1|<edge_fp_hex>|<bridge_fp_hex>|<seq>
-     ```
-     Even a root-compromised `bowery-dropbox` broker cannot splice a `SealedBox` into another sender's stream, redirect it to another bridge, or alter its sequence number without failing Poly1305 tag verification.
+To achieve that, your internal bridge holds a static **X25519 keypair** (`bridge-seal.key`), generated with `bowery key generate-seal`:
 
-### 3.2 `SealedBox` Wire Layout (`HEADER_LEN = 45` bytes, minimum valid frame `61` bytes)
+```bash
+# Run once on your internal bridge server:
+$ sudo bowery key generate-seal --out /var/lib/bowery/bridge-seal.key
+$ sudo bowery key seal-info /var/lib/bowery/bridge-seal.key
+```
 
 ```text
-┌──────────────┬──────────────────────┬──────────────────┬───────────────────────┬────────────────────┐
-│ version 0x01 │ ephemeral_pk (X25519)│ nonce            │ ciphertext            │ Poly1305 tag       │
-│ (1 byte)     │ (32 bytes)           │ (12 bytes)       │ (N bytes)             │ (16 bytes)         │
-└──────────────┴──────────────────────┴──────────────────┴───────────────────────┴────────────────────┘
+algorithm:  x25519
+public_key: k9xL2vQpM8nR4tYwZ1cE5fH0jB3gD6sA9eU2iO4pQ7w=
 ```
 
----
+You place only that `public_key` (`bridge_seal_pubkey_b64`) into your untrusted edge hosts' `/etc/bowery/agent.toml`. For every batch `seq`, the edge host runs an ephemeral-static encryption (`crates/bowery-crypto/src/seal.rs`):
 
-## 4. Forward-Secure Hash Chain & Key Ratchet (`ratchet.rs`)
-
-If an attacker compromises an `[edge]` host at time `T`, dumping process memory yields the agent's long-term Ed25519 `Identity`. With a plain signature scheme, the attacker could rewrite or forge historical batches `0 .. n-1` still buffered inside `bowery-dropbox` awaiting bridge drain.
-
-`crates/bowery-crypto/src/ratchet.rs` prevents retroactive forgery and silent deletion via `EdgeChainSigner` and `EdgeChainVerifier`:
-
-### 4.1 Sender State Evolution (`EdgeChainSigner`)
-
-At boot, the edge agent samples a random 16-byte `boot_id` and a random 32-byte symmetric seed `K_0`, setting `seq = 0` and `prev_digest = [0u8; 32]`. For each batch `n`:
-
-1. **Hash-Chain Link**:
+1. Generates a one-time random X25519 keypair (`eph_secret`, `ephemeral_pk`) and a random 12-byte nonce, rejecting low-order Curve25519 points in constant time.
+2. Runs `HKDF-SHA256` over all three 32-byte values (`shared_secret || ephemeral_pk || bridge_seal_pk`) under domain `"bowery/crypto/x25519-seal/..."` to derive a one-time 32-byte key, then immediately zeroizes the intermediate secrets.
+3. Encrypts the signed inner envelope with **ChaCha20-Poly1305**, binding sender, bridge, and sequence number as Associated Authenticated Data (AAD):
    ```text
-   D_n = SHA-256("bowery/edge-batch-digest/v1" || boot_id[16] || seq_be64[8] || D_{n-1} || SHA-256(content_n))
+   AAD = "bowery/edge-seal/v1|<edge_fp_hex>|<bridge_fp_hex>|<seq>"
    ```
-2. **Per-Batch Ratchet MAC**:
-   ```text
-   M_n   = SHA-256("bowery/edge-ratchet-mac/v1" || K_n)
-   tag_n = HMAC-SHA256(M_n, D_n)
-   ```
-   (`M_n` is zeroized immediately after computing `tag_n`.)
-3. **One-Time Seed Delivery**: Only batch `seq == 0` includes `ratchet_seed = Some(K_0)` inside the X25519 `SealedBox` encrypted for the bridge. Subsequent batches (`seq > 0`) transmit `ratchet_seed = None`.
-4. **One-Way Forward Ratchet & Erasure**:
-   ```text
-   K_{n+1} = SHA-256("bowery/edge-ratchet-step/v1" || K_n)
-   ```
-   The previous state `K_n` is **overwritten and zeroized in memory immediately**. Compromising the edge host at batch `n` reveals `K_n`, which cannot be inverted to recover `K_0 .. K_{n-1}`.
 
-### 4.2 Bridge Verification & `ChainAnomaly` Taxonomy (`EdgeChainVerifier`)
-
-When the internal `[bridge]` drains batches, `EdgeChainVerifier::verify_and_advance` validates continuity without allowing an injected bad frame to desynchronize state (non-authentic frames leave verifier state untouched, while every anomaly raises a `suspicion = 1.0` `evade.edge_chain_anomaly` alert):
-
-| `ChainAnomaly` Variant | `authentic` | Meaning & Forensic Interpretation |
-|---|---|---|
-| `SessionReset` | `true` | New `boot_id` observed with valid `seq == 0` + `K_0`. Surfaces an edge daemon restart — or an attacker who stole `identity.key` and started a parallel instance. |
-| `UnanchoredSession` | `true` | Bridge first observed `boot_id` at `seq > 0` (e.g., `seq 0` rotated out of dropbox ring before bridge came online). Tracks hash chain (`prev_digest`) without HMAC anchor. |
-| `SequenceGap { missed_batches }` | `true` | `0 < seq - expected_seq <= 4096` (`DEFAULT_MAX_SKIP`), and fast-forwarding `K` by `delta` steps **matches** `ratchet_tag`! Proves the genuine boot session produced batch `seq`, while `delta` intermediate frames were dropped by network outage or dropbox ring rotation. |
-| `Rollback` | `false` | `seq < expected_seq` within the same `boot_id` (replay or rollback attempt). Batch rejected. |
-| `GapTooLarge` | `false` | `seq - expected_seq > 4096` (bounds fast-forward hashing CPU DoS). Batch rejected. |
-| `DigestMismatch` | `false` | Contiguous `seq == expected_seq`, but `prev_digest != expected_prev_digest` (tampered history). Batch rejected. |
-| `InvalidRatchetTag` | `false` | HMAC tag fails against `K_expected` (post-compromise attacker attempting to splice or forge frames without the boot session's ratcheted key). Batch rejected. |
+Why does that `AAD` string matter? Because even if a root attacker on `bowery-dropbox` swaps two `SealedBox` blobs between Edge Host 1 and Edge Host 2, or tries to renumber batch `seq = 12` as `seq = 13`, the bridge reconstructs the expected AAD from the metadata and Poly1305 authentication fails immediately.
 
 ---
 
-## 5. Cryptographic Domain-Separation Registry
+## 4. The Forward-Secure Ratchet: Protecting the Past When an Edge Host Falls
 
-Because Bowery reuses Ed25519 operator and agent identities across multiple protocol layers, every signed or hashed structure prepends a unique ASCII domain-separation string so a valid signature for one purpose can never be reinterpreted as valid for another:
+Public-key sealing blinds the DMZ broker, but what happens when the **edge host itself** gets rooted?
 
-| Domain Prefix String | Purpose & Crate |
+Follow the timeline of a real break-in on a public bastion:
+- At `14:00:00.000`, the intruder exploits a web vulnerability and spawns a shell (`batch seq = 41`). The edge agent seals and pushes `batch 41` to `bowery-dropbox`.
+- At `14:00:00.300`, the intruder escalates to `root`, pauses the internal bridge's network path (or races its `500ms` poll), dumps `/var/lib/bowery/identity.key` from disk/RAM, and pushes a *forged, benign* `batch 41` to overwrite their tracks!
+
+If batches were only protected by the edge agent's static Ed25519 `identity.key`, an attacker who steals `identity.key` at `14:00:00.300` could forge valid signatures for `14:00:00.000`.
+
+`EdgeChainSigner` (`crates/bowery-crypto/src/ratchet.rs`) closes that window using a **one-way symmetric key ratchet**:
+
+```text
+Boot (seq = 0):
+  Sample random 16-byte boot_id and random 32-byte K_0
+  Send K_0 ONLY inside seq=0's X25519 SealedBox (only the internal bridge can ever decrypt K_0!)
+         │
+         ▼
+  Sign batch 0 with HMAC(K_0, D_0) ──► Ratchet K_1 = SHA-256(".../edge-ratchet-step/v1" || K_0)
+                                       ZEROIZE K_0 IN RAM IMMEDIATELY!
+         │
+         ▼
+  Sign batch 1 with HMAC(K_1, D_1) ──► Ratchet K_2 = SHA-256(".../edge-ratchet-step/v1" || K_1)
+                                       ZEROIZE K_1 IN RAM IMMEDIATELY!
+         │
+        ... (at seq = 42, only K_42 exists in edge RAM; K_0..K_41 no longer exist anywhere on the edge host!)
+```
+
+Because SHA-256 is one-way and every prior key `K_0 .. K_{n-1}` is overwritten in memory microseconds after sealing its batch, an attacker who dumps root memory at `batch 42` **cannot compute a valid ratchet HMAC for `batch 41`**. And if the attacker kills and restarts `bowery-agent` (or clones `identity.key` onto another VM to start a fresh `seq = 0` chain), the bridge sees a new `boot_id` and immediately raises an **`evade.edge_chain_anomaly` (`suspicion = 1.0`)** alert!
+
+### How the Bridge Interprets Ratchet Anomalies
+
+Even better, the ratchet lets the internal bridge distinguish **benign network packet loss** from **active tampering**:
+
+- **Dropped frames (`SequenceGap`)**: Suppose the DMZ link blips and batches `41..=44` are lost, so `batch 45` arrives next after `batch 40`. The bridge fast-forwards its copy of `K_41` five SHA-256 steps (`up to DEFAULT_MAX_SKIP = 4096`) and checks `batch 45`'s HMAC tag. Because it **matches**, the bridge knows with cryptographic certainty that the same unbroken daemon session produced `batch 45` while 4 batches were lost in transit—raising an informational `SequenceGap` alert while accepting `batch 45`'s telemetry.
+- **Tampering or forgery (`InvalidRatchetTag` / `Rollback` / `DigestMismatch`)**: If someone injects a forged frame or replays an old sequence number, verification fails, the bridge leaves its ratchet state untouched (so an attacker cannot desynchronize the stream!), drops the bogus frame, and raises a `1.0` tamper alert.
+
+---
+
+## 5. Reference: Domain-Separation Prefixes
+
+Whenever one Ed25519 key signs multiple data types—envelopes, membership grants, revocations, alert silences, audit logs—an attacker might try a *cross-protocol confusion* attack, feeding a signature meant for a log report into a grant verifier. Bowery prevents this globally by prepending a unique ASCII domain tag to every signed or hashed byte buffer:
+
+| Domain Tag | Where It Is Used |
 |---|---|
-| `bowery/whisper/envelope/v2` | Recipient-bound `WhisperEnvelope` wire signatures (`bowery-whisper`) |
-| `bowery/whisper/tier1/v1` | 8-byte Tier-1 privacy fingerprint truncation (`bowery-whisper`) |
-| `bowery/mesh/membership-grant/v1` | Operator-signed `GrantRole::MeshPeer` enrollment grants (`bowery-whisper`) |
-| `bowery/mesh/membership-grant/v2` | Role-bound `GrantRole::EdgeIngress` grants (`bowery-whisper`) |
-| `bowery/mesh/revocation/v1` | Permanent peer identity revocations (`bowery-whisper`) |
-| `bowery/mesh/alert-silence/v1` | Operator-signed CRDT alert silences (`bowery-analysis`) |
-| `bowery/mesh/log-report/v1` | Gossiped `events.db` high-water `seq` tamper witnesses (`bowery-mesh`) |
-| `bowery/operator-authorization/v1` | Multi-agent `--fanout` and `--via` reverse-SQL command delegation (`bowery-whisper`) |
-| `bowery/audit/envelope/v1` | Hash-chained active-response `AuditEnvelope` v2 JSONL records (`bowery-response`) |
-| `bowery/crypto/x25519-seal/salt/v1` & `.../key/v1` | Ephemeral-static X25519 HKDF salt and info (`bowery-crypto`) |
-| `bowery/edge-seal/v1\|<edge>\|<bridge>\|<seq>` | Edge Diode `SealedBox` ChaCha20-Poly1305 AAD (`bowery-agent`) |
-| `bowery/edge-batch-digest/v1`, `...-step/v1`, `...-mac/v1` | Forward-secure edge hash chain and key ratchet (`bowery-crypto`) |
-| `bowery/ht-host/v1\0`, `bowery/ht-lure/v1`, `bowery/ht-blind/v1\0` | Split-key honeytoken host seeds, HKDF lure streams, and blinded SQL hashes (`bowery-honeytokens`) |
+| `bowery/whisper/envelope/v2` | Recipient-bound `WhisperEnvelope` signatures over QUIC |
+| `bowery/whisper/tier1/v1` | 8-byte Tier-1 privacy fingerprint hashing for Bloom adverts |
+| `bowery/mesh/membership-grant/v1` | Operator-signed `MeshPeer` enrollment grants (`--role mesh`) |
+| `bowery/mesh/membership-grant/v2` | Role-locked `EdgeIngress` grants (`--role edge`) |
+| `bowery/mesh/revocation/v1` | Permanent peer identity revocations (`bowery trust revoke`) |
+| `bowery/mesh/alert-silence/v1` | Operator-signed CRDT alert silences (`bowery alerts silence`) |
+| `bowery/mesh/log-report/v1` | Gossiped `events.db` sequence high-water tamper witnesses |
+| `bowery/operator-authorization/v1` | Multi-agent `--fanout` and `--via` reverse-SQL command delegation |
+| `bowery/audit/envelope/v1` | Hash-chained active-response `AuditEnvelope` v2 records |
+| `bowery/crypto/x25519-seal/...` | Ephemeral-static X25519 HKDF salt and key info |
+| `bowery/edge-seal/v1\|<edge>\|<bridge>\|<seq>` | ChaCha20-Poly1305 AAD binding for DMZ `SealedBox` frames |
+| `bowery/edge-batch-digest/v1` (`-step`, `-mac`) | Forward-secure edge hash chain and symmetric ratchet |
+| `bowery/ht-host/v1\0`, `ht-lure/v1`, `ht-blind/v1\0` | Split-key honeytoken host seeds, HKDF lures, and blinded SQL hashes |

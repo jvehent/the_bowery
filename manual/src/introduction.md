@@ -1,51 +1,100 @@
-# The Bowery — Technical Manual
+# Preface & Introduction: A Neighborhood Watch for Linux Fleets
 
 ![The Bowery](assets/hero.png)
 
-**The Bowery** (`v0.2.0`) is a distributed, backend-free Linux Endpoint Detection and Response (EDR) system built around a peer-to-peer **whispering protocol**, kernel-level **eBPF telemetry**, **split-key cryptographic honeytokens**, an **embedded local LLM**, a **native federated SQL engine**, and a **zero-knowledge DMZ diode (`bowery-dropbox`)** for untrusted edge hosts.
+Imagine it is 02:40 UTC on a Tuesday. On one of your production API servers, a worker process spawns `/bin/sh`, downloads a small ELF binary into `/var/tmp/.cache-sync`, runs it once, and deletes it from disk.
 
-Instead of streaming every process execution, socket connection, and file open into a centralized cloud data lake, each Bowery agent observes its host locally, records a bounded append-only history on disk, and **validates anomalies directly with role-similar neighbors** before raising or confirming findings.
+If you run a traditional centralized Endpoint Detection and Response (EDR) platform, every host in your fleet has been streaming gigabytes of process executions, socket connections, and file opens to a cloud vendor all month just to prepare for this moment. You pay to ship, index, and store millions of routine `cron` runs and compiler invocations so that a rules engine in someone else's data center can decide whether `/var/tmp/.cache-sync` is unusual. Worse, if the link to that cloud control plane goes down, your hosts lose their brain—and if that central control plane is ever breached, an attacker inherits a live map and remote-execution channel across your entire estate.
 
----
+On the other hand, if you run a standalone host sensor like `auditd` or a single-node eBPF monitor, you have the opposite problem: **isolation**. A single machine has no idea whether a strange binary or a sudden `/etc/sudoers` edit is happening only on *this* box (an intrusion) or across *every* web server in your cluster (a staggered deployment or unattended package upgrade). Drowned in false positives, operators eventually mute the noisy rules—and miss the real attack.
 
-## Core Design Principles
-
-1. **No Central Backend**: There is no cloud SaaS, no central ingestion cluster, and no single database whose compromise surrenders the entire estate. Every agent holds its own history and answers signed queries where the data lives. If your operator workstation is powered off, the fleet continues watching, whispering, rotating decoys, and enforcing policy autonomously.
-2. **Cryptographic Identity Over Network Location**: Every agent, bridge, dropbox broker, and human operator is an Ed25519 keypair identified permanently by its 64-character hex SHA-256 fingerprint (`SHA-256(verifying_key)`). Hostnames and IP addresses are routing hints, never trust anchors.
-3. **Neighborhood Corroboration ("Whisper, Don't Phone Home")**: Single hosts cannot answer the most important security questions alone:
-   - *Rarity across peers*: Has a quorum of role-similar hosts **never** seen this binary? (`whisper.qa`)
-   - *Cross-host attribution*: Did peer A actually initiate the TCP connection that peer B just accepted? (`net.inbound_connect`)
-   - *Fleet-normal suppression*: Do neighbors run the same program at another build (`Familiar`), or perform the same conffile/daemon file touch on a staggered timer (`Habitual`)? (`file.access`)
-   - *Mutual liveness & log witnessing*: Did a peer suddenly go dark while the rest of the fleet remained up (`peer.silent`), or did its local SQLite event log sequence number roll backward (`evade.event_log_rollback`)?
-4. **Strict Role Isolation Across Trust Zones**: High-exposure public-cloud nodes, DMZ bastions, and honeypots run in **Edge Diode mode (`[edge]`)** — binding zero UDP gossip or QUIC listener ports, holding zero mesh peer lists, and pushing forward-ratcheted, X25519-sealed batches outbound over `UDP/443` (`h3` ALPN) to a zero-knowledge **`bowery-dropbox`** broker. Internal **`[bridge]`** nodes pull, decrypt, mirror off-host to SQLite, and run one-way proxy whisper rounds on the edge node's behalf with **zero bytes flowing back**.
-5. **High-Signal Deception with Zero Secret Sprawl**: The **Honeytokens** subsystem (`bowery-honeytokens`) synthesizes deterministic decoy credentials (`AKIA…`, `sk-ant-api03-…`, `ghp_…`, `glpat-…`, `kubeconfig`, K8s `Secret` YAML, `.pgpass`, OpenSSH keys) from per-host `HMAC-SHA256` split-key seeds so root compromise on Host A reveals zero decoys on Host B. A single-pass **5-encoding Aho-Corasick DFA** screens and redacts `execve` `argv` across raw ASCII, all three Base64 byte-offset phase alignments, and uppercase/lowercase hex *before* any event touches disk, logs, or LLM prompts.
-6. **Honest Sensor Self-Attestation & Explicit Safety Floors**:
-   - A quiet host is never an alert; a **blind** sensor (`probe.sensor_blind` on missing eBPF objects, detached tracepoints, or kernel ring-buffer drops) always is.
-   - Peers without sufficient observation history (`min_baseline_binaries = 64`, `min_baseline_age = 72h`) **refuse** rather than guess.
-   - Active response (`[response] mode = "off"`) and policy (`deny-all`) never arm a host implicitly during an upgrade.
-   - Prevalence (`Familiar` / `Habitual`) and LLM verdicts (floored at 40% of deterministic pre-filter suspicion) can damp routine noise, **never** override package integrity tampering (`integrity.packaged_modified`), and **never** erase underlying telemetry.
+**The Bowery** explores a different point in the design space. Instead of every agent phoning home to a central server, **agents talk directly to their neighbors**.
 
 ---
 
-## Capability Summary at a Glance
+## The Core Idea: Whisper, Don't Phone Home
 
-| Layer | Subsystems & Crates | Key Capabilities |
-|---|---|---|
-| **Kernel Sensing** | `bowery-ebpf`, `bowery-ebpf-loader`, `bowery-events`, `bowery-eventlog` | 7 kernel probe slots (`exec`, `exit`, `connect`, `file`, `module`, `ptrace`, `fork`), runtime tracepoint offset verification, custom `/sys/kernel/btf/vmlinux` parser, 24-suffix in-kernel secret-read filter, per-CPU drop counters, 500k-row WAL SQLite event log |
-| **Analysis & Provenance** | `bowery-analysis`, `bowery-baseline` | Hyperbolic baseline rarity, live-reloading `dpkg` `.md5sums` + `.conffiles` provenance, service lineage (`nginx → sh`), `sudo` + `pkexec` privilege-transition tracking, recon bursts, C2 beacon & ransomware mass-write detectors, 73+ detections across 32 ATT&CK techniques |
-| **Honeytokens & DLP** | `bowery-honeytokens`, `bowery-agent::honeytokens` | Offline `OrgMasterSeed` → per-host `HostSeed`, 10 JSON-safe credential templates, 3 presets, `lsm/file_open` inode + `sys_enter_openat` basename tripwires, loopback HTTP `401` transcript-poisoning canary, 5-encoding DFA redaction, cross-host `honeytoken.fleet_replay`, `inotify` tamper self-healing |
-| **Mesh & Whisper** | `bowery-mesh`, `bowery-whisper`, `bowery-crypto`, `bowery-proto` | `chitchat` UDP/9901 discovery, mTLS-pinned QUIC UDP/9902 (`PeerConnections` pool, uni + bidi streams), recipient-bound Ed25519 envelopes, 128-nonce replay guard, 32-D Achlioptas role vectors, TOFU & signed `MembershipGrant` enrollment, permanent multi-hop revocation |
-| **Edge Diode & Relay** | `bowery-dropbox`, `bowery-agent::{edge,bridge}`, `bowery-crypto::{seal,ratchet}` | Outbound-only QUIC UDP/443 (`h3` ALPN), X25519 + HKDF-SHA256 + ChaCha20-Poly1305 `SealedBox`, forward-secure key ratchet, zero-knowledge RAM-only DMZ broker with per-sender rings, off-host `bowery_edge_events` SQLite mirror, proxy whisper Q&A, opt-in E2E-signed reverse SQL (`--via`) |
-| **Local AI & YARA** | `bowery-llm`, `bowery-yara` | Embedded `llama.cpp` GGUF analyzer (`Qwen3-0.6B-Q4_K_M`, `<think></think>` suppression, 2-pass peer-informed refinement), console SQL copilot (`Gemma-4-E2B-it`), multi-hop content-addressed YARA distribution (`libyara`, `MemoryDenyWriteExecute=yes` safe) |
-| **Response & Silencing** | `bowery-response`, `bowery-agent::silence_store` | `off` / `dry-run` / `enforce` modes, race-free `pidfd_open` + `starttime` + `(dev, ino)` `SIGKILL`, BPF-LSM `bprm_check_security` exec blocking, Ed25519 hash-chained `AuditEnvelope` v2, CRDT-convergent hash-pinned `AlertSilence` |
-| **Operator Surfaces** | `bowery-cli`, `bowery-sql`, `bowery-tables`, `bowery-console`, `bowery-web` | 30 SQL tables/views + 7 `bowery_file_*` functions, E2E-signed `--fanout`, 20 curated incident-response hunts, `ratatui` 8-pane TUI, loopback zero-CDN 9-pane browser console with live mesh & whisper graphs, operator-side `alerts.db` archive, `bowery notify` SMTP digests + fail-open VirusTotal screening |
+Historically, a *bowery* was a neighborhood—a block where people did not report every footstep to a distant headquarters, yet knew what normal looked like on their own street and immediately noticed when something did not belong.
+
+When a Bowery agent observes something suspicious on a Linux host—an unfamiliar executable, a sudden read of an SSH private key, or an inbound TCP connection from another server—it does not ship raw telemetry to a cloud lake. Instead:
+
+1. **It judges locally first.** Using kernel eBPF probes, a local SQLite baseline of everything the machine has ever run, and live package-manager provenance (`dpkg`), the agent scores the event in milliseconds. If the network is partitioned, local detection, deceptive honeytokens, and active containment still work at full strength.
+2. **It whispers to role-similar peers.** When an observation crosses a suspicion threshold, the agent picks a handful of peers with a similar software profile—web servers ask other web servers; database nodes ask other database nodes—over mutually pinned QUIC connections and asks a narrow question:
+   - *"Have you ever seen this binary?"* If four mature sibling servers answer *"never,"* the neighborhood confirms the anomaly. If they answer *"we run that same package at a slightly different build,"* the alert is damped as routine fleet behavior.
+   - *"Did you just open a TCP connection to my port 22?"* If the source server checks its own outbound log and answers *"no, I have no record of making that connection,"* you have just caught either a blinded sensor on a compromised peer or a spoofed source IP—a finding neither machine could ever discover alone.
+   - *"Does this daemon touch this configuration file on your host too?"* Even when systemd randomizes maintenance timers across days, peers check their history and reply *"not right now, but I do that twice a day,"* quieting `unattended-upgrades` noise automatically.
+3. **Only conclusions cross to the operator—and queries go where the data lives.** There is no central server to deploy, patch, scale, or lose to an attacker. An operator *is* an Ed25519 keypair. From your laptop or a jumpbox, you connect to any agent in the mesh using the `bowery` CLI, the `bowery-console` terminal UI, or the `bowery-web` browser workspace, and run standard SQL queries (`SELECT ...`) that fan out across the fleet and stream end-to-end signed rows back to you in real time.
 
 ---
 
-## How This Manual Is Organized
+## Seeing It in Action: Three Everyday Moments
 
-- **Part I — Architecture & Protocols** dissects the system end to end: workspace layout, concurrency & backpressure guarantees, cryptographic constructions, `chitchat` + QUIC mTLS transport, enrollment & revocation, whisper Q&A, cross-host corroboration, and the **Edge Diode & `bowery-dropbox` DMZ Relay**.
-- **Part II — Sensors, Detection, Deception & Response** covers the 7 eBPF sensor slots, runtime kernel layout verification, `events.db` tamper witnessing, baseline & provenance scoring, the 32-technique ATT&CK map, **Split-Key Honeytokens & 5-Encoding DLP**, local LLM triage, YARA fleet scanning, active response, and alert silencing.
-- **Part III — Installation, Deployment & Configuration** walks from `bowery doctor` and source/cross builds (including the architecture-neutral eBPF object and `.deb`/`.rpm` packaging) to systemd sandboxing, Tailscale mesh rollout, `tofu → grant` migration, and a complete key-by-key reference for `agent.toml`, `dropbox.toml`, `notify.toml`, `response-policy.toml`, and `peers.toml`.
-- **Part IV — Operator Surfaces & Fleet Queries** documents every `bowery` CLI subcommand, the 30 queryable SQL tables/views, all 20 curated hunts, `bowery-console` (TUI), `bowery-web` (Browser UI), and `bowery notify` + VirusTotal screening.
-- **Part V — Playbooks, Security Model & Reference** provides six end-to-end deployment and incident-response playbooks, a formal threat model across trust boundaries, diagnostic runbooks for common operational pitfalls, an extensive FAQ, and a glossary.
+Before diving into architecture, let's look at what operating The Bowery actually feels like day to day.
+
+### 1. Asking the Whole Fleet a Question with SQL
+
+Suppose an advisory drops naming a compromised binary hash or a suspicious cron persistence path. You don't log into a SaaS portal and hope last night's logs finished indexing. You ask the live hosts directly:
+
+```bash
+$ bowery exec sql --fanout \
+    --operator-key ~/.bowery/operator.key \
+    --agent-addr 100.64.0.10:9902 \
+    --agent-fp 25781c94907396bd... \
+    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --format table \
+    --sql "SELECT _agent_name, user, command, path FROM crontab WHERE command LIKE '%/tmp/%'"
+```
+
+```text
+_agent_name  user      command                           path
+-----------  --------  --------------------------------  ---------------------
+api-1        www-data  /var/tmp/.cache-sync --quiet      /var/spool/cron/crontabs/www-data
+```
+
+In under half a second, the agent you dialed (`100.64.0.10`) relayed your signed authorization across the mesh. Every peer verified *your* operator signature directly, inspected its live crontabs, and sealed its result chunks specifically for your public key.
+
+### 2. Catching a Rogue AI Agent or Intruder with Split-Key Honeytokens
+
+Modern servers and developer workstations face a threat that barely existed five years ago: autonomous AI coding agents and credential-harvesting scripts that comb the filesystem for `.env` files, AWS keys, and `kubeconfig` manifests. Behavioral rules struggle to tell a legitimate developer build apart from a prompt-injected coding assistant—so Bowery plants realistic, cryptographically generated tripwires:
+
+```toml
+# /etc/bowery/agent.toml
+[honeytokens]
+enabled            = true
+preset             = "server"             # Plants .00-deploy.env, kubeconfig, K8s Secret, .pgpass, SSH key
+lures_dir          = "/var/opt/runtime"   # Neutral FHS path — zero "bowery" or "honeytoken" giveaways
+response           = "poison-and-alert"
+canary_listen_addr = "127.0.0.1:15432"
+```
+
+Zero legitimate software has any business reading `/var/opt/runtime/.00-deploy.env`. The instant an intruder or rogue agent reads it—or even Base64-encodes it into `curl -d "$(cat .00-deploy.env | base64)"`—Bowery fires a `1.0` confidence alert, attributes the actor class (`ai_agent_harness`, `remote_ssh_session`, `container_workload`), scrubs the decoy secret out of command-line logs across five encodings so your own database never leaks it, and rotates the tripped file to a fresh epoch.
+
+### 3. Watching Untrusted Edge & Honeypot Hosts Across a One-Way Diode
+
+What about exposed public-cloud proxies or DMZ bastions that you *expect* to get rooted? You don't want those hosts inside your Tailscale network or participating in peer gossip where an attacker could enumerate internal IPs.
+
+Bowery's **Edge Diode** lets exposed `[edge]` agents push X25519-encrypted, forward-ratcheted telemetry batches outbound over `UDP/443` to a zero-knowledge DMZ dead-drop (`bowery-dropbox`). An internal `[bridge]` server dials out to that dropbox, pulls and decrypts the stream, mirrors the edge host's events into an off-host SQLite database (`bowery_edge_events`), and asks the internal mesh to corroborate suspicious binaries on the edge node's behalf—while sending **zero bytes back** to the untrusted machine. Even if an attacker wipes and powers off the DMZ host, its entire pre-compromise timeline remains queryable from inside your network.
+
+---
+
+## Six Engineering Rules That Shape Everything
+
+As you read through this manual, you will see six recurring principles behind every protocol, configuration knob, and SQL table:
+
+1. **Fail visible, never silent.** A calm dashboard produced by a dead sensor is worse than no security tool at all. If an agent's eBPF object is missing, if a kernel tracepoint fails to attach, or if a ring buffer drops events under load, the agent raises a high-severity `probe.sensor_blind` alert against *itself*. Quiet hosts never page you; blind hosts always do.
+2. **Shed load rather than stall the host.** Every queue, channel, SQL query, and YARA scan has a hard ceiling. Under an extreme fork bomb or I/O storm, background writers drop excess events and increment a queryable drop counter (`bowery_eventlog_status.dropped`) rather than blocking the production workload.
+3. **Never trust a process name (`comm`).** On Linux, any process can rename itself to `"dpkg"` or `"sshd"` with a single `prctl(PR_SET_NAME)` call. Every exemption in Bowery anchors on the resolved binary on disk (`/proc/<pid>/exe`) *plus* verified package-manager checksums—and fails closed when a process exits before it can be verified.
+4. **Abstain when you don't know enough.** A freshly installed server that booted ten minutes ago has barely run anything; if peers ask it *"have you seen `/usr/bin/rsync`?"*, a naive `"no"` would manufacture false alarms across the fleet. New agents watch and alert locally from second one, but politely refuse to vote in neighborhood quorums until their baseline matures (72 hours and 64 distinct binaries by default).
+5. **Prevalence may damp noise, never excuse tampering.** Knowing that four neighbors also run `/usr/bin/curl` damps rarity noise across architectures—but if local `dpkg` checksums prove *this* host's `/usr/bin/curl` was modified on disk, peer familiarity is forbidden from lowering the score.
+6. **Upgrades never arm a weapon behind your back.** Active enforcement (`[response] mode = "off"`) and policy (`deny-all`) require explicit opt-in, backed by a `"dry-run"` soak mode (`would_execute`) so you can watch what autonomous process-killing or BPF-LSM blocking *would* do on your real traffic before ever pulling the trigger.
+
+---
+
+## How to Read This Book
+
+Whether you are evaluating The Bowery for a three-node homelab over Tailscale or deploying it across segmented cloud VPCs, you don't need to read every chapter front to back on day one:
+
+- **Want a working fleet this afternoon?** Jump straight to **[Installation, Building & Fleet Rollout](deployment/installation.md)** in Part III, then browse **[Use Cases, Topologies & Incident Playbooks](playbooks/use-cases.md)** in Part V.
+- **Want to understand how the mesh, cryptography, and DMZ diode work under the hood?** Read **Part I — Architecture & Protocols**, culminating in **[Edge Diode & Zero-Knowledge DMZ Relay](architecture/edge-diode.md)**.
+- **Want to tune detections, deploy Honeytokens, or wire up Qwen3 / YARA / Active Response?** Dive into **Part II — Sensors, Detection, Deception & Response**, especially **[Honeytokens & Multi-Encoding DLP Tripwires](detection/honeytokens.md)**.
+- **Investigating an alert right now?** Head to **Part IV — Operator Surfaces & Fleet Queries** for the **`bowery` CLI**, all **30 SQL tables and 20 curated hunts**, and the **TUI / Browser consoles**, or check **[Troubleshooting & Diagnostic Runbooks](reference/troubleshooting.md)**.

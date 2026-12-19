@@ -1,150 +1,178 @@
-# Gossip Mesh, QUIC Transport & Enrollment
+# Chapter 3: Gossip Mesh, QUIC Transport & Enrollment
 
-A Bowery fleet separates **peer discovery** from **authenticated communication** across two distinct UDP ports, pins peer certificates by cryptographic fingerprint rather than DNS/CA hierarchy, multiplexes RPCs over a persistent QUIC connection pool, and supports zero-downtime migration from Trust-On-First-Use (`tofu`) to offline operator-signed membership grants (`grant`) with live multi-hop revocation.
+How do fifty servers find each other across a cloud VPC or a Tailscale network without a central registry—and once they find each other, how do you stop a rogue laptop on the same subnet from joining the conversation?
+
+Early peer-to-peer designs usually fall into one of two traps. Either they share a single cluster-wide secret password in `/etc/agent.conf` (meaning the day one host is compromised, the attacker owns the cluster password for every host), or they rely on multicast discovery that doesn't work across AWS VPCs and overlay networks.
+
+The Bowery avoids both traps by splitting the network into **two separate channels**—an unauthenticated discovery rumor mill and a strictly pinned QUIC mTLS transport—and by treating **admission** as a bearer ticket signed offline by your operator key.
 
 ---
 
-## 1. Two-Channel Mesh Architecture
+## 1. Two Channels: Why Discovery and Trust Are Separated
 
-| Channel | Default Bind | Protocol | Authentication | What Rides Over It |
-|---|---|---|---|---|
-| **Gossip (Discovery)** | `UDP 9901` (`[mesh] listen_addr`) | `chitchat` (Scuttlebutt / SWIM failure detection) | **Unauthenticated** (cluster-filtered only) | Node existence, `whisper_addr`, `version`, `platform`, `verifying_key`, 32-D `role_vec`, `bloom_advert`, `membership_grant`, signed `log_report` |
-| **Whisper (Transport)** | `UDP 9902` (`[whisper] bind_addr`) | QUIC (`quinn` + `rustls` TLS 1.3 mTLS) | **Mutual Ed25519 SPKI pinning + signed recipient-bound envelopes** | Heartbeats, Whisper Q&A, Corroboration rounds, Operator `Subscribe`, SQL `--fanout`, YARA pushes, Silences, Revocations |
+Every standard mesh agent binds two UDP sockets:
 
-### 1.1 Why Gossip Is Unauthenticated — And Why Nothing Trusts It Directly
+```text
+  Peer A (web-1)                                                    Peer B (web-2)
+┌────────────────────────┐                                        ┌────────────────────────┐
+│ UDP 9901: Gossip       │ ◄─── Unauthenticated chitchat ───────► │ UDP 9901: Gossip       │
+│ ("Who exists & where?")│      (addresses, role vectors, grants) │                        │
+│                        │                                        │                        │
+│ UDP 9902: Whisper      │ ◄═══ Pinned QUIC TLS 1.3 + Ed25519 ══► │ UDP 9902: Whisper      │
+│ ("Every real message") │      (Q&A, SQL fan-out, alerts, YARA)  │                        │
+└────────────────────────┘                                        └────────────────────────┘
+```
 
-`chitchat` (`crates/bowery-mesh/src/lib.rs`) exchanges compact key-value deltas every `500ms` (`marked_for_deletion_grace_period = 1m`) over UDP. Keeping discovery unauthenticated means bootstrapping requires zero pre-shared symmetric cluster secrets that every compromised host could leak.
+### Channel 1: Gossip (`UDP/9901`, `chitchat`)
 
-Instead, every piece of gossiped state is treated strictly as an **untrusted hint** until cryptographically verified:
-1. **`build_peer_infos` Identity Cross-Check**: Before a gossip peer is exposed to the agent, `bowery-mesh` decodes its `"verifying_key"` KV entry, computes `SHA-256(vk)`, and rejects the entry unless it equals the 64-hex `ChitchatId.node_id`.
-2. **Enrollment Gate**: Gossip discovery alone cannot send or receive a single Whisper message; the peer must pass `EnrollmentContext::admits` to enter `KnownNeighbors` (`PinnedCertVerifier`).
-3. **Self-Signed KV Artifacts**: `membership_grant` carries an operator Ed25519 signature; `log_report` carries the peer's own Ed25519 signature over `bowery/mesh/log-report/v1`; and `bloom_advert` automatically stands down whenever quorum confirmation (`whisper.qa.quorum > 0`) is enabled so forged gossip adverts cannot bias alert confirmations.
+Over port `9901`, agents run [chitchat](https://github.com/quickwit-oss/chitchat)—a Scuttlebutt/SWIM gossip protocol that exchanges tiny key-value deltas every `500ms`. You give a new node one or two `seeds` (any existing peer's `host:9901`), and within seconds it learns about the rest of the cluster.
 
-### 1.2 Wildcard Binding vs. Routable `advertise_addr`
+Here is the crucial security rule: **nothing in The Bowery trusts gossip**. Gossip is plain UDP. Anyone who can send packets to port `9901` can announce a hostname or an IP address—and that buys them zero authority. Every gossiped field is treated strictly as an untrusted hint until verified cryptographically:
+- Before `bowery-mesh` even surfaces a discovered node internally, it hashes the node's advertised `verifying_key` with SHA-256 and drops the record unless it matches the 64-hex node ID.
+- Self-authenticating items published into gossip—like an agent's `membership_grant` (signed by an operator) or `log_report` (signed by the peer's own Ed25519 key to prove its `events.db` hasn't rolled back)—carry their own Ed25519 signatures.
+- No actual question, answer, alert, or SQL query ever travels over port `9901`.
 
-On overlay networks (such as Tailscale `100.64.0.0/10` or WireGuard) where virtual interfaces may come up *after* `network-online.target`, binding a specific `100.x.y.z` IP at boot can fail with `EADDRNOTAVAIL`. Always bind `0.0.0.0` and advertise the routable overlay IP:
+### Channel 2: Whisper (`UDP/9902`, QUIC mTLS)
+
+Every real message travels over port `9902` using QUIC (`quinn` + `rustls` TLS 1.3). At startup, each agent generates a self-signed X.509 certificate wrapping its Ed25519 `Identity`. When `web-1` dials `web-2`, **both** sides run `PinnedCertVerifier` during the TLS 1.3 handshake:
+1. Extract the peer's raw 32-byte Ed25519 public key from the certificate's SubjectPublicKeyInfo (SPKI).
+2. Hash it to a 64-hex `Fingerprint`.
+3. Check whether that fingerprint is either a **pinned mesh neighbor** (`KnownNeighbors`) or a **configured human operator** (`[operators] pubkeys_b64`).
+
+If the key isn't pinned, the TLS handshake aborts before a single application byte is read.
+
+> **Tip — Always Bind the Wildcard, Advertise the Overlay IP:**
+> On Tailscale (`100.64.0.0/10`) or WireGuard, the virtual network interface often comes up a second or two *after* systemd reaches `network-online.target`. If you set `listen_addr = "100.64.0.12:9901"`, `bowery-agent` can fail at boot with `EADDRNOTAVAIL`. Instead, bind `0.0.0.0` so startup always succeeds, and set `advertise_addr` so peers know which routable IP to dial:
+>
+> ```toml
+> [mesh]
+> listen_addr    = "0.0.0.0:9901"
+> advertise_addr = "100.64.0.12:9901"
+> cluster_id     = "prod-eu"
+> seeds          = ["100.64.0.10:9901", "100.64.0.11:9901"]
+>
+> [whisper]
+> bind_addr      = "0.0.0.0:9902"
+> advertise_addr = "100.64.0.12:9902"
+> ```
+
+---
+
+## 2. Inside the QUIC Connection Pool: Uni vs. Bidi Streams
+
+Opening a brand-new TLS handshake every time an agent wants to send a 30-second heartbeat or ask a neighbor about a binary wastes latency and file descriptors. Instead, `PeerConnections` (`crates/bowery-whisper/src/pool.rs`) maintains **one persistent, pooled QUIC connection per peer fingerprint**, evicting closed sockets automatically when peers reboot.
+
+Even better, Bowery attaches its inbound request handler to **outbound-initiated connections** too. If Node A sits behind a stateful firewall and dials Node B, Node B can send Whisper questions right back down that existing QUIC connection without opening a new UDP socket.
+
+To keep concurrent requests from stepping on each other on a shared pooled connection, Bowery splits traffic cleanly across QUIC's two native stream types:
+- **Unidirectional streams (`open_uni` / `accept_uni`)** carry one-way `Heartbeat` sweeps, operator `Subscribe` alert drains, and multi-chunk `OperatorCommand`s (SQL queries, YARA pushes, revocations, silences).
+- **Bidirectional streams (`open_bi` / `accept_bi`)** carry fast request/response rounds—**Whisper Q&A** (`Question` ↔ `Answer`) and **Cross-Host Corroboration** (`CorroborationQuery` ↔ `CorroborationAnswer`)—where the responder writes its answer directly onto the return half of the caller's stream.
+
+---
+
+## 3. Finding Your Own Kind: Achlioptas Role Vectors
+
+Suppose you run a 40-node cluster: ten Nginx frontends, twenty Go application servers, five PostgreSQL databases, and five CI build runners. When a PostgreSQL primary runs an unfamiliar binary, asking a CI build runner *"have you seen this?"* is noisy—build boxes execute thousands of transient tools every day that have no business running on a database.
+
+Nobody wants to maintain manual `role = "database"` tags in configuration management, because tags drift the week someone repurposes a server. Instead, every Bowery agent **learns its own software shape automatically**:
+
+1. Every `60s` (`[role] publish_interval`), the agent summarizes its binary baseline across eight directory buckets (`/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/opt`, `/home`, `/tmp`, `/var`, and `other`), weighted by execution volume.
+2. Using **Achlioptas sparse random projection**—a classic dimensionality-projection technique using a deterministic `32 × 8` matrix of `{-√3, 0, +√3}` seeded identically across every Bowery binary—it projects that profile into a compact 32-float **`RoleVector`** (136 bytes base64) and publishes it in gossip (`role_vec`).
+3. When an agent needs neighborhood opinions, it ranks its pinned peers by **cosine similarity** (`dot(my_vec, peer_vec)`) and whispers to the top `fanout` (default `5`) closest matches. PostgreSQL nodes naturally gravitate toward other PostgreSQL nodes without a single line of configuration.
+
+---
+
+## 4. Enrollment: Moving From `tofu` to Signed `grant` Tickets
+
+How does a discovered gossip peer earn a permanent spot in `/var/lib/bowery/known_neighbors.json`? Controlled by `[known_neighbors] enrollment`, Bowery gives you two modes—one for quick lab bring-up, and one for real production security.
+
+### Mode 1: `tofu` (Trust-On-First-Use)
+
+Out of the box, `enrollment` defaults to `"tofu"` with `bootstrap_window = "2h"`. For two hours after an agent pins its very first neighbor (persisted to disk so restarting the service does *not* reopen the window!), it auto-pins up to `1,024` peers seen gossiping in the same `cluster_id`.
+
+`tofu` is convenient when standing up three VMs on a private network—and dangerous if left on in shared networks, because during those first two hours, *"can reach UDP port 9901"* is your entire admission control.
+
+### Mode 2: `grant` (Offline Operator-Signed Bearer Tickets)
+
+In production, you want cryptographic proof that *you* authorized a machine to join the fleet. You mint a **`MembershipGrant`** on your workstation using `bowery trust grant`—a purely offline signing command that needs zero network access:
+
+```bash
+# 1. Read the new server's fingerprint:
+$ ssh root@db-2 'bowery key fingerprint /var/lib/bowery/identity.key'
+4290a9c29f8e36c7a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718
+
+# 2. Sign a 1-year MeshPeer ticket on your laptop:
+$ bowery trust grant \
+    --operator-key ~/.bowery/operator.key \
+    --agent-fp 4290a9c29f8e36c7a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718 \
+    --cluster-id prod-eu \
+    --role mesh \
+    --valid-for 365d \
+    --out /tmp/db-2.grant.b64
+
+# 3. Copy the public ticket onto db-2:
+$ scp /tmp/db-2.grant.b64 root@db-2:/var/lib/bowery/grant.b64
+```
+
+Point `db-2`'s `/etc/bowery/agent.toml` at that file:
 
 ```toml
-[mesh]
-listen_addr    = "0.0.0.0:9901"
-advertise_addr = "100.64.0.12:9901"
-cluster_id     = "prod-eu"
-seeds          = ["100.64.0.10:9901", "100.64.0.11:9901"]
-
-[whisper]
-bind_addr      = "0.0.0.0:9902"
-advertise_addr = "100.64.0.12:9902"
+[known_neighbors]
+enrollment = "grant"
+grant_path = "/var/lib/bowery/grant.b64"
 ```
 
----
+Notice what happens next: **trust distributes itself**. You do *not* have to edit configs or run commands on your existing 49 servers! `db-2` publishes `grant.b64` into gossip; every existing server verifies your operator signature against its `[operators] pubkeys_b64`, confirms the ticket names `db-2`'s exact fingerprint and `cluster_id = "prod-eu"`, and pins `db-2` automatically—even if their 2-hour TOFU bootstrap window closed a year ago.
 
-## 2. QUIC mTLS, SPKI Pinning & Connection Pooling
+And what if an attacker sniffs `grant.b64` off unauthenticated UDP gossip? It buys them nothing: the grant is cryptographically bound to `db-2`'s Ed25519 public key (`IdentityMismatch` for any other key). Equally important, grants signed with `--role edge` (for untrusted DMZ diode hosts) use a distinct `v2` signature domain and are **unconditionally rejected by internal mesh peers** under both `grant` and `tofu` policies (`RoleMismatch`).
 
-### 2.1 Self-Signed Ed25519 Certificates (`bowery-whisper/src/tls.rs`)
-
-Bowery maintains **no TLS Certificate Authority** (which would create a single catastrophic root of trust and complicated certificate renewal outages). At startup, each process generates an ephemeral X.509v3 leaf certificate (`rcgen` + `ring`) wrapping its Ed25519 `Identity` (`OID 1.3.101.112`, `CN=bowery`, SAN `bowery.local`).
-
-During TLS 1.3 mutual authentication, `PinnedCertVerifier<R>`:
-1. Parses the peer's SubjectPublicKeyInfo (SPKI) and extracts the raw 32-byte Ed25519 public key.
-2. Computes `fp = Fingerprint::from_verifying_key(&vk)`.
-3. When dialing a specific peer (`expected = Some(target_fp)`), immediately aborts the handshake if `fp != target_fp`.
-4. Queries the local `FingerprintResolver` — on agents, a `CompositeResolver` uniting `KnownNeighbors` (pinned mesh peers) and `StaticResolver` (`[operators] pubkeys_b64`). Unknown keys fail TLS handshake before a single application stream can open.
-
-For `[edge]` nodes dialing `bowery-dropbox`, the leaf certificate additionally embeds the operator-signed `MembershipGrant` inside non-critical X.509 extension `OID 1.3.6.1.4.1.59999.1.1` so `DropboxClientCertVerifier` validates role authorization during the TLS handshake itself.
-
-### 2.2 Transport Profiles & Hardening (`transport.rs`)
-
-All QUIC connections enforce:
-- `MAX_FRAME_BYTES = 64 KiB` per framed envelope (`u32` big-endian length prefix).
-- `QUIC_IDLE_TIMEOUT = 30s` (anti-slowloris) and `QUIC_KEEPALIVE_INTERVAL = 10s`.
-- Clean stream flush (`send.finish()` followed by `send.stopped().await`) so dropping a connection handle never truncates trailing stream bytes.
-
-Three `TransportOptions` profiles tailor QUIC stream credits to the node's trust role:
-
-| Profile | ALPN | Uni Stream Credit | Bidi Stream Credit | Listener Mode |
-|---|---|---|---|---|
-| **Internal Mesh (`default`)** | `["bowery/1"]` | `8` | `8` | Full client + server (`0.0.0.0:9902`) |
-| **DMZ Broker (`dropbox_server`)** | `["h3", "bowery/1"]` | `8` | `0` | Server (`0.0.0.0:443`), zero bidi streams |
-| **Untrusted Edge (`edge_client`)** | `["h3", "bowery/1"]` | `0` (`2` if `allow_reverse_sql = true`) | `0` | `bind_client_only` (`ServerConfig = None`, drops all inbound QUIC Initial UDP packets) |
-
-### 2.3 Persistent `PeerConnections` Pool & Disjoint Stream Multiplexing (`pool.rs`)
-
-Early versions opened a fresh QUIC connection per heartbeat or whisper round. Phase 10 introduced `PeerConnections`, caching one persistent `BoweryConnection` per peer `Fingerprint`:
-
-- **Three-Tier Eviction**: Connections are evicted lazily (`conn.is_closed()` on `get_or_dial`), reactively (a background watcher awaiting `conn.closed()` keyed by `stable_id()`), and explicitly (`pool.invalidate(&fp)` on RPC timeout or error).
-- **Symmetric Inbound Handling on Outbound Sockets**: `PeerConnections::with_handler` attaches the agent's connection handler (`operator::handle_connection`) to every outbound-dialed socket, allowing peers behind stateful NATs or firewalls to receive reverse streams over connections they initiated.
-- **Disjoint Stream Loops (Zero Accept Races)**: `handle_connection` spawns two independent loops over orthogonal QUIC stream types so a concurrent outbound `ask()` never races an inbound stream listener on the same pooled connection:
-  1. **Unidirectional Streams (`open_uni` / `accept_uni`)**: Carry one-way `Heartbeat` sweeps (`30s`), operator `Subscribe` requests (answered by `48 KiB`-chunked `Alerts` streams), and `OperatorCommand`s (`Sql`, `YaraPush`, `RevokePush`, `SilencePush` answered by chunked `OperatorResult`s).
-  2. **Bidirectional Streams (`open_bi` / `accept_bi`)**: Carry request/response **Whisper Q&A** (`Question` ↔ `Answer`) and **Cross-Host Corroboration** (`CorroborationQuery` ↔ `CorroborationAnswer`), where the responder writes its reply directly on the send-half of the caller's bidirectional stream.
+> **Warning — Upgrading a Live Fleet From `tofu` to `grant` Without Partitioning It:**
+> Never flip `enrollment = "grant"` first and hand out `grant.b64` files second—any node without a grant will immediately be ignored by upgraded peers! Always distribute `grant_path` to every node first while leaving `enrollment = "tofu"`, then run one fleet-wide check:
+>
+> ```bash
+> $ bowery exec sql --fanout ... --format table \
+>     --sql "SELECT _agent_name, substr(fingerprint_hex,1,12) AS peer, pinned, grant_state FROM bowery_mesh_peers"
+> ```
+>
+> ```text
+> _agent_name  peer          pinned  grant_state
+> -----------  ------------  ------  -----------
+> web-1        4290a9c29f8e  1       valid
+> web-1        9e511c8a3b3c  1       valid
+> db-1         25781c949073  1       valid
+> ```
+>
+> Once every row reads `valid`, flip `enrollment = "grant"` safely across the cluster.
 
 ---
 
-## 3. Achlioptas Role Vectors (`bowery-analysis/src/role.rs`)
+## 5. Ejecting a Compromised Host: Live Multi-Hop Revocation
 
-In a heterogeneous fleet (web frontends, PostgreSQL primaries, CI runners, Raspberry Pi sensors), asking a CI runner whether `/usr/bin/clang` is rare tells a PostgreSQL database nothing useful. Agents automatically discover role-similar neighbors without manual tagging:
+Grants self-distribute because a new server *wants* to show its ticket. **Revocation is the exact opposite**: a compromised server has every incentive to hide the fact that you just evicted it.
 
-1. **8-Dimensional Path-Prefix Feature Vector (`RoleFeatures`)**: Every `60s` (`[role] publish_interval`), the agent buckets its baseline binary distribution across 7 directory prefixes (`/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/opt`, `/home`, `/tmp`, `/var`) plus `other`, L2-normalizes the histogram, and incorporates `ln(1 + total_exec_count)`.
-2. **Achlioptas Sparse Random Projection (`RoleVector`)**: Projects the 8-D vector into 32 dimensions (`128` raw bytes) using Achlioptas' (2003) `32 × 8` ternary matrix `R ∈ {-√3, 0, +√3}` with probabilities `{1/6, 2/3, 1/6}`, deterministically generated from SplitMix64 seeded with `ROLE_PROJECTION_SEED = 0xB05E_0000_0001_0001`, then L2-normalizes the result.
-3. **Cosine Similarity Ranking**: Published via chitchat KV `"role_vec"`. When whispering, `peer_select` ranks pinned peers by dot product `cos(θ) ∈ [-1.0, 1.0]`, drops any below `[whisper.qa] min_similarity` (default `0.0`), and selects the top `fanout` (default `5`).
-
----
-
-## 4. Mesh Enrollment (`tofu` vs. `grant`) & Role Isolation
-
-Admission into an agent's `KnownNeighbors` pin store (`/var/lib/bowery/known_neighbors.json`, mode `0600`, capped at `max_pinned_peers = 1024`) is governed by `[known_neighbors] enrollment`:
-
-### 4.1 `tofu` (Bootstrap Convenience)
-
-- Auto-pins peers discovered over gossip during `bootstrap_window` (default `2h` from the first peer pin; `bootstrap_until` is persisted to disk so service restarts never reopen a closed window).
-- Because gossip UDP (`9901`) is unauthenticated, `tofu` means *"any host able to send UDP packets to port 9901 during the first 2 hours"* can earn a pin. Use `tofu` only in isolated labs or initial bring-up, then lock the cluster to `grant`.
-
-### 4.2 `grant` (Cryptographic Operator Admission)
-
-An operator mints a per-agent `MembershipGrant` offline using `bowery trust grant`:
+When a machine is breached or retired, you burn its identity permanently with `bowery trust revoke`. You can generate the revocation file offline, or dial *any* healthy neighbor (`--agent-addr`) with `--fanout` to flood the eviction across the mesh in real time:
 
 ```bash
-bowery trust grant \
-  --operator-key ~/.bowery/operator.key \
-  --agent-fp <64-hex-agent-fp> \
-  --cluster-id prod-eu \
-  --role mesh \
-  --valid-for 365d \
-  --out /tmp/agent-grant.b64
+$ bowery trust revoke \
+    --operator-key ~/.bowery/operator.key \
+    --agent-fp 9e511c8a3b3c2f00... \
+    --cluster-id prod-eu \
+    --reason "compromised web-2 during incident-042" \
+    --agent-addr 100.64.0.10:9902 \
+    --relay-fp 25781c94907396bd... \
+    --relay-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --fanout --ttl 4
 ```
 
-- **Identity & Cluster Binding**: `MembershipGrant` signs `(agent_fp, cluster_id, issued_unix_ms, expires_unix_ms, operator_fp, role)`. Because `grant.agent_fp` must equal the presenting peer's own Ed25519 fingerprint (`IdentityMismatch`), harvesting a peer's base64 grant from plaintext gossip UDP gives an attacker **zero** ability to reuse it for another keypair.
-- **Cryptographic Role Isolation (`MeshPeer` vs. `EdgeIngress`)**:
-  - `--role mesh` (`GrantRole::MeshPeer = 0`) signs under `bowery/mesh/membership-grant/v1`.
-  - `--role edge` (`GrantRole::EdgeIngress = 1`) signs under `bowery/mesh/membership-grant/v2` including the 4-byte role integer.
-  - **Cross-Role Bar**: `EnrollmentContext::admits` *always* inspects a presented grant even when `enrollment = "tofu"`. A peer presenting an `EdgeIngress` grant is **unconditionally refused admission to the internal mesh** (`GrantError::RoleMismatch`) under both `grant` and `tofu` policies, and `bowery-dropbox` conversely rejects `MeshPeer` grants on edge ingress connections.
-- **Zero-Downtime Migration & Late Node Additions**: Even on a `tofu` node whose 2-hour `bootstrap_window` closed months ago, presenting a valid `MeshPeer` grant immediately pins via `pin_authorized` (bypassing `bootstrap_window`). To migrate an active fleet from `tofu` to `grant` without partitioning:
-  1. Mint and deploy `grant_path` to every node first while keeping `enrollment = "tofu"`.
-  2. Verify fleet readiness with one fan-out query:
-     ```sql
-     SELECT _agent_name, fingerprint_hex, pinned, grant_state FROM bowery_mesh_peers
-     ```
-  3. Once every row reports `grant_state = 'valid'`, flip `enrollment = "grant"` across the fleet.
+Here is what happens across the fleet within milliseconds:
+1. **Self-Authenticating Flood**: Each hop verifies *your* operator Ed25519 signature on the `Revocation` directly (a compromised relay can drop a revocation, **never** forge one to DoS healthy servers). Each agent forwards the push to its neighbors only if the revocation was new to it, so cyclic graphs converge instantly instead of echoing forever.
+2. **Immediate Eviction & Disk Persistence**: Every peer deletes `9e511c8a3b3c2f00...` from `KnownNeighbors` in memory right away—severing future QUIC handshakes—and appends the signed record to `/var/lib/bowery/revocations.b64` (`0600`). On every reboot, that file's signatures are re-verified against `[operators]`.
+3. **Instant DMZ Dropbox Kill (`BRVK`)**: If you push a revocation for an `[edge]` host to `bowery-dropbox`, the broker tears down the victim's active QUIC socket on the spot with application close code `0x4252_564B` (`"BRVK"`), blocks TLS reconnects, and internal `[bridge]` nodes discard any unread batches from that sender still sitting in the dropbox ring.
+4. **No "Un-Revoke" by Design**: Revocation is permanent. If you wipe and rebuild `web-2`, it generates a fresh `identity.key` and gets a fresh grant—eliminating any protocol path an attacker could abuse to make the fleet "forget" a burned key.
 
----
-
-## 5. Permanent Live Revocation (`bowery trust revoke`)
-
-When a host is compromised or decommissioned, its Ed25519 identity must be permanently burned across every mesh peer, bridge, and DMZ dropbox:
+Always verify convergence rather than assuming it:
 
 ```bash
-bowery trust revoke \
-  --operator-key ~/.bowery/operator.key \
-  --agent-fp <compromised-64-hex> \
-  --cluster-id prod-eu \
-  --reason "compromised web bastion 2026-12-18" \
-  --agent-addr 100.64.0.10:9902 \
-  --relay-fp <relay-64-hex> \
-  --relay-pubkey-b64 <relay-b64> \
-  --fanout --ttl 4
+$ bowery exec sql --fanout ... --format table \
+    --sql "SELECT _agent_name, substr(fingerprint_hex,1,16) AS revoked_fp, reason FROM bowery_revocations"
 ```
-
-1. **Permanent & Self-Authenticating**: Signed under `bowery/mesh/revocation/v1`. There is deliberately **no expiry and no un-revoke** — re-admitting a wiped host requires generating a fresh `identity.key`.
-2. **Tamper-Resistant Persistence (`RevocationStore`)**: Stored one base64 record per line in `/var/lib/bowery/revocations.b64` (`0600`). Every line is **re-verified against `[operators] pubkeys_b64` on load**, so local file corruption cannot forge revocations against healthy peers.
-3. **Convergent Multi-Hop Flood**: Each receiving agent verifies the operator signature directly, persists the revocation, immediately evicts the victim from `KnownNeighbors` (`unpin`), and forwards the push with `ttl - 1` (clamped to `MAX_REVOKE_TTL = 8`) **only if `is_new == true`**, guaranteeing rapid convergence on cyclic graphs.
-4. **Immediate Edge Diode Severance**: Pushing the same revocation to `bowery-dropbox` (`--agent-addr <dropbox>:443`) evicts the victim from `active_edges`, terminates its live QUIC connection immediately with application error code `0x4252_564B` (`"BRVK"` / `"revoked"`), blocks reconnects in TLS handshake, and causes `[bridge]` nodes to discard any pre-buffered batches from that sender still sitting in dropbox rings.
-5. **Fleet Auditability**: Confirm delivery across every host via `SELECT _agent_name, fingerprint_hex, reason FROM bowery_revocations` (`--fanout`).

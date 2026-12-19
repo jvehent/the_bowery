@@ -1,133 +1,136 @@
-# System Architecture & Workspace Map
+# Chapter 1: System Architecture & Workspace Map
 
-The Bowery is structured as a multi-crate Rust workspace (Edition 2024, MSRV `1.95`, `#![deny(unsafe_code)]` workspace-wide) accompanied by an isolated kernel eBPF workspace (`crates/bowery-ebpf`, targeting `bpfel-unknown-none`) and a libFuzzer harness workspace (`fuzz/`).
+To understand how The Bowery works, follow the life of a single process execution on a monitored Linux server—from the microsecond a user types a command in a shell to the moment a corroborated alert lands on an operator's screen.
+
+Along the way, you will see why the codebase is split into twenty-two focused Rust crates, how data flows between kernel space and user space without ever stalling the host, and how three deployment roles—**Mesh Peer**, **Edge Diode Node**, and **Internal Bridge**—let you adapt the exact same `bowery-agent` binary to wildly different trust zones.
 
 ---
 
-## 1. High-Level System Data Flow
+## 1. Anatomy of an Event: From `execve` to Verdict
 
-Every monitored Linux node runs `bowery-agent`. Standard internal fleet nodes participate in a peer-to-peer mesh; untrusted public-facing nodes run in outbound-only **Edge Diode** mode through a zero-knowledge **`bowery-dropbox`** DMZ broker. There is no central server.
+Suppose an intruder gains command execution inside a web container and runs `/var/tmp/dropper --connect 198.51.100.42`. Seven distinct stages fire inside `bowery-agent` within milliseconds:
 
 ```text
                         ┌──────────────────────────────────────────────────────┐
-                        │               LINUX KERNEL (eBPF + KRSI)             │
-                        │  7 Sensor Slots: exec · exit · connect · file        │
-                        │                  module · ptrace · fork              │
-                        │  Optional LSM:   lsm/file_open · bprm_check_security │
+                        │               1. LINUX KERNEL (eBPF)                 │
+                        │  7 Sensor Probes: exec · exit · connect · file       │
+                        │                   module · ptrace · fork             │
+                        │  Optional KRSI:   lsm/file_open · bprm_check_security│
                         └──────────────────────────┬───────────────────────────┘
-                                                   │ Per-probe RingBuf + Per-CPU DROPS
+                                                   │ Per-probe RingBuf
                                                    ▼
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │                                   bowery-agent (Userspace Daemon)                                │
 │                                                                                                  │
-│  ┌─────────────────────┐    ┌─────────────────────────┐    ┌──────────────────────────────────┐  │
-│  │  /proc Enrichment   │───►│ 5-Encoding Honeytoken   │───►│   EventLog Writer (events.db)    │  │
-│  │  exe, sha256, stat, │    │ Aho-Corasick DFA Scrub  │    │   Bounded WAL SQLite (500k/7d)   │  │
-│  │  cwd, ancestry, tcp │    │ <REDACTED:honeytoken:…> │    │   + Gossiped LogWitness seq      │  │
-│  └─────────────────────┘    └────────────┬────────────┘    └──────────────────────────────────┘  │
-│                                          │                                                       │
-│                                          ▼                                                       │
+│  ┌──────────────────────┐    ┌─────────────────────────┐    ┌─────────────────────────────────┐  │
+│  │ 2. /proc Enrichment  │───►│ 3. 5-Encoding DLP Scrub │───►│ 4. EventLog Writer (events.db)  │  │
+│  │ exe, sha256, uid,    │    │ Aho-Corasick DFA hides  │    │ Append-only WAL SQLite history  │  │
+│  │ ancestry, open TCP   │    │ any honeytoken in argv  │    │ (7 days / 500k rows, zero-copy) │  │
+│  └──────────────────────┘    └────────────┬────────────┘    └─────────────────────────────────┘  │
+│                                           │                                                      │
+│                                           ▼                                                      │
 │  ┌────────────────────────────────────────────────────────────────────────────────────────────┐  │
-│  │                       Deterministic Analysis & Provenance Pipeline                         │  │
-│  │  • Hyperbolic Rarity (baseline.db)      • Live-reloading dpkg .md5sums / .conffiles        │  │
-│  │  • Service Lineage (nginx -> sh)        • Privilege Escalation (sudo fork + pkexec re-exec)│  │
-│  │  • 19 File-Write & 19 Cred-Read Rules   • Recon Bursts · Beacons · Mass-Write · Kmod       │  │
-│  │  • Honeytoken Tripwires & Self-Heal     • Repeat Folding (counted, never silently dropped) │  │
+│  │                        5. Deterministic Local Analysis Pipeline                            │  │
+│  │  • Baseline Rarity (seen_count = 0 -> 1.0)    • Package Provenance (/var/lib/dpkg/info)    │  │
+│  │  • Service Lineage (nginx -> sh)              • Privilege Transitions (sudo / pkexec)      │  │
+│  │  • File-Write & Credential-Read Rules         • Honeytoken Tripwires · Beacons · Recon     │  │
 │  └───────────────────┬───────────────────────────────────────────────┬────────────────────────┘  │
-│                      │ suspicion >= threshold                        │                           │
+│                      │ suspicion >= 0.6                              │ suspicion >= 0.7          │
 │                      ▼                                               ▼                           │
 │  ┌───────────────────────────────────────┐       ┌────────────────────────────────────────────┐  │
-│  │    Whisper & Corroboration Engine     │       │   Embedded LLM Analyzer (Qwen3-0.6B GGUF)  │  │
-│  │  • Prevalence Q&A (quorum / familiar) │──────►│  • Dedicated OS worker thread, cap=32      │  │
-│  │  • net.inbound_connect (2s SETTLE)    │       │  • Pre-closed <think></think> suppression  │  │
-│  │  • file.access (Habitual recognition) │       │  • 40% damping floor & 2-pass peer context │  │
+│  │    6. Neighborhood Whisper Round      │       │   7. Local LLM Triage (Optional, Qwen3)    │  │
+│  │  Asks up to 5 role-similar peers:     │──────►│  Dedicated background thread turns rule +  │  │
+│  │  "Have you ever seen this binary?"    │       │  peer tally into a plain-English reading   │  │
 │  └───────────────────┬───────────────────┘       └───────────────────┬────────────────────────┘  │
-│                      │                                               │                           │
 │                      └───────────────────────┬───────────────────────┘                           │
 │                                              ▼                                                   │
 │  ┌────────────────────────────────────────────────────────────────────────────────────────────┐  │
-│  │                AlertInbox (72h TTL Ring + SilenceStore) & ResponseEngine                   │  │
-│  │  • CRDT AlertSilence choke-point        • off / dry-run / enforce (pidfd SIGKILL, BPF-LSM) │  │
-│  │  • bowery-sql (30 tables/views)         • Hash-chained Ed25519 AuditEnvelope v2            │  │
-│  └───────────────────┬───────────────────────────────────────────────┬────────────────────────┘  │
-└──────────────────────┼───────────────────────────────────────────────┼───────────────────────────┘
-                       │ Standard Mesh (UDP/9901 + QUIC UDP/9902)      │ Edge Mode (QUIC UDP/443)
-                       ▼                                               ▼
-        ┌─────────────────────────────┐                 ┌─────────────────────────────┐
-        │ Operators & Peer Agents     │                 │ bowery-dropbox (DMZ Broker) │
-        │ • bowery CLI (--fanout)     │                 │ Zero-knowledge SealedBox    │
-        │ • bowery-console (ratatui)  │                 │ drained by internal [bridge]│
-        │ • bowery-web (loopback UI)  │                 └─────────────────────────────┘
-        │ • bowery notify (SMTP/VT)   │
-        └─────────────────────────────┘
+│  │               AlertInbox (72h RAM Ring) · Native SQL Engine · ResponseEngine               │  │
+│  └────────────────────────────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Let's walk through what each stage contributes:
+
+1. **Kernel Capture (`bowery-ebpf`)**: An eBPF program attached to `sched/sched_process_exec` writes a tiny 24-byte `ExecEvent` (`pid`, `ppid`, `uid`, kernel timestamp) into a lock-free kernel ring buffer. No path strings are chased inside `exec` BPF context; keeping the kernel hook tiny ensures negligible syscall overhead.
+2. **Immediate `/proc` Enrichment (`bowery-events`)**: Userspace wakes immediately and snapshots the live process while it still exists in `/proc`—resolving `/proc/<pid>/exe`, streaming its SHA-256 hash (even if the file was already unlinked from disk!), walking up to eight levels of parent ancestry (`systemd → containerd-shim → nginx → sh → dropper`), and resolving any open TCP socket descriptors to remote IP:port pairs.
+3. **Pre-Storage DLP Redaction (`bowery-honeytokens`)**: Before a single byte of `argv` is written to disk or handed to a model, a linear-time Aho-Corasick automaton scans the command line for any deployed honeytoken decoy across five encodings (raw ASCII, all three Base64 byte alignments, and hex). If `/var/tmp/dropper` passed a stolen decoy key on its command line, the secret is replaced in-place with `<REDACTED:honeytoken:25781c949073:dot_env:gen-1>`—while simultaneously triggering a `1.0` alert.
+4. **Record First, Analyze Second (`bowery-eventlog`)**: Every observed event (`exec`, `exit`, `connect`, `file_open`, `file_change`, `module_load`, `ptrace`) is queued non-blockingly into `/var/lib/bowery/events.db`. Even events that score `0.0` suspicion are kept for seven days (up to 500,000 rows). When an alert wakes you up hours later, `events.db` is how you answer *"what else did PID 18422 do right after it launched?"*
+5. **Deterministic Local Scoring (`bowery-analysis` & `bowery-baseline`)**: Cheapest checks run first. `/var/tmp/dropper` has never run on this host (`seen_count = 0` → `1.0`), lives in a world-writable path (`exec_from_writable_path` → `0.6`), is not owned by any `dpkg` package, and was spawned by `nginx` (`lineage.service_spawned_shell` → `0.95`). An initial `Alert` is placed into `AlertInbox` right away—if this server is completely cut off from the network, detection is already done.
+6. **Neighborhood Whispering (`bowery-whisper`)**: Because suspicion crossed `0.6`, the agent asks up to five role-similar peers over mTLS-pinned QUIC: *"Have you ever seen SHA-256 `9f86d0...`?"* Four healthy web servers answer *"never."* That satisfies the confirmation quorum (`quorum = 2`), appending a superseding **`CONFIRMED (✓4/4)`** alert and releasing any response actions waiting on peer corroboration.
+7. **On-Host LLM Explanation (`bowery-llm`, optional)**: If compiled and configured with `Qwen3-0.6B`, a background OS thread receives the deterministic rule hits *plus* the 4-of-4 peer denial tally and appends a plain-English `model_explanation`—never overwriting the agent's deterministic rationale, and floored so prompt injection in `argv` can never erase the alert.
+
+---
+
+## 2. Three Roles, One Daemon Binary
+
+Not every Linux machine in your infrastructure belongs in the same trust tier. By changing three configuration blocks in `/etc/bowery/agent.toml` (plus the standalone `bowery-dropbox` broker), you can compose flat meshes, segmented DMZ diodes, or hybrid topologies:
+
+```text
+  INTERNAL / TAILNET FLEET                             DMZ                                PUBLIC EDGE / HONEYPOTS
+┌──────────────────────────┐                 ┌──────────────────────┐                 ┌──────────────────────────┐
+│  Mesh Peers (default)    │                 │    bowery-dropbox    │                 │  Edge Nodes ([edge])     │
+│  • Gossip on UDP/9901    │                 │    • UDP/443 broker  │                 │  • NO inbound listeners  │
+│  • Whisper on UDP/9902   │                 │    • RAM rings only  │◄── Outbound ────│  • NO gossip / peer list │
+│  • Answer SQL --fanout   │                 │    • Zero keys held  │    QUIC (443)   │  • Seals to Bridge X25519│
+└────────────▲─────────────┘                 └──────────▲───────────┘                 └──────────────────────────┘
+             │                                          │
+             │ Gossip + Whisper                         │ Outbound QUIC (443)
+             ▼                                          │
+┌──────────────────────────┐                            │
+│  Bridge Node ([bridge])  │────────────────────────────┘
+│  • Full Mesh Peer        │  Drains & decrypts SealedBoxes, mirrors
+│  • Holds X25519 SealKey  │  into bowery_edge_events, proxies whisper Q&A
+└──────────────────────────┘
+```
+
+- **Standard Mesh Peer (default)**: Participates in UDP/9901 gossip discovery and UDP/9902 QUIC mTLS whisper rounds. Best for trusted server fleets, homelabs, and corporate LANs or Tailscale tailnets.
+- **Edge Diode Node (`[edge] enabled = true`)**: Closes UDP/9901 and UDP/9902 completely. Opens a client-only outbound QUIC connection (`UDP/443`, `h3` ALPN) to `bowery-dropbox`, streaming forward-ratcheted, X25519-encrypted batches. Best for public web proxies, bastion hosts, customer-facing VMs, and honeypots where root compromise is assumed.
+- **Internal Bridge (`[bridge] enabled = true`)**: A standard internal mesh peer that *also* dials `bowery-dropbox` outbound every `500ms`, decrypts edge batches with its private X25519 `SealKey`, mirrors edge telemetry to `/var/lib/bowery/edge-logs/<edge_fp>.db`, and runs one-way proxy whisper rounds on the edge node's behalf.
+
+> **Tip:** `[edge]` and `[bridge]` are mutually exclusive on a single host—an agent will refuse to boot if both are set `enabled = true`, preventing accidental bridging across your own isolation boundary.
+
+---
+
+## 3. Why Everything Is Bounded ("Shed, Never Stall")
+
+Security agents earn a bad reputation when an unexpected workload spike—a `make -j64` build or a Kubernetes node churning containers—causes the monitoring daemon to eat 8 GB of RAM or block kernel threads.
+
+In The Bowery, **every queue has a fixed ceiling, and overflow is always shed and counted rather than queued without bound**:
+
+- **Kernel ring buffers full?** The eBPF probe increments a per-CPU `DROPS` counter and returns immediately. Within 10 seconds, `bowery_probe_status.kernel_drops` reflects the loss and `probe.sensor_blind` alerts you that the host outran its ring buffer.
+- **Disk I/O stalled while writing `events.db`?** The pipeline pushes to the SQLite writer with a non-blocking `try_send` (`queue_capacity = 4096`). If your disk hangs, live detection and alerting keep running at full speed in RAM while `bowery_eventlog_status.dropped` counts the gap honestly.
+- **An exec storm triggers hundreds of unfamiliar binaries at once?** Outbound Whisper Q&A is gated by a 4-permit semaphore (`max_concurrent_rounds = 4`), and the local LLM runs on a single background OS thread with a 32-item queue and a 10-second deadline. Excess enrichments are shed cleanly; the underlying pre-filter alerts are already safely in `AlertInbox`.
+- **An operator runs an expensive SQL cross-join?** Each agent caps concurrent queries at `4`, enforces a `30s` wall-clock ceiling inside SQLite's virtual-machine progress callback, and truncates cells larger than `16 KiB`.
+
+You can audit every one of those health counters across your entire fleet with a single SQL query—no SSH loop required:
+
+```sql
+SELECT _agent_name, recording, rows, dropped, write_failed
+FROM bowery_eventlog_status;
 ```
 
 ---
 
-## 2. Concurrency & Backpressure Model: "Shed, Never Stall"
+## 4. Tour of the Workspace Crates
 
-An endpoint sensor runs on production workloads where stalling the event loop or growing memory without bound is worse than missing a secondary enrichment pass. Every stage in `bowery-agent` enforces explicit capacity ceilings and non-blocking shedding with observable counters:
+If you are reading or extending the source tree, the repository is organized so pure-Rust logic stays cleanly separated from Linux kernel hooks and optional C/C++ engines (`llama.cpp` and `libyara`). Workspace-wide lints forbid `unsafe` code by default (`unsafe_code = "deny"`), permitting it only inside the eBPF programs, `aya` loader, and the 20-line `pidfd_open` syscall wrapper.
 
-| Pipeline Boundary | Mechanism & Default Ceiling | Overload Behavior & Observability |
+### Daemons & Operator Binaries
+
+| Crate | Binary | When You Run It |
 |---|---|---|
-| **Kernel → Userspace** | 7 dedicated BPF `RingBuf` maps (`16 KiB`–`256 KiB`) | `RingBuf::reserve` failure increments per-CPU `DROPS` array; polled every `10s` into `bowery_probe_status.kernel_drops` and triggers `probe.sensor_blind` (`0.95`). |
-| **Pipeline → `events.db`** | `try_send` MPSC channel (`queue_capacity = 4096`), 512-row batched SQLite WAL transactions | Drops excess events without blocking detection; increments `bowery_eventlog_status.dropped`. Disk errors increment `write_failed` + `last_error`. |
-| **Pipeline → Edge Streamer** | `try_send` channel (`queue_capacity = 4096`), `MAX_PENDING_OUTBOUND_BATCHES = 64` | Drops excess events into `EdgeBatchContent.dropped_events`; disconnected ring evicts oldest sealed batch (verified on bridge as authentic `SequenceGap`). |
-| **Pipeline → Whisper Q&A** | Outbound semaphore (`max_concurrent_rounds = 4`); inbound per-sender token bucket (`1.0/s`, burst `10.0`) | Sheds excess rounds immediately; local pre-filter alert is already delivered to `AlertInbox`. |
-| **Pipeline → Corroboration** | Bounded queue (`256`) + concurrency semaphore (`4`) + `(kind, key)` dedup (`4096` entries, `5m`) | Audience check runs *before* dedup so non-mesh traffic costs `O(peers)` and zero dedup slots; shed rounds increment `bowery_corroboration_status.shed`. |
-| **Pipeline → Local LLM** | Bounded queue (`queue_capacity = 32`, `request_deadline = 10s`) feeding 1 OS thread (`bowery-llm-worker`) | Drops oldest/overflow requests (`LlmShed`); Tokio async runtime threads never block on C++ inference. |
-| **Operator → SQL Engine** | Per-agent semaphore (`max_concurrent_queries = 4`), `max_timeout = 30s`, SQLite progress-handler cancellation, `16 KiB` cell cap | Queues at QUIC accept layer up to cap; cancels runaway joins via SQLite VM step callback; fan-out rate-limited (`0.2/s`, burst `6.0`). |
+| `crates/bowery-agent` | `bowery-agent` | Runs under `systemd` on every monitored Linux server, Raspberry Pi, edge bastion, or internal bridge. |
+| `crates/bowery-dropbox` | `bowery-dropbox` | Runs on an isolated DMZ host (`UDP/443`) to buffer encrypted edge telemetry with zero decryption keys. |
+| `crates/bowery-cli` | `bowery` | Runs on your workstation: generates keys, runs `doctor`, executes `--fanout` SQL & YARA, manages trust grants/revocations, archives alerts, and mails digests. |
+| `crates/bowery-console` | `bowery-console` | Runs in your terminal: 8-pane `ratatui` workspace with live alert browsing, forensic pivots, and an optional Gemma 4 SQL copilot. |
+| `crates/bowery-web` | `bowery-web` | Runs on `127.0.0.1:8787`: zero-CDN browser console adding live federated mesh topology graphs and hub-and-spoke whisper diagrams. |
+| `crates/bowery-ebpf` | `bowery-ebpf` (BPF ELF) | Separate `#![no_std]` workspace compiled once to `bpfel-unknown-none`; loaded at runtime by `bowery-agent` on both `x86_64` and `aarch64`. |
+| `crates/bowery-prove` | `bowery-prove` | Live red-team verification harness (`scripts/prove-detections`) that exercises real detection rules end to end. |
 
----
+### Internal Building-Block Crates
 
-## 3. Workspace Crate Map
-
-Every crate in the repository has a narrow responsibility and strict dependency direction so pure-Rust logic (`bowery-crypto`, `bowery-analysis`, `bowery-honeytokens`, `bowery-proto`, `bowery-sql`) compiles rapidly and cross-compiles cleanly to `aarch64-unknown-linux-musl`.
-
-### Binaries & Operator Frontends
-
-| Crate | Binary / Artifact | Purpose |
-|---|---|---|
-| `crates/bowery-agent` | `bowery-agent` | Host daemon (standard mesh peer, `[bridge]` puller, or `[edge]` diode streamer). Wires kernel probes, analysis, honeytokens, LLM, whisper, SQL, and response. |
-| `crates/bowery-dropbox` | `bowery-dropbox` | Standalone zero-knowledge DMZ dead-drop broker (`UDP/443`). Buffers X25519-sealed edge batches in per-sender RAM rings for internal bridges and relays opt-in single-target reverse SQL. |
-| `crates/bowery-cli` | `bowery` (lib + bin) | Signed operator CLI and shared client library: keys, `doctor`, `alerts` (tail/history/trend/silence/unsilence), `exec` (`sql`/`yara`), `tables`, `hunts`, `peers`, `trust` (`grant`/`revoke`), `honeytokens`, `model`, `audit`, `notify`, and `vt`. |
-| `crates/bowery-console` | `bowery-console` | 8-pane `ratatui` terminal workspace with live alert archive browsing, SQL REPL, topology map, detail-overlay single-key pivots, command palette, and optional local Gemma 4 SQL copilot. |
-| `crates/bowery-web` | `bowery-web` | Loopback-bound (`127.0.0.1:8787`), zero-CDN browser console embedding all HTML/CSS/JS in the binary. Adds an interactive federated mesh topology graph, hub-and-spoke whisper round diagrams, and a SQL table/field picker. |
-| `crates/bowery-ebpf` | `bowery-ebpf` (BPF ELF) | Standalone `#![no_std]` kernel workspace compiled for `bpfel-unknown-none`. Contains all 7 tracepoint sensor programs, `lsm/file_open` honeytoken guard, and `lsm/bprm_check_security` exec blocker. |
-| `crates/bowery-prove` | `bowery-prove` | End-to-end live detection verification runner (`scripts/prove-detections`) exercising real attack behaviors against a running agent. |
-
-### Core Libraries
-
-| Crate | Responsibility |
-|---|---|
-| `crates/bowery-crypto` | Non-cloneable Ed25519 `Identity` (`verify_strict`, `0600` atomic keyfiles), 32-byte `Fingerprint`, ephemeral-static X25519 `SealedBox` (`HKDF-SHA256` + `ChaCha20-Poly1305`), and forward-secure `EdgeChainSigner` / `EdgeChainVerifier` symmetric ratchet. |
-| `crates/bowery-proto` | `prost` Protocol Buffer wire definitions: `WhisperEnvelope`, `WhisperPayload`, `Alert`, `Question`/`Answer`, `CorroborationQuery`/`CorroborationAnswer`, `OperatorCommand`/`OperatorResult`, `MembershipGrant` (`MeshPeer` & `EdgeIngress`), `Revocation`, `AlertSilence`, `EdgeBatch`, and `DropboxPush`/`DropboxDrain*`. |
-| `crates/bowery-whisper` | Recipient-bound envelope sealing/opening, 128-bit sliding-window `ReplayGuard`, self-signed Ed25519 SPKI-pinned `rustls`/`quinn` transport (`TransportOptions` profiles for mesh, edge client, and dropbox), `PeerConnections` pool, 2-tier fingerprints & Bloom filters, Q&A round driver, corroboration round types, `KnownNeighbors`, and `RevocationStore`. |
-| `crates/bowery-mesh` | `chitchat` SWIM/gossip wrapper over UDP (`9901`), advertising peer versions, platforms, `whisper_addr`, Ed25519 public keys, 32-D `RoleVector`, `BloomAdvert`, `MembershipGrant`, and signed `LogReport` witnesses. |
-| `crates/bowery-ebpf-loader` | Userspace `aya` loader: non-symlink/root-owned BPF ELF validation, runtime `/sys/kernel/tracing/events/.../format` offset verification, zero-dependency `/sys/kernel/btf/vmlinux` parser (`btf.rs`), concurrent ring-buffer drains, and 10-second per-CPU drop polling. |
-| `crates/bowery-events` | Canonical host event types (`ProcessExec`, `ProcessExit`, `NetworkConnect`, `FileOpen`, `FileChange`, `ModuleLoad`, `Ptrace`, `Fork`) and `/proc` enrichment (`rfind(')')`-hardened `stat` parser, unlinked `/proc/<pid>/exe` hashing, ancestry, open sockets). |
-| `crates/bowery-eventlog` | Append-only, bounded WAL SQLite history (`events.db`) with monotonic `AUTOINCREMENT` sequence numbers (`sqlite_sequence`) for rollback tamper witnessing and read-only SQL `ATTACH` support. |
-| `crates/bowery-baseline` | SQLite observation store (`baseline.db`) tracking executed binary hashes (`seen_count`, first/last seen, `exe_path`, `size_bytes`, `pkg`, `platform`), outbound network destinations, durable detection fire counters, and honeytoken epoch metadata. |
-| `crates/bowery-analysis` | Pre-filter rules, hyperbolic rarity scorer, episode aggregator, live-reloading `dpkg` provenance & conffile housekeeping, service lineage, `sudo`/`pkexec` privilege-transition analyzer, recon bursts, 38 file-write/cred-read rules, repeat folding, C2 beacon & mass-write detectors, Achlioptas role vectors, `AlertSilence` lattice, and the self-verifying MITRE ATT&CK table (`attack.rs`). |
-| `crates/bowery-honeytokens` | Split-key `OrgMasterSeed` / `HostSeed` derivation, zero-modulo-bias HKDF token stream, 10 high-flatness JSON-safe credential templates, 3 presets, and the 5-encoding `AhoCorasick` DFA screener & pre-storage DLP scrubber. |
-| `crates/bowery-llm` | `Analyzer` and `Chat` traits, deterministic mock backend, optional `llama-cpp-2` GGUF backends (`Qwen3-0.6B` verdict refinement with `<think></think>` suppression; `Gemma-4-E2B-it` SQL chat), prompt sanitization, and bounded worker queue. |
-| `crates/bowery-yara` | Feature-gated `libyara` bytecode scanner (`--features yara`, compatible with systemd `MemoryDenyWriteExecute=yes`) with strict per-file byte, file-count, and recursion-depth caps; compiles to a clean stub when disabled so rules still store and propagate across musl ARM nodes. |
-| `crates/bowery-response` | `ResponsePolicy` (default-deny + critical `comm` deny-list), `ResponseEngine` (`NoopEngine`, race-free `pidfd_open` `ProcessKillEngine`, and BPF-LSM `block_exec` coordination), `DryRunEngine`, and Ed25519 hash-chained `AuditEnvelope` v2 JSONL persistence. |
-| `crates/bowery-sql` | Sandboxed in-memory `rusqlite` execution engine with a `SELECT`-only `set_authorizer` callback, progress-handler wall-clock cancellation, and `16 KiB` cell truncation. |
-| `crates/bowery-tables` | 13 live Linux host-state virtual/materialized tables (`processes`, `listening_ports`, `process_open_sockets`, `crontab`, `systemd_units`, `users`, `logged_in_users`, `last`, `kernel_modules`, `interfaces`, `mounts`, `os_version`, `system_info`) plus 7 `bowery_file_*` scalar inspection/hashing functions. |
-| `crates/bowery-buildinfo` | Build-time git commit + dirty-tree stamp (`0.2.0+<sha>[-dirty]`) embedded in every binary and gossiped via `bowery_mesh_peers.agent_version`. |
-
----
-
-## 4. Unsafe Code Policy & Fuzzing Harnesses
-
-Workspace lints (`Cargo.toml`) set `unsafe_code = "deny"` along with `clippy::all` and `clippy::pedantic`. Only strictly isolated low-level wrappers opt in with documented `#![allow(unsafe_code)]` safety proofs:
-
-- `crates/bowery-ebpf` — kernel BPF helpers (`bpf_probe_read_*`, ring-buffer reservations) verified by the Linux kernel eBPF verifier.
-- `crates/bowery-ebpf-loader` — `aya` BPF object loading and tracepoint attachment.
-- `crates/bowery-response/src/process_kill.rs` — thin 20-line syscall wrappers around Linux `SYS_pidfd_open` and `SYS_pidfd_send_signal` turning raw descriptors into RAII `OwnedFd`.
-
-Untrusted network and disk parsers are backed by `proptest` property suites (`bloom_proptest.rs`, `replay_proptest.rs`, `audit_tamper_proptest.rs`, `edge_adversarial_proptest.rs`) and three dedicated `cargo-fuzz` targets under `fuzz/fuzz_targets/`:
-1. `whisper_envelope_decode.rs` — malformed protobuf framing and `WhisperEnvelope` wire decoding.
-2. `sealer_open.rs` — adversarial signature, timestamp skew, recipient binding, and replay inputs to `Verifier::open`.
-3. `audit_envelope_parse.rs` — untrusted JSONL deserialization and hash-chain verification in `bowery-response`.
+- **Sensors & Storage**: `bowery-ebpf-loader` (tracepoint format verifier, custom BTF parser, ring-buffer drains), `bowery-events` (event schema + `/proc` enrichment), `bowery-eventlog` (bounded WAL SQLite history), and `bowery-baseline` (binary & network-destination SQLite baseline).
+- **Detection & Deception**: `bowery-analysis` (rarity scorer, `dpkg` provenance, process lineage, `sudo`/`pkexec` escalation, 38 file/credential rules, beacons, mass-writes, Achlioptas role vectors, silences, and the self-checking MITRE ATT&CK table) and `bowery-honeytokens` (split-key HKDF lure synthesis + 5-encoding Aho-Corasick DLP screener).
+- **Mesh & Cryptography**: `bowery-crypto` (Ed25519 identities, X25519 `SealedBox`, forward-secure key ratchet), `bowery-proto` (Protocol Buffer schemas), `bowery-mesh` (`chitchat` gossip wrapper), and `bowery-whisper` (mTLS SPKI pinning, QUIC connection pool, replay guard, Q&A, corroboration, grants, and revocations).
+- **Query, AI & Enforcement**: `bowery-sql` (`SELECT`-only `rusqlite` sandbox), `bowery-tables` (13 `/proc` & `/etc` host tables + 7 `bowery_file_*` functions), `bowery-llm` (Qwen3 & Gemma 4 `llama.cpp` adapters), `bowery-yara` (`libyara` bytecode scanner), `bowery-response` (`pidfd` process kill, BPF-LSM coordination, hash-chained Ed25519 audit log), and `bowery-buildinfo` (git commit + `-dirty` version stamping).

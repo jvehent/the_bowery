@@ -1,6 +1,6 @@
 # Summary
 
-[Introduction](introduction.md)
+[Preface & Introduction](introduction.md)
 
 ---
 
@@ -27,21 +27,21 @@
 # Part III — Installation, Deployment & Configuration
 
 - [Installation, Building & Fleet Rollout](deployment/installation.md)
-- [Configuration Reference](deployment/configuration.md)
+- [Configuration Reference & Production Profiles](deployment/configuration.md)
 
 ---
 
 # Part IV — Operator Surfaces & Fleet Queries
 
-- [Operator CLI Reference (`bowery`)](operations/cli-reference.md)
+- [Working With the `bowery` CLI](operations/cli-reference.md)
 - [Native SQL Surface & Curated Hunts](operations/sql-and-hunts.md)
 - [Interactive Consoles & Email Notifications](operations/consoles-and-notifications.md)
 
 ---
 
-# Part V — Playbooks, Security Model & Reference
+# Part V — Case Studies, Security Model & Reference
 
-- [Use Cases, Topologies & Incident Playbooks](playbooks/use-cases.md)
+- [Real-World Case Studies & Incident Playbooks](playbooks/use-cases.md)
 - [Security Architecture & Threat Model](reference/security-model.md)
 - [Troubleshooting & Diagnostic Runbooks](reference/troubleshooting.md)
 - [Frequently Asked Questions & Glossary](reference/faq.md)

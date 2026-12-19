@@ -1,70 +1,62 @@
-# Security Architecture & Threat Model
+# Chapter 17: Security Architecture & Threat Model
 
-The Bowery is designed under the assumption that **individual monitored hosts will be rooted**, **gossip networks can be sniffed or flooded**, **DMZ relay hosts sit in hostile zones**, and **monitored process strings (`argv`, paths, `comm`) are chosen adversarially to attack parsers, terminals, email clients, and LLMs**.
+When evaluating any security tool, marketing promises matter far less than a straight answer to one question: **"When an attacker breaks into part of this system, what exactly can they do—and what stops them from taking the rest?"**
 
----
-
-## 1. Trust Principals & Explicit Authority Boundaries
-
-| Principal | Cryptographic Material Held | What It Is Trusted To Do | What It **Cannot** Do (Even If Compromised) |
-|---|---|---|---|
-| **Operator Workstation** | `operator.key` (Ed25519), `honeytoken-master.seed`, `notify.toml` / VT keys | Mint `MembershipGrant`s, sign `Revocation`s & `AlertSilence`s, run SQL/YARA, archive alerts | *(Highest trust anchor — protect `~/.bowery` offline/SSH-restricted; agents never hold these keys!)* |
-| **Standard Mesh Agent** | Local `identity.key` (Ed25519), local `HostSeed` (`0600`), public `[operators]` keys | Report own telemetry, answer 1 vote in Whisper/Corroboration rounds, relay signed `--fanout` envelopes | Cannot forge operator commands/silences/revocations; cannot derive sibling `HostSeed`s; cannot satisfy a `quorum >= 2` alone; cannot forge peer-sealed `SqlChunk`s |
-| **Internal `[bridge]` Agent** | Same as Mesh Agent **+** static X25519 `bridge-seal.key` | Drain & decrypt `EdgeBatch`es addressed to itself, mirror to `<edge_fp>.db`, run 1-way proxy whisper Q&A | Never pins `[edge]` hosts into `KnownNeighbors`; never returns internal fleet answers back to edge hosts |
-| **DMZ `bowery-dropbox` Broker** | Broker `identity.key` (Ed25519) **only** (zero `SealKey`, zero operator keys) | Enforce TLS `EdgeIngress` cert checks, buffer opaque `SealedBox` bytes in per-sender RAM rings, relay 1-target reverse SQL | **Zero-knowledge**: cannot decrypt `SealedBox` telemetry/alerts/ratchet seeds; cannot cross-evict sibling sender rings; cannot forge or alter SQL commands or `SqlChunk` results |
-| **Untrusted `[edge]` Agent** | Edge `identity.key`, `EdgeIngress` cert grant, local `HostSeed`, ratcheted `K_n` | Stream local batches outbound to `bowery-dropbox` | Cannot join UDP/9901 gossip or dial internal UDP/9902 (`GrantError::RoleMismatch`); cannot retroactively edit/delete batches `< n` (forward ratchet `K_0 .. K_{n-1}` zeroized) |
+Because The Bowery has no central SaaS server, its threat model is refreshingly concrete. Let's walk through five progressively stronger adversaries—from a curious neighbor on your subnet all the way up to root compromise on a monitored server or DMZ broker—and end with an honest accounting of what no host-based Linux sensor can prevent.
 
 ---
 
-## 2. Adversary Capabilities & Structural Defenses
+## 1. Trust Principals at a Glance
 
-### 2.1 Unauthenticated Network Attacker on Gossip UDP (`9901`)
-
-- **Attack**: Flood synthetic `ChitchatId`s, spoof `BloomAdvert`s to suppress or manufacture alert confirmations, or harvest plaintext `MembershipGrant`s from gossip KV to join the mesh.
-- **Defenses**:
-  - `KnownNeighbors` caps pins at `max_pinned_peers = 1024`; under `enrollment = "grant"`, unauthenticated gossip nodes earn **zero** pins.
-  - `MembershipGrant` binds `grant.agent_fp == presenter_fp`; replaying a harvested grant from another keypair fails with `GrantError::IdentityMismatch`.
-  - `BloomAdvert` pre-filtering automatically **stands down** whenever `whisper.qa.quorum > 0` so unauthenticated gossip never influences alert confirmation.
-
-### 2.2 Root Attacker on a Single Monitored Mesh Peer
-
-- **Attack A — Erase Local History & Alerts**:
-  - *Defense*: Operator pollers (`bowery notify`, `bowery-console`) continuously drain alerts to off-host `~/.bowery/alerts.db` before filtering. Truncating or recreating local `/var/lib/bowery/events.db` regresses `AUTOINCREMENT` `highest_seq` below the peer's previously signed gossip `LogReport`, triggering **`evade.event_log_rollback`** on neighbors. Stopping `bowery-agent` triggers **`peer.silent`** (`0.85`) on neighbors after `peer_grace` (`5m`).
-- **Attack B — Spoof Process Names (`prctl(PR_SET_NAME)`) to Bypass Detections or DoS `sshd`**:
-  - *Defense*: Zero file-watch or credential-read exemptions trust `comm`; all exemptions require resolved `/proc/<pid>/exe` (or `ProcTable` fork ancestry) **plus** `Provenance::PackagedIntact`, failing closed on unreadable processes. `ResponsePolicy` enforces a non-overridable `DEFAULT_BLOCK_EXEC_DENY_LIST` (`sshd`, `systemd`, `bash`, `sudo`, etc.) and `ProcessKillEngine` verifies `pidfd` + `PF_KTHREAD` + `starttime` + `(dev, ino)`.
-- **Attack C — Forge Local Silences or Selective Audit Log Deletions**:
-  - *Defense*: `/var/lib/bowery/silences.b64` and `revocations.b64` re-verify operator Ed25519 signatures on every load; local file edits carry zero authority. `/var/log/bowery/audit.jsonl` chains monotonic `seq` + `prev_sig_hex` under `bowery/audit/envelope/v1`, caught by `bowery audit verify`.
-- **Attack D — Enumerate Neighbors via Corroboration Queries**:
-  - *Defense*: `InboundConnectResponder` refuses queries unless `dst_addr` belongs to the asking peer itself; `FileAccessResponder` refuses queries for paths outside `file_watch::classify[_read]`.
-- **Attack E — Steal Honeytoken Seed to Map Sibling Hosts**:
-  - *Defense*: `/var/lib/bowery/honeytoken.seed` holds only `HMAC-SHA256(OrgMasterSeed, "bowery/ht-host/v1\0" || self_fp)`. `OrgMasterSeed` never leaves the operator workstation.
-
-### 2.3 Root Attacker on an Untrusted `[edge]` Host or DMZ `bowery-dropbox`
-
-- **Edge Compromise**:
-  - Prior batches `0 .. n-1` already sealed with `K_0 .. K_{n-1}` cannot be forged or mutated (`EdgeChainSigner` zeroizes `K_i` on every step; anomalies fire `evade.edge_chain_anomaly` at `1.0` on the internal bridge).
-  - Events mirrored to `<edge_logs_dir>/<edge_fp>.db` (`bowery_edge_events`) live inside the protected network and survive complete destruction of the edge VM.
-  - Flooding `bowery-dropbox` hits per-sender token buckets (`8/s`, burst `32`) and rotates **only** that sender's isolated `16 MiB` / `2048`-item ring, leaving all other edge senders untouched.
-  - `bowery trust revoke` terminates the live QUIC socket at `bowery-dropbox` (`0x4252_564B` `"BRVK"`) and blocks TLS reconnects immediately.
-- **DMZ `bowery-dropbox` Compromise**:
-  - Yields zero plaintext telemetry (`SealKey` lives solely on the internal `[bridge]`).
-  - Cannot inject rogue edge identities (bridge independently verifies operator-signed `EdgeIngress` grants and inner Ed25519 envelopes + ChaCha20-Poly1305 AAD `edge_fp|bridge_fp|seq`).
-  - Cannot forge `--via` reverse SQL queries (edge independently verifies `OperatorAuthorization`) or spoof SQL rows (CLI enforces `sender == target_edge_fp` on every `SqlChunk`).
-
-### 2.4 Adversarial String Injection (Prompt, Terminal, HTML & Log Injection)
-
-Every string originating on a monitored host (`argv`, `exe_path`, `path`, `comm`, `model_explanation`) is treated as hostile:
-- **LLM Prompt Injection**: Bounded by the **40% suspicion damping floor** (cannot erase alerts), strict `rationale` vs. `model_explanation` voice separation, and `Action::known_ids()` allowlisting.
-- **Terminal Escape / Clipboard / Bidi Injection**: `sanitize_untrusted_text` and `sanitize_terminal_cell` strip 7-bit CSI/OSC/DCS/APC (blocking OSC 52 clipboard writes and OSC 8 fake links), 8-bit C1 controls, and Unicode Bidi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`).
-- **Web & Email XSS / Tracking Beacons**: `bowery-web` compiles all assets in-binary and never assigns API data to `innerHTML`. `bowery notify` constructs `Subject:` headers exclusively from local `peers.toml` names + counts, sanitizes/caps **before** HTML-escaping body fields, and embeds zero remote images/fonts/stylesheets.
-- **DLP Self-Exfiltration**: The 5-encoding Aho-Corasick DFA scrubs honeytokens across raw ASCII, 3-phase Base64, and upper/lower hex to `<REDACTED:honeytoken:...>` *before* writing to `events.db`, `bowery_alerts`, logs, or LLM prompts.
+| Principal | Secrets Held | Blast Radius If Compromised |
+|---|---|---|
+| **Operator Workstation** | `~/.bowery/operator.key`, `honeytoken-master.seed`, SMTP/VT keys | **High (Root of Administrative Trust).** Can run SQL/YARA, mint grants, sign silences, and revoke peers—*still cannot execute arbitrary shell commands*, because `bowery-agent` exposes zero remote shell/exec RPC! |
+| **Standard Mesh Peer** | Local `identity.key`, local `honeytoken.seed`, public `[operators]` keys | **Contained to 1 Host + 1 Quorum Vote.** Cannot forge operator commands, cannot decrypt peer-to-operator SQL chunks, cannot derive sibling honeytokens, and cannot satisfy a `quorum >= 2` alone. |
+| **Internal `[bridge]` Peer** | Mesh Peer secrets + `bridge-seal.key` (X25519) | Same as Mesh Peer, plus can read telemetry decrypted from its assigned `[edge]` nodes. Never admits `[edge]` nodes into internal gossip/whisper. |
+| **DMZ `bowery-dropbox`** | Broker `identity.key` **only** (zero `SealKey`, zero operator keys) | **Zero Confidentiality or Integrity Loss.** Sees only opaque ChaCha20-Poly1305 `SealedBox` ciphertexts in RAM; can drop packets (DoS), **never** decrypt telemetry or forge SQL queries/rows. |
+| **Untrusted `[edge]` Host** | Edge `identity.key`, `EdgeIngress` cert grant, current ratchet key `K_n` | **Strictly Isolated.** Cannot join internal gossip (`RoleMismatch`), cannot read internal peer IPs or Whisper answers, cannot evict sibling rings on `bowery-dropbox`, and cannot rewrite pre-compromise batches `0..n-1`. |
 
 ---
 
-## 3. Explicit Non-Goals & Residual Evasion Surfaces
+## 2. Five Attack Scenarios—And How the Architecture Holds
 
-Honest threat modeling names what a host sensor **cannot** guarantee:
-1. **In-Kernel Rootkits**: Once an adversary loads arbitrary kernel code (before Bowery starts, via a signed vulnerable driver/BYOVD, or via a kernel 0-day), the kernel can tamper with eBPF maps or ring buffers from Ring 0. Off-host signals (`peer.silent`, `evade.event_log_rollback`, `corroborate.net_inbound_connect` denials from healthy peers, and `evade.edge_chain_anomaly` on bridges) remain the primary external indicators of a subverted kernel.
-2. **Encrypted Payload Tunneling (`T1572`)**: `inet_sock_set_state` observes TCP 4-tuples and state transitions without inspecting L7 payload bytes; C2 multiplexed over an existing long-lived connection to an established >72h destination is intentionally marked `Uncovered` in `ATTACK-COVERAGE.md`.
-3. **`io_uring` File Operations**: File monitoring hooks `sys_enter_openat` (and `lsm/file_open` where `CONFIG_BPF_LSM=y` is active). On non-LSM kernels (`CONFIG_BPF_LSM=n`), `IORING_OP_OPENAT` bypasses syscall tracepoints, whereas on BPF-LSM kernels `lsm/file_open` still intercepts the underlying VFS open.
-4. **Malicious Package Maintainer Scripts**: A trojanized `.deb` installed via a real `apt`/`dpkg` transaction updates `.md5sums` and `.conffiles` legitimately by construction — which is why conffile housekeeping *damps* (`0.15x`) rather than deletes telemetry, leaving every event queryable in `bowery_events`.
+### Scenario 1: An Attacker on the Network Floods or Sniffs Gossip UDP (`9901`)
+
+Suppose a rogue machine on the same VLAN can read and send arbitrary UDP packets to port `9901`.
+- **Can they join the mesh?** Under `enrollment = "grant"`, unauthenticated gossip nodes earn zero pins. Even if the attacker captures a legitimate server's base64 `MembershipGrant` off the wire, that grant signs `grant.agent_fp`: presenting it from any other keypair fails immediately with `IdentityMismatch`.
+- **Can they poison Whisper confirmations with fake Bloom filters?** No. Whenever `whisper.qa.quorum > 0` (the default), Bloom dial-skipping stands down completely; confirmations are computed exclusively from mTLS-pinned, Ed25519-signed `Answer` envelopes over port `9902`.
+
+### Scenario 2: An Attacker Gets `root` on One Internal Mesh Server
+
+Assume `web-2` is completely owned by an intruder with UID `0`. What happens when they try to cover their tracks or pivot through Bowery itself?
+- **Stopping `bowery-agent`**: Neighbors notice `web-2` vanished while the rest of the cluster stayed up, raising **`peer.silent` (`0.85`)** after `peer_grace` (`5m`).
+- **Deleting or truncating `/var/lib/bowery/events.db`**: Because `web-2` previously gossiped signed `LogReport` sequence high-water marks to its neighbors, recreating or rolling back `events.db` causes `highest_seq` to drop, raising **`evade.event_log_rollback`** on peers—while earlier alerts were already drained off-host into the operator's `~/.bowery/alerts.db`.
+- **Editing `/var/lib/bowery/silences.b64` or `/var/log/bowery/audit.jsonl`**: `silences.b64` re-verifies your operator Ed25519 signature on every load (local edits have zero authority), and deleting lines from `audit.jsonl` breaks the `seq` + `prev_sig_hex` hash chain verified by `bowery audit verify`.
+- **Renaming malware with `prctl(PR_SET_NAME, "dpkg")` or `"sshd"`**: Every file/credential exemption ignores `comm` and requires a verified `/proc/<pid>/exe` path *plus* intact `dpkg` checksums. Meanwhile, `DEFAULT_BLOCK_EXEC_DENY_LIST` forbids `block_exec` from ever blacklisting `sshd`, `systemd`, `sudo`, or shells.
+- **Snooping on neighbors via Whisper or `--fanout`**: In `--fanout` SQL, each peer encrypts and signs `SqlChunk` envelopes *directly for the operator*, never for the relay. In `net.inbound_connect` and `file.access` corroboration, responders refuse to answer about IPs not owned by the asker or paths outside the built-in watch list. And stealing `web-2`'s `honeytoken.seed` (`HMAC-SHA256(OrgMasterSeed, domain || web2_fp)`) reveals zero decoys on `web-1` or `db-1`.
+
+### Scenario 3: An Attacker Roots Both an `[edge]` Honeypot *and* `bowery-dropbox`
+
+Even in the worst-case DMZ breach where an adversary owns both the edge server and the DMZ dead-drop VM simultaneously:
+- Neither machine possesses `bridge-seal.key` (which lives exclusively inside your protected network) or your `operator.key`.
+- Historical batches `0 .. n-1` already drained—or even still sitting in `bowery-dropbox`—cannot be decrypted by the dropbox or forged retroactively by the edge host (keys `K_0 .. K_{n-1}` were zeroized step-by-step in edge RAM).
+- The pair still cannot open a single inbound packet into your internal network, cannot enumerate internal fleet IPs, and cannot inject fake edge hosts (because the internal `[bridge]` re-verifies your operator signature on every `EdgeIngress` grant end to end).
+
+### Scenario 4: Hostile Strings Attack Your LLM, Terminal, Browser, or Email Client
+
+Every process argument, filename, and rationale coming off a monitored machine is treated as hostile user input:
+- **Against the local LLM**: Damping is floored at **40% of the deterministic score** (prompt injection cannot hide an alert), model prose is quarantined in `model_explanation`, and `suggested_actions` are restricted to known enum IDs.
+- **Against your terminal (`bowery` / `bowery-console`)**: `sanitize_terminal_cell` strips all 7-bit ANSI CSI/OSC/DCS/APC escapes (neutralizing OSC 52 clipboard hijacking and fake OSC 8 clickable links), 8-bit C1 controls, and Unicode Bidirectional (`RLO`) filename-spoofing characters.
+- **Against your browser (`bowery-web`) & mail client (`bowery notify`)**: `bowery-web` binds strictly to `127.0.0.1`, bundles 100% of CSS/JS in the binary (zero external CDNs), and never uses `innerHTML`. `bowery notify` builds email `Subject:` headers strictly from local `peers.toml` nicknames + integer counts, caps field lengths *before* HTML entity escaping, and includes zero remote images or stylesheets.
+- **Against DLP self-leaks**: The 5-encoding Aho-Corasick DFA redacts raw, 3-phase Base64, and hex honeytokens to `<REDACTED:honeytoken:...>` *before* events touch SQLite, logs, or prompts.
+
+---
+
+## 3. Honest Boundaries: What Bowery Cannot Stop
+
+No security engineering manual is complete without naming the attacks that sit outside its boundary:
+
+1. **Kernel-Level Rootkits (`Ring 0`)**: Once an attacker loads malicious code into the Linux kernel itself—via a kernel zero-day or an unsigned/vulnerable kernel module after escalating to root—the kernel can lie to its own eBPF ring buffers. Your best signals at that point are the *transition* alert (`persist.kernel_module_untrusted` at `0.95` as the module loads) and *external* neighborhood witnesses (`peer.silent`, `evade.event_log_rollback`, `corroborate.net_inbound_connect` denials from healthy peers, and `evade.edge_chain_anomaly` on bridges).
+2. **Application-Layer Tunneling Over Existing Connections (`ATT&CK T1572`)**: Because the `connect` probe hooks TCP socket state transitions rather than running deep packet inspection on TLS payloads, data tunneled inside an already-established connection to a >72-hour-old destination is outside Bowery's visibility—and is explicitly marked `Uncovered` in `ATTACK-COVERAGE.md`.
+3. **`io_uring` Opens on Non-LSM Kernels**: On standard cloud/server kernels with `CONFIG_BPF_LSM=y`, `lsm/file_open` catches honeytoken opens even through `io_uring`. On ARM/Raspberry Pi kernels compiled with `CONFIG_BPF_LSM=n`, file monitoring relies on `sys_enter_openat`, which `IORING_OP_OPENAT` bypasses.
+4. **Trojanized `.deb` Maintainer Scripts**: If an attacker compromises an upstream apt repository whose GPG key your host trusts, `dpkg` running the package's `postinst` script inside a real upgrade transaction looks indistinguishable from legitimate package maintenance—which is why conffile housekeeping *damps* (`0.15x`) rather than erases events, preserving the full trail in `bowery_events`.
