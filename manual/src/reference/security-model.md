@@ -12,7 +12,7 @@ Because The Bowery has no central SaaS server, its threat model is refreshingly 
 |---|---|---|
 | **Operator Workstation** | `~/.bowery/operator.key`, `honeytoken-master.seed`, SMTP/VT keys | **High (Root of Administrative Trust).** Can run SQL/YARA, mint grants, sign silences, and revoke peers—*still cannot execute arbitrary shell commands*, because `bowery-agent` exposes zero remote shell/exec RPC! |
 | **Standard Mesh Peer** | Local `identity.key`, local `honeytoken.seed`, public `[operators]` keys | **Contained to 1 Host + 1 Quorum Vote.** Cannot forge operator commands, cannot decrypt peer-to-operator SQL chunks, cannot derive sibling honeytokens, and cannot satisfy a `quorum >= 2` alone. |
-| **Internal `[bridge]` Peer** | Mesh Peer secrets + `bridge-seal.key` (X25519) | Same as Mesh Peer, plus can read telemetry decrypted from its assigned `[edge]` nodes. Never admits `[edge]` nodes into internal gossip/whisper. |
+| **Internal `[bridge]` Peer** | Mesh Peer secrets + `bridge-seal.key` (ML-KEM-768) | Same as Mesh Peer, plus can read telemetry decrypted from its assigned `[edge]` nodes. Never admits `[edge]` nodes into internal gossip/whisper. |
 | **DMZ `bowery-dropbox`** | Broker `identity.key` **only** (zero `SealKey`, zero operator keys) | **Zero Confidentiality or Integrity Loss.** Sees only opaque ChaCha20-Poly1305 `SealedBox` ciphertexts in RAM; can drop packets (DoS), **never** decrypt telemetry or forge SQL queries/rows. |
 | **Untrusted `[edge]` Host** | Edge `identity.key`, `EdgeIngress` cert grant, current ratchet key `K_n` | **Strictly Isolated.** Cannot join internal gossip (`RoleMismatch`), cannot read internal peer IPs or Whisper answers, cannot evict sibling rings on `bowery-dropbox`, and cannot rewrite pre-compromise batches `0..n-1`. |
 
@@ -24,14 +24,14 @@ Because The Bowery has no central SaaS server, its threat model is refreshingly 
 
 Suppose a rogue machine on the same VLAN can read and send arbitrary UDP packets to port `9901`.
 - **Can they join the mesh?** Under `enrollment = "grant"`, unauthenticated gossip nodes earn zero pins. Even if the attacker captures a legitimate server's base64 `MembershipGrant` off the wire, that grant signs `grant.agent_fp`: presenting it from any other keypair fails immediately with `IdentityMismatch`.
-- **Can they poison Whisper confirmations with fake Bloom filters?** No. Whenever `whisper.qa.quorum > 0` (the default), Bloom dial-skipping stands down completely; confirmations are computed exclusively from mTLS-pinned, Ed25519-signed `Answer` envelopes over port `9902`.
+- **Can they poison Whisper confirmations with fake Bloom filters?** No. Whenever `whisper.qa.quorum > 0` (the default), Bloom dial-skipping stands down completely; confirmations are computed exclusively from mTLS-pinned, ML-DSA-65-signed `Answer` envelopes over port `9902`.
 
 ### Scenario 2: An Attacker Gets `root` on One Internal Mesh Server
 
 Assume `web-2` is completely owned by an intruder with UID `0`. What happens when they try to cover their tracks or pivot through Bowery itself?
 - **Stopping `bowery-agent`**: Neighbors notice `web-2` vanished while the rest of the cluster stayed up, raising **`peer.silent` (`0.85`)** after `peer_grace` (`5m`).
 - **Deleting or truncating `/var/lib/bowery/events.db`**: Because `web-2` previously gossiped signed `LogReport` sequence high-water marks to its neighbors, recreating or rolling back `events.db` causes `highest_seq` to drop, raising **`evade.event_log_rollback`** on peers—while earlier alerts were already drained off-host into the operator's `~/.bowery/alerts.db`.
-- **Editing `/var/lib/bowery/silences.b64` or `/var/log/bowery/audit.jsonl`**: `silences.b64` re-verifies your operator Ed25519 signature on every load (local edits have zero authority), and deleting lines from `audit.jsonl` breaks the `seq` + `prev_sig_hex` hash chain verified by `bowery audit verify`.
+- **Editing `/var/lib/bowery/silences.b64` or `/var/log/bowery/audit.jsonl`**: `silences.b64` re-verifies your operator ML-DSA-65 signature on every load (local edits have zero authority), and deleting lines from `audit.jsonl` breaks the `seq` + `prev_sig_hex` hash chain verified by `bowery audit verify`.
 - **Renaming malware with `prctl(PR_SET_NAME, "dpkg")` or `"sshd"`**: Every file/credential exemption ignores `comm` and requires a verified `/proc/<pid>/exe` path *plus* intact `dpkg` checksums. Meanwhile, `DEFAULT_BLOCK_EXEC_DENY_LIST` forbids `block_exec` from ever blacklisting `sshd`, `systemd`, `sudo`, or shells.
 - **Snooping on neighbors via Whisper or `--fanout`**: In `--fanout` SQL, each peer encrypts and signs `SqlChunk` envelopes *directly for the operator*, never for the relay. In `net.inbound_connect` and `file.access` corroboration, responders refuse to answer about IPs not owned by the asker or paths outside the built-in watch list. And stealing `web-2`'s `honeytoken.seed` (`HMAC-SHA256(OrgMasterSeed, domain || web2_fp)`) reveals zero decoys on `web-1` or `db-1`.
 

@@ -22,9 +22,9 @@ Because across servers doing the same job, **shared binaries are normal and one-
 
 ### What if an attacker breaks into the DMZ box running `bowery-dropbox`?
 They get **zero plaintext** and **zero command authority**:
-- Every batch pushed by an `[edge]` host is encrypted with ephemeral-static X25519 + ChaCha20-Poly1305 (`SealedBox`) to the internal `[bridge]`'s public key. `bowery-dropbox` holds no decryption key.
-- Sender, bridge, and batch sequence number are bound into ChaCha20-Poly1305 AAD (`edge_fp|bridge_fp|seq`) plus an inner Ed25519 signature and forward ratchet, so the broker cannot forge, reorder, or swap batches between senders.
-- Even during `--via` reverse SQL, the edge host verifies *your* operator Ed25519 signature directly and seals `SqlChunk` rows directly for *your* key. A compromised dropbox can drop packets (availability DoS), nothing more.
+- Every batch pushed by an `[edge]` host is encrypted with ML-KEM-768 + ChaCha20-Poly1305 (`SealedBox`) to the internal `[bridge]`'s public key. `bowery-dropbox` holds no decryption key.
+- Sender, bridge, and batch sequence number are bound into ChaCha20-Poly1305 AAD (`edge_fp|bridge_fp|seq`) plus an inner ML-DSA-65 signature and forward ratchet, so the broker cannot forge, reorder, or swap batches between senders.
+- Even during `--via` reverse SQL, the edge host verifies *your* operator ML-DSA-65 signature directly and seals `SqlChunk` rows directly for *your* key. A compromised dropbox can drop packets (availability DoS), nothing more.
 
 ### Can an attacker who roots an `[edge]` honeypot pivot through Bowery into my internal mesh?
 No. Edge nodes carry `--role edge` (`GrantRole::EdgeIngress`) certificates signed under a separate `v2` cryptographic domain. Internal mesh nodes unconditionally reject `EdgeIngress` grants (`RoleMismatch`) under both `grant` and `tofu` enrollment. Furthermore, internal `[bridge]` nodes dial `bowery-dropbox` **outbound** on `UDP/443`, never pin edge keys into `KnownNeighbors`, and send **zero bytes back** after running proxy Whisper rounds.
@@ -66,17 +66,23 @@ In a peer-to-peer mesh with no central database, "delete row X" fails whenever a
 
 | Term | Plain-English Meaning |
 |---|---|
-| **Achlioptas `RoleVector`** | A compact 32-float summary of what kinds of directories a server executes binaries from, gossiped every `60s` so web servers automatically whisper to other web servers without manual tags. |
-| **`AlertSilence`** | An operator-signed, expiring, hash-pinned rule (`sil-<32hex>`) that mutes or damps a specific benign alert pattern while still counting `matched` hits in `bowery_silences`. |
-| **`bowery-dropbox`** | Standalone, zero-knowledge `UDP/443` DMZ locker that holds X25519-encrypted edge telemetry in isolated per-sender RAM rings until an internal `[bridge]` drains it. |
+| **3-Phase Base64 DFA** | Multi-encoding DLP technique that pre-computes all three `offset mod 3` Base64 alignments (`+/`, `-_`), raw ASCII, and lower/upper hex into one `O(1)`-per-byte `AhoCorasickKind::DFA` to scrub honeytokens at wire speed. |
+| **Achlioptas `RoleVector`** | A compact 32-float Johnson–Lindenstrauss projection (`{-√3, 0, +√3}`) of a host's executable path prefixes, gossiped every `60s` so sibling servers whisper to peers with matching workloads without manual tags. |
+| **`AlertSilence`** | An operator-signed, expiring, hash-pinned CRDT register (`sil-<32hex>`) that mutes or damps a benign alert pattern; `unsilence` converges across offline nodes by re-signing at `weight = 1.0`. |
+| **`bowery-dropbox`** | Standalone, zero-knowledge `UDP/443` DMZ locker that holds ML-KEM-768-encrypted edge telemetry in isolated per-sender RAM rings until an internal `[bridge]` drains it. |
+| **`BTF` & `BPF-LSM (KRSI)`** | Kernel BPF Type Format (`/sys/kernel/btf/vmlinux`) and Linux Security Module hooks (`file_open`, `bprm_check_security`) enabling zero-dependency struct layout validation and synchronous `-EPERM` access/exec denial. |
+| **`BWG2` Sub-MTU Framing** | Authenticated `≤ 1,200`-byte UDP gossip chunking envelope (`crates/bowery-mesh/src/wire.rs`) that carries post-quantum `ML-DSA-65` identities across VPNs and WANs without IP fragmentation blackholes. |
 | **`CoverageBar`** | The maturity bar (`64` distinct binaries and `72 hours` of observation) an agent must clear before voting *"never seen it"* in Whisper quorums; younger or blind agents reply `Refused`. |
-| **Edge Diode (`[edge]` / `[bridge]`)** | Two-hop outbound-only QUIC architecture that mirrors telemetry from untrusted public/honeypot servers into an internal bridge's `bowery_edge_events` SQLite store with zero inbound firewall holes. |
+| **Edge Diode (`[edge]` / `[bridge]`)** | Two-hop outbound-only QUIC architecture enforcing unidirectional flow via RFC 9000 `0`-stream credits and custom X.509 OID `1.3.6.1.4.1.59999.1.1` Zero-RTT capability grants. |
 | **`Episode`** | One logical security event across its lifecycle—linking the initial pre-filter alert together with later Whisper confirmations, `Familiar`/`Habitual` damping, and LLM explanations. |
 | **`Familiar` & `Habitual`** | Neighbor answers meaning *"we have that same package at another build"* (`Familiar`) or *"we touch that same watched file on a different timer schedule"* (`Habitual`)—damping prevalence noise without ever excusing tampered system binaries. |
-| **`Fingerprint`** | `SHA-256` of an Ed25519 public key (64 lowercase hex chars)—the permanent cryptographic identity of every agent, dropbox, and operator. |
-| **`HostSeed` / `OrgMasterSeed`** | Split-key honeytoken secrets: `OrgMasterSeed` stays offline on your laptop, deriving a unique `HostSeed` per server so rooting Host A reveals zero decoys on Host B. |
-| **`LogWitness`** | Neighbor check over gossiped, Ed25519-signed `events.db` sequence numbers that raises `evade.event_log_rollback` if root wipes or truncates a host's event log. |
-| **`MembershipGrant`** | Offline operator-signed admission ticket (`bowery trust grant`): `--role mesh` admits internal peers; `--role edge` admits untrusted DMZ hosts exclusively to `bowery-dropbox`. |
-| **`SealedBox`** | Ephemeral-static X25519 + HKDF-SHA256 + ChaCha20-Poly1305 encrypted frame (`0x01 \|\| eph_pk \|\| nonce \|\| ciphertext \|\| tag`) blinding `bowery-dropbox` to edge telemetry. |
-| **`SETTLE` Guard** | `2-second` pause before asking a peer to corroborate an inbound connection, ensuring the peer's async SQLite WAL writer has committed its outbound half first. |
-| **Tier-1 / Tier-2 Fingerprint** | Tier-2 is a binary's full 32-byte `SHA-256`; Tier-1 is an 8-byte domain-hashed truncation placed into gossiped `BloomAdvert` summaries. |
+| **`Fingerprint`** | `SHA-256` of an ML-DSA-65 public key (64 lowercase hex chars)—the permanent post-quantum cryptographic identity of every agent, dropbox, and operator. |
+| **`HostSeed` / `OrgMasterSeed`** | Stateless Juels–Rivest Honeychecker split-key secrets: `OrgMasterSeed` stays offline on your laptop, deriving a unique `HostSeed` per server so rooting Host A reveals zero decoys on Host B. |
+| **`LogWitness`** | Neighbor check over gossiped, ML-DSA-65-signed `events.db` sequence numbers that raises `evade.event_log_rollback` if root wipes or truncates a host's event log. |
+| **`MembershipGrant`** | Offline operator-signed admission ticket (`bowery trust grant`): `--role mesh` (`v1` domain) admits internal peers; `--role edge` (`v2` domain) admits untrusted DMZ hosts exclusively to `bowery-dropbox`. |
+| **`ML-DSA-65` & `ML-KEM-768`** | NIST FIPS 204 / FIPS 203 Module-Lattice post-quantum signature and key-encapsulation primitives protecting every Bowery identity, TLS 1.3 pin, and `SealedBox` against harvest-now/decrypt-later attacks. |
+| **`pidfd` Task Pinning** | Linux `pidfd_open(2)` + `pidfd_send_signal(2)` pattern that binds `SIGKILL` to a kernel `struct pid` allocation (verified against `PF_KTHREAD` and `starttime`), eliminating PID-wraparound TOCTOU races. |
+| **`SealedBox` & Forward Ratchet** | `ML-KEM-768` + `HKDF-SHA256` + `ChaCha20-Poly1305` envelope (`0x02 \|\| kem_ct \|\| nonce \|\| ciphertext \|\| tag`) paired with an irreversible per-batch `SHA-256` symmetric ratchet for on-host forward integrity. |
+| **`SETTLE` Guard** | `2-second` pause before asking a peer to corroborate an inbound connection (whose kernel `NET_RX_SOFTIRQ` context reports `pid = 0`), ensuring the peer's async SQLite WAL writer has committed its outbound half first. |
+| **Tier-1 / Tier-2 Fingerprint** | Two-tier `k`-anonymity scheme: Tier-2 is a binary's full 32-byte `SHA-256`; Tier-1 is an 8-byte domain-hashed truncation (`2^192`-to-1 collision space) placed into 65,536-bit Kirsch–Mitzenmacher `BloomAdvert` summaries. |
+| **`W^X` (`MemoryDenyWriteExecute`)** | Hardware/seccomp invariant forbidding memory pages that are simultaneously writable and executable—why Bowery pairs `seccomp` `W^X` with `libyara`'s bytecode VM instead of a JIT engine. |

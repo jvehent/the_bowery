@@ -72,7 +72,7 @@ Not every Linux machine in your infrastructure belongs in the same trust tier. B
 │  Mesh Peers (default)    │                 │    bowery-dropbox    │                 │  Edge Nodes ([edge])     │
 │  • Gossip on UDP/9901    │                 │    • UDP/443 broker  │                 │  • NO inbound listeners  │
 │  • Whisper on UDP/9902   │                 │    • RAM rings only  │◄── Outbound ────│  • NO gossip / peer list │
-│  • Answer SQL --fanout   │                 │    • Zero keys held  │    QUIC (443)   │  • Seals to Bridge X25519│
+│  • Answer SQL --fanout   │                 │    • Zero keys held  │    QUIC (443)   │  • Seals via ML-KEM-768  │
 └────────────▲─────────────┘                 └──────────▲───────────┘                 └──────────────────────────┘
              │                                          │
              │ Gossip + Whisper                         │ Outbound QUIC (443)
@@ -80,13 +80,13 @@ Not every Linux machine in your infrastructure belongs in the same trust tier. B
 ┌──────────────────────────┐                            │
 │  Bridge Node ([bridge])  │────────────────────────────┘
 │  • Full Mesh Peer        │  Drains & decrypts SealedBoxes, mirrors
-│  • Holds X25519 SealKey  │  into bowery_edge_events, proxies whisper Q&A
+│  • Holds ML-KEM SealKey  │  into bowery_edge_events, proxies whisper Q&A
 └──────────────────────────┘
 ```
 
 - **Standard Mesh Peer (default)**: Participates in UDP/9901 gossip discovery and UDP/9902 QUIC mTLS whisper rounds. Best for trusted server fleets, homelabs, and corporate LANs or Tailscale tailnets.
-- **Edge Diode Node (`[edge] enabled = true`)**: Closes UDP/9901 and UDP/9902 completely. Opens a client-only outbound QUIC connection (`UDP/443`, `h3` ALPN) to `bowery-dropbox`, streaming forward-ratcheted, X25519-encrypted batches. Best for public web proxies, bastion hosts, customer-facing VMs, and honeypots where root compromise is assumed.
-- **Internal Bridge (`[bridge] enabled = true`)**: A standard internal mesh peer that *also* dials `bowery-dropbox` outbound every `500ms`, decrypts edge batches with its private X25519 `SealKey`, mirrors edge telemetry to `/var/lib/bowery/edge-logs/<edge_fp>.db`, and runs one-way proxy whisper rounds on the edge node's behalf.
+- **Edge Diode Node (`[edge] enabled = true`)**: Closes UDP/9901 and UDP/9902 completely. Opens a client-only outbound QUIC connection (`UDP/443`, `h3` ALPN) to `bowery-dropbox`, streaming forward-ratcheted, ML-KEM-768-encrypted batches. Best for public web proxies, bastion hosts, customer-facing VMs, and honeypots where root compromise is assumed.
+- **Internal Bridge (`[bridge] enabled = true`)**: A standard internal mesh peer that *also* dials `bowery-dropbox` outbound every `500ms`, decrypts edge batches with its private ML-KEM-768 `SealKey`, mirrors edge telemetry to `/var/lib/bowery/edge-logs/<edge_fp>.db`, and runs one-way proxy whisper rounds on the edge node's behalf.
 
 > **Tip:** `[edge]` and `[bridge]` are mutually exclusive on a single host—an agent will refuse to boot if both are set `enabled = true`, preventing accidental bridging across your own isolation boundary.
 
@@ -132,5 +132,5 @@ If you are reading or extending the source tree, the repository is organized so 
 
 - **Sensors & Storage**: `bowery-ebpf-loader` (tracepoint format verifier, custom BTF parser, ring-buffer drains), `bowery-events` (event schema + `/proc` enrichment), `bowery-eventlog` (bounded WAL SQLite history), and `bowery-baseline` (binary & network-destination SQLite baseline).
 - **Detection & Deception**: `bowery-analysis` (rarity scorer, `dpkg` provenance, process lineage, `sudo`/`pkexec` escalation, 38 file/credential rules, beacons, mass-writes, Achlioptas role vectors, silences, and the self-checking MITRE ATT&CK table) and `bowery-honeytokens` (split-key HKDF lure synthesis + 5-encoding Aho-Corasick DLP screener).
-- **Mesh & Cryptography**: `bowery-crypto` (Ed25519 identities, X25519 `SealedBox`, forward-secure key ratchet), `bowery-proto` (Protocol Buffer schemas), `bowery-mesh` (`chitchat` gossip wrapper), and `bowery-whisper` (mTLS SPKI pinning, QUIC connection pool, replay guard, Q&A, corroboration, grants, and revocations).
-- **Query, AI & Enforcement**: `bowery-sql` (`SELECT`-only `rusqlite` sandbox), `bowery-tables` (13 `/proc` & `/etc` host tables + 7 `bowery_file_*` functions), `bowery-llm` (Qwen3 & Gemma 4 `llama.cpp` adapters), `bowery-yara` (`libyara` bytecode scanner), `bowery-response` (`pidfd` process kill, BPF-LSM coordination, hash-chained Ed25519 audit log), and `bowery-buildinfo` (git commit + `-dirty` version stamping).
+- **Mesh & Cryptography**: `bowery-crypto` (ML-DSA-65 identities, ML-KEM-768 `SealedBox`, forward-secure key ratchet), `bowery-proto` (Protocol Buffer schemas), `bowery-mesh` (`chitchat` gossip wrapper), and `bowery-whisper` (mTLS SPKI pinning, QUIC connection pool, replay guard, Q&A, corroboration, grants, and revocations).
+- **Query, AI & Enforcement**: `bowery-sql` (`SELECT`-only `rusqlite` sandbox), `bowery-tables` (13 `/proc` & `/etc` host tables + 7 `bowery_file_*` functions), `bowery-llm` (Qwen3 & Gemma 4 `llama.cpp` adapters), `bowery-yara` (`libyara` bytecode scanner), `bowery-response` (`pidfd` process kill, BPF-LSM coordination, hash-chained ML-DSA-65 audit log), and `bowery-buildinfo` (git commit + `-dirty` version stamping).

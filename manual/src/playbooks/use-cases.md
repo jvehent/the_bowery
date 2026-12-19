@@ -66,7 +66,7 @@ Every host sees 3 pinned neighbors, knows exactly 1 neighbor shares its raw ELF 
 
 ### Step 1: Stand Up `bowery-dropbox` in the DMZ & Enable `[bridge]` on `otter1`
 
-On an isolated DMZ micro-VM (`203.0.113.10`, UDP port `443` open, zero Tailscale or internal routes), launch `bowery-dropbox --config /etc/bowery/dropbox.toml` listing your operator pubkey and `otter1`'s Ed25519 pubkey. On `otter1`, generate `/var/lib/bowery/bridge-seal.key` (`sudo bowery key generate-seal ...`) and enable `[bridge]` polling `203.0.113.10:443` every `500ms`.
+On an isolated DMZ micro-VM (`203.0.113.10`, UDP port `443` open, zero Tailscale or internal routes), launch `bowery-dropbox --config /etc/bowery/dropbox.toml` listing your operator pubkey and `otter1`'s ML-DSA-65 pubkey. On `otter1`, generate `/var/lib/bowery/bridge-seal.key` (`sudo bowery key generate-seal ...`) and enable `[bridge]` polling `203.0.113.10:443` every `500ms`.
 
 ### Step 2: Lock `dmz-bait-1` Into `[edge]` Diode Mode With Honeytokens
 
@@ -89,7 +89,7 @@ dropbox_fp             = "<DROPBOX_FP>"
 dropbox_pubkey_b64     = "<DROPBOX_PUBKEY_B64>"
 grant_path             = "/etc/bowery/edge-grant.b64"
 bridge_fp              = "<OTTER1_FP>"
-bridge_seal_pubkey_b64 = "<OTTER1_X25519_SEAL_PUBKEY_B64>"
+bridge_seal_pubkey_b64 = "<OTTER1_ML_KEM_768_SEAL_PUBKEY_B64>"
 sni                    = "cdn-metrics.example.com"
 allow_reverse_sql      = true
 ```

@@ -18,7 +18,7 @@ $ bowery-console \
     --operator-key ~/.bowery/operator.key \
     --agent-addr 100.64.0.10:9902 \
     --agent-fp 25781c94907396bd... \
-    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --agent-pubkey-b64 <AGENT_ML_DSA_65_PUBKEY_B64> \
     --chat-model ~/.bowery/models/gemma-4-e2b-it-q4_k_m.gguf
 ```
 
@@ -75,7 +75,7 @@ $ bowery-web \
     --operator-key ~/.bowery/operator.key \
     --agent-addr 100.64.0.10:9902 \
     --agent-fp 25781c94907396bd... \
-    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --agent-pubkey-b64 <AGENT_ML_DSA_65_PUBKEY_B64> \
     --cluster-id prod-eu
 The Bowery — browser console on http://127.0.0.1:8787
 ```

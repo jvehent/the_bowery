@@ -60,6 +60,17 @@ $ shred -u /tmp/web-1.honeytoken.seed
 
 And what if an operator runs `SELECT * FROM bowery_honeytokens` across the fleet? Neither `baseline.db` nor the SQL table **ever** stores or prints raw decoy credentials—only a blinded SHA-256 digest (`SHA-256("bowery/ht-blind/v1\0" || token)`), so querying your honeytoken inventory can never leak live trap values.
 
+### Concept Explainer: The Juels–Rivest Honeychecker Problem—Made Stateless With Split Keys
+
+In 2013, cryptographers Ari Juels and Ronald Rivest formalized a fundamental paradox of deceptive credentials (*Honeywords*): **to detect when a decoy credential is stolen and used, the defender has to know what the decoy credential is—yet wherever you store that list of decoys becomes the single most valuable file for an attacker to steal!**
+
+Classic architectures solve this by introducing a separate, heavily fortified network server called a **Honeychecker**: endpoints hold hashes or opaque blobs and make live RPCs to the central Honeychecker to ask *"was credential X one of our traps?"* In a backend-free system like The Bowery, running a central Honeychecker server would violate Rule #1 (no central single point of failure).
+
+Split-key `HMAC-SHA256` derivation turns the Honeychecker into **pure offline math**:
+- Your `OrgMasterSeed` on your laptop is the logical Honeychecker root, and it never touches a network socket.
+- Because `HMAC-SHA256` is a pseudorandom function (PRF), giving `web-1` its derived `HostSeed = HMAC(OrgMasterSeed, "bowery/ht-host/v1\0" || web1_fp)` gives `web-1` everything it needs to deterministically generate and screen its own epochs (`epoch 1, 2, 3...`), while giving an attacker who steals `web-1`'s `HostSeed` **zero mathematical path** backward to `OrgMasterSeed` or sideways to `db-1`'s `HostSeed`.
+- Even better, if you want `db-1` (a high-value internal database) to recognize credentials stolen from `web-1` (`honeytoken.fleet_replay`), you hand `db-1` **only `web-1`'s scoped `HostSeed`**. `db-1` can now reconstruct `web-1`'s tokens across epochs `1..=8` locally in RAM—with zero network round trips and still zero exposure of `OrgMasterSeed` or any third server!
+
 ---
 
 ## 2. Ten High-Flatness Credential Templates & Anti-Enumeration Tricks
@@ -70,6 +81,19 @@ Bowery's lure synthesizer (`templates.rs`) neutralizes all of them:
 - **Inconspicuous FHS Placement**: Preset decoys default to **`/var/opt/runtime`** with mode `0644` (world-readable on purpose, so non-root web shells and coding agents can read them and swallow the bait!). `/etc/bowery/agent.toml` is auto-locked to `0600` (`O_NOFOLLOW`), and any attempt by an unprivileged user to `cat /etc/bowery/agent.toml` to check where lures live trips `sys_enter_openat` *before* kernel `-EACCES`, firing **`recon.read_bowery_config` (`0.95`)**!
 - **Organic Backdated Timestamps**: Every deployed lure file has its `atime` and `mtime` deterministically backdated between **3 and 45 days** into the past, and its kernel inode is inserted into `HONEYTOKEN_INODES` *before* the atomic `rename()` puts the filename in place (zero race window!).
 - **First-256-Byte, JSON-Safe Flatness**: Rejection-sampled HKDF streams guarantee zero statistical modulo bias. Primary tokens always appear in the **first 256 bytes** of the file (even `kubeconfig` puts `users:` above `clusters:` so `head -n 10` or truncated AI `read_file` tool previews always ingest the secret!), and exclude whitespace and `" \ / < > &` so JSON/YAML/shell escaping never mutates a character.
+
+#### Concept Explainer: What "High-Flatness" & Rejection Sampling Mean (Why `byte % 62` Betrays Fake Keys)
+
+Why does Bowery go out of its way to use **rejection sampling** when generating synthetic GitHub tokens (`ghp_<36 Base62 chars>`) instead of the one-liner every developer writes first: `ALPHABET[random_byte % 62]`?
+
+Do the division on a single random byte (`0..=255`, 256 possible outcomes) mapped onto a 62-character Base62 alphabet (`A–Z`, `a–z`, `0–9`):
+- `62 × 4 = 248`. Bytes `0..=247` wrap evenly across all 62 characters **4 times each**.
+- What happens to the remaining **8 byte values (`248..=255`)**? Under `% 62`, they wrap back around to indices `0..=7` (`'A'` through `'H'`)!
+- That means `'A'..'H'` appear with probability `5/256` (`1.953%`), while `'I'..'9'` appear with probability `4/256` (`1.562%`)—a **25% relative frequency bias**! Across a handful of tokens, an adversary or automated entropy classifier running a simple chi-squared "flatness" test can spot biased decoys and skip them.
+
+Bowery's HKDF token synthesizer guarantees **exact uniform flatness** across every credential alphabet:
+- For power-of-two alphabets—Base32 (`32 = 2^5`, used in AWS `AKIA...` IDs and SSH bastion hostnames) and Base64url / AWS-safe Base64 (`64 = 2^6`)—masking bits directly (`byte & 31` or `byte & 63`) divides `256` with zero remainder.
+- For Base62 (`62`), Bowery checks `if byte < 248 { emit ALPHABET[byte % 62] } else { discard and draw next HKDF byte }`. Every character in every decoy has the exact `1/62` uniform distribution of a real provider-minted secret.
 
 ### Choosing Presets and Custom Boundary Lures
 
@@ -134,6 +158,36 @@ In a single linear `O(n)` byte pass over `ProcessExec.args`—at the **very top 
 1. It fires **`honeytoken.token_used_in_exec` (`1.00`)** (or **`honeytoken.fleet_replay` (`1.00`)** if the token came from a peer host configured under `[[honeytokens.peers]]`!).
 2. It overwrites the matched bytes in-place with **`<REDACTED:honeytoken:25781c949073:payments-dotenv:gen-1>`** so your own `bowery_events` table and email digests never leak decoy values.
 
+### Concept Explainer: Visualizing 3-Phase Base64 Alignment & Why an Aho-Corasick DFA Runs in Constant Time Per Byte
+
+At first glance, *"detecting a Base64-encoded secret buried anywhere inside a larger Base64 blob without ever Base64-decoding the input"* sounds like magic. One ASCII diagram makes the trick completely obvious.
+
+Base64 slices an input stream into **3-byte (24-bit) blocks**, turning each 3-byte block into 4 printable characters. Suppose our secret starts with `"sk-ant-api03"`. Depending on how many bytes came *before* our secret in the file being encoded (`KEY=` is 4 bytes, `4 mod 3 = 1`; `TOKEN=` is 6 bytes, `6 mod 3 = 0`), the 3-byte grouping lands in one of **exactly three phase alignments**:
+
+```text
+Phase 0 (preceded by 0, 3, 6... bytes -> offset % 3 == 0):
+  Raw 3-byte blocks:   [ s  k  - ] [ a  n  t ] [ -  a  p ] [ i  0  3 ] ...
+  Base64 output:        c2st        YW50        LWFw        aTAz           ──► needle: "c2stYW50LWFwaTAz..."
+
+Phase 1 (preceded by 1, 4, 7... bytes, e.g. "K=sk-ant..." -> offset % 3 == 1):
+  Raw 3-byte blocks:   [ ?  s  k ] [ -  a  n ] [ t  -  a ] [ p  i  0 ] ...
+  Base64 output:        ??ty        LWFu        dC1h        cGkw           ──► trim contaminated first 2 chars
+                                                                               needle: "tyLWFudC1hcGkw..."
+
+Phase 2 (preceded by 2, 5, 8... bytes, e.g. "ID=sk-ant..." -> offset % 3 == 2):
+  Raw 3-byte blocks:   [ ?  ?  s ] [ k  -  a ] [ n  t  - ] [ a  p  i ] ...
+  Base64 output:        ???z        ay1h        bnQt        YXBp           ──► trim contaminated first 3 chars
+                                                                               needle: "zay1hbnQtYXBp..."
+```
+
+Notice what happens at Phase 1 (`[? s k]`): the unknown byte `?` before our token contaminates the first two Base64 characters (`6 + 2 = 8` bits), while the remaining 16 bits (`s k`) deterministically fix the **3rd and 4th Base64 characters (`ty`)** and every character after them up to the final partial 3-byte block! And after Phase 2 (`offset % 3 == 2`), adding one more preceding byte (`offset % 3 == 0`) wraps right back to Phase 0!
+
+By pre-computing those three interior substrings (in both standard `+/` and URL-safe `-_` Base64) alongside raw ASCII and lowercase/uppercase hex—up to 9 literal byte patterns per token—Bowery turns multi-encoding DLP into pure exact-substring matching.
+
+To search hundreds of patterns at once without slowing down `execve` enrichment, Bowery compiles all of them into a single **Aho–Corasick Deterministic Finite Automaton (`AhoCorasickKind::DFA`)** with SIMD heuristic prefiltering deliberately turned *off* (`prefilter(false)`):
+- Unlike regular-expression NFAs that backtrack, or multi-needle loops that scan `argv` once per secret, a full Aho–Corasick DFA pre-computes a flat state-transition table `next_state = table[current_state][input_byte]`.
+- Scanning a 4 KiB command line performs **exactly 4,096 array lookups**—whether the DFA holds 10 patterns or 2,000 peer-replay patterns—guaranteeing rock-steady, worst-case `O(n)` throughput immune to algorithmic-complexity DoS.
+
 ---
 
 ## 4. Watching All Four Tripwires Work Live
@@ -185,3 +239,12 @@ When you are ready to move from silent deception to instant active containment, 
 - **`"poison-and-alert"` (default)**: Lets the read succeed (poisoning the intruder's or rogue LLM's context), rotates the lure, and alerts at `1.0`. Never kills processes.
 - **`"poison-and-kill"`**: Lets the initial file read succeed, and the instant any process *uses* the token in `exec` or connects to `canary_listen_addr`, terminates that PID via race-free `pidfd` `SIGKILL` and writes a signed `AuditEnvelope`.
 - **`"deny-and-kill"`**: On BPF-LSM hosts (`lsm/file_open`, with `CAP_MAC_ADMIN` + `CAP_SYS_ADMIN`), **blocks the `openat` syscall inside the kernel with `-EACCES`** so zero bytes are read—*even by a root-owned container process*—alerts at `1.0`, and immediately `pidfd` `SIGKILL`s the reader! (On non-LSM ARM/Pi kernels, it degrades gracefully to userspace `pidfd` `SIGKILL` + `1.0` alert.)
+
+#### Concept Explainer: Why "Transcript Poisoning" Works Against Autonomous AI Agents
+
+Why is Bowery's default honeytoken posture called **`"poison-and-alert"`**—allowing the decoy read to succeed and even returning a synthetic `"debug_trace_token"` inside an HTTP `401 Unauthorized` JSON error on the loopback canary port—rather than always returning `-EACCES` immediately?
+
+Think about how an autonomous LLM agent (`ReAct` / tool-calling loop in harnesses like Claude Code, Codex, Cursor, or OpenHands) actually executes tasks:
+1. Every time the agent invokes a file-read tool or runs `curl`, the harness appends the raw stdout/JSON response straight into the LLM's **conversation context window (its transcript)**.
+2. Unlike a cautious human intruder who inspects an error message and stops, an autonomous goal-seeking model sees `{"error":"unauthorized","debug_trace_token":"sk-ant-api03-9LmQ2..."}` or `DATABASE_URL=postgresql://...@127.0.0.1:15432/prod` inside its context window and immediately reasons: *"Let me retry authenticating using that token / connection string!"*
+3. On its very next turn, the AI copies the poisoned string out of its context window into a `bash` / `psql` / `curl` command—tripping the 5-encoding `exec` DFA, linking the network/command attempt back to the exact decoy file it read seconds earlier, and (in `"poison-and-kill"` mode) triggering verified `pidfd` termination on active misuse!

@@ -41,7 +41,7 @@ db-1         Ubuntu 24.04.1 LTS
 
 | Path | Purpose |
 |---|---|
-| `operator.key` (`0600`) | Your Ed25519 private signing key. Guard it like an SSH root key. |
+| `operator.key` (`0600`) | Your ML-DSA-65 private signing key. Guard it like an SSH root key. |
 | `honeytoken-master.seed` (`0600`) | Offline 256-bit `OrgMasterSeed` for deriving per-host decoy seeds. |
 | `peers.toml` | Maps 64-hex agent fingerprints to friendly names (`otter1`) and pubkeys so `--fanout` chunks verify automatically. |
 | `alerts.db` (`0600`) | Durable SQLite archive filled automatically whenever `bowery notify` or `bowery-console` polls your fleet. |
@@ -120,11 +120,11 @@ $ bowery exec sql "${BSQL_RELAY[@]}" --fanout --verbose-whisper --sql "SELECT 1"
 
 | Command | Key Flags & Usage |
 |---|---|
-| **`bowery key generate`** | `--out <path>` — Generate a mode-`0600` Ed25519 identity key (refuses to overwrite). |
+| **`bowery key generate`** | `--out <path>` — Generate a mode-`0600` ML-DSA-65 identity key (refuses to overwrite). |
 | **`bowery key fingerprint`** | `<path>` — Print 64-char lowercase hex SHA-256 fingerprint. |
-| **`bowery key info`** | `<path>` — Print both hex fingerprint and base64 Ed25519 public key. |
-| **`bowery key generate-seal`** | `--out <path>` — Generate a mode-`0600` X25519 `SealKey` for an internal `[bridge]`. |
-| **`bowery key seal-info`** | `<path>` — Print base64 X25519 `SealPublicKey` for `[edge] bridge_seal_pubkey_b64`. |
+| **`bowery key info`** | `<path>` — Print both hex fingerprint and base64 ML-DSA-65 public key. |
+| **`bowery key generate-seal`** | `--out <path>` — Generate a mode-`0600` ML-KEM-768 `SealKey` for an internal `[bridge]`. |
+| **`bowery key seal-info`** | `<path>` — Print base64 ML-KEM-768 `SealPublicKey` for `[edge] bridge_seal_pubkey_b64`. |
 | **`bowery doctor`** | `[--json]` — Audit kernel version, BTF, `tracefs`, `bpffs`, `BPF-LSM`, and SQL smoke tests. |
 | **`bowery peers`** | `add --name <n> --fp <hex> --pubkey-b64 <b64> [--addr host:9902]` · `remove --fp <hex>` · `list` · `check --operator-key <k> [--timeout 5s]`. |
 | **`bowery trust grant`** | `--operator-key <k> --agent-fp <hex> [--cluster-id bowery] [--role mesh\|edge] [--valid-for 365d] [--out grant.b64]` (works offline). |
@@ -142,4 +142,4 @@ $ bowery exec sql "${BSQL_RELAY[@]}" --fanout --verbose-whisper --sql "SELECT 1"
 | **`bowery notify`** | `[--config ~/.bowery/notify.toml] [--dry-run] [--html-out /tmp/preview.html] [--no-archive]` — Drain manifest, archive to `alerts.db`, and mail digest. |
 | **`bowery vt`** | `<sha256> [--api-key-file ~/.bowery/virustotal.key]` — Hash-only VT lookup (exits `0` clean, `1` flagged, `2` unknown/error). |
 | **`bowery model`** | `list` · `fetch <qwen3-0.6b-q4_k_m \| gemma-4-e2b-it-q4_k_m> [--out <dir>] [--force]`. |
-| **`bowery audit verify`** | `<audit.jsonl> <--pubkey-b64 <b64> \| --pubkey-from <identity.key>> [--json]` — Verify Ed25519 hash chain. |
+| **`bowery audit verify`** | `<audit.jsonl> <--pubkey-b64 <b64> \| --pubkey-from <identity.key>> [--json]` — Verify ML-DSA-65 hash chain. |

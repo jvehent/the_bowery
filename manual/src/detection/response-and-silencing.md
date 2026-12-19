@@ -65,23 +65,60 @@ Never trust a raw integer PID when sending `SIGKILL`. Between the instant an eve
 > **From the Field — Why `Failed` and `Suppressed` Are Separate Words:**
 > Early on, `bowery-agent.service` lacked `CAP_KILL` in its systemd capability bounding set. Whenever the agent tried to kill a malicious process owned by `www-data`, `kill` returned `EPERM`—and an early audit mapper recorded it as `Suppressed`, making a broken capability look like a deliberate policy decision! Today, `bowery-agent.service` includes `CAP_KILL`, and any kernel error records explicitly as `Failed` so broken containment never masquerades as policy.
 
+#### Concept Explainer: The Unix PID-Wraparound TOCTOU Race & Kernel `pidfd` Pinning
+
+Why has `kill(pid, SIGKILL)` been quietly dangerous in Unix daemons since the 1970s?
+
+Because a Unix Process ID (`pid_t`) is **not an object capability**—it is an ephemeral row number in a small circular integer table (`/proc/sys/kernel/pid_max` defaults to `32,768` on many Linux distributions, and `4,194,304` on others). When an adversary wants to weaponize a naive EDR responder into knocking over your own production database, or when a short-lived exploit binary simply exits right before your quorum round completes, a classic **Time-of-Check-to-Time-of-Use (TOCTOU)** race opens up:
+
+```text
+Naive kill(pid, SIGKILL) Under a Fork-Storm PID Wraparound:
+───────────────────────────────────────────────────────────
+  t = 0.0 ms   PID 18422 (/tmp/.dropper) trips rule + triggers Whisper round
+  t = 4.1 ms   /tmp/.dropper finishes staging & calls exit(0)
+  t = 4.2 ms   Attacker fork-loop burns 32,767 PIDs in ~120 ms, wrapping counter
+  t = 128 ms   PostgreSQL forks a fresh backend worker ──► assigned PID 18422!
+  t = 135 ms   Naive responder checks /proc or fires kill(18422, SIGKILL)
+               ──► PostgreSQL crashes; corrupted shared-memory recovery ensues!
+
+
+Bowery's pidfd-Pinned Kill Sequence (Linux 5.3+ pidfd_open + pidfd_send_signal):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1: fd = syscall(SYS_pidfd_open, 18422, 0)
+          └─ Acquires a file descriptor pointing directly to the kernel's
+             reference-counted `struct pid` allocation in slab memory—NOT the number!
+  Step 2: Inspect /proc/18422/stat & /proc/18422/exe WHILE holding `fd`:
+          ├─ Reject if `flags & PF_KTHREAD != 0` (unforgeable kernel thread bit)
+          ├─ Reject if `starttime` != episode's recorded task birth tick!
+          └─ Reject if `(dev, ino)` morphed into a protected system binary
+  Step 3: syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0)
+          └─ Kernel delivers SIGKILL to the EXACT `struct pid` referenced by `fd`.
+             If the original task exited at t = 134.999 ms (even one nanosecond
+             after Step 2!), `fd` points to a dead `struct pid` and returns `ESRCH`
+             (`AlreadyGone`)—the newly spawned PostgreSQL PID 18422 is untouched!
+```
+
+Think about why **both** `pidfd_open(2)` **and** the `starttime` check after acquiring `fd` are essential:
+- Checking `starttime` *after* `pidfd_open` proves that PID reuse did not happen *before* `pidfd_open` grabbed its kernel reference.
+- Calling `pidfd_send_signal` on `fd` guarantees that PID reuse *after* the `/proc` checks cannot redirect the signal, because `fd` is bound to the kernel's underlying `struct pid` pointer rather than the integer `18422`. Together, the check-to-use window shrinks to **mathematical zero**.
+
 ---
 
 ## 2. Tamper-Evident Hash-Chained Audit Logs (`bowery audit verify`)
 
 Every action attempt—whether `Executed`, `would_execute` (`dry-run`), `AlreadyGone`, `Suppressed`, or `Failed` (including honeytoken `poison-and-kill` / `deny-and-kill` kills)—writes an `fsync`ed JSON line to `/var/log/bowery/audit.jsonl`.
 
-Signing each line individually with the host's Ed25519 key prevents an attacker from *forging* lines, **unless** they simply delete inconvenient lines with `sed -i '/dropper/d' audit.jsonl`! To make line deletion and reordering immediately obvious, `AuditRecord` v2 links every record into a **per-host cryptographic hash chain** via monotonic `seq` (`0, 1, 2...`) and `prev_sig_hex` (the previous entry's 64-byte Ed25519 signature).
+Signing each line individually with the host's ML-DSA-65 key prevents an attacker from *forging* lines, **unless** they simply delete inconvenient lines with `sed -i '/dropper/d' audit.jsonl`! To make line deletion and reordering immediately obvious, `AuditRecord` v3 links every record into a **per-host cryptographic hash chain** via monotonic `seq` (`0, 1, 2...`) and `prev_sig_hex` (the previous entry's 3,309-byte ML-DSA-65 signature).
 
 Verify an audit log anytime from your workstation:
 
 ```bash
 $ bowery audit verify /tmp/pulled-web1-audit.jsonl \
-    --pubkey-b64 MCowBQYDK2VwAyEA...
+    --pubkey-b64 <AGENT_ML_DSA_65_PUBKEY_B64>
 ```
 
 ```text
-verified 18 audit envelope(s) for host 25781c94907396bd... (seq 0..=17, hash-chain intact)
+audit log /tmp/pulled-web1-audit.jsonl: 18 entries, 18 ok, 0 failed
 ```
 
 If a single line was deleted, edited, or reordered, `bowery audit verify` pinpoints the broken `seq` / `prev_sig_hex` link and exits non-zero.
@@ -101,7 +138,7 @@ $ bowery alerts silence ep-7b29c41f \
     --operator-key ~/.bowery/operator.key \
     --agent-addr 100.64.0.10:9902 \
     --agent-fp 25781c94907396bd... \
-    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --agent-pubkey-b64 <AGENT_ML_DSA_65_PUBKEY_B64> \
     --cluster-id prod-eu \
     --reason "nightly pg_dump wrapper reads /var/backups/.pgpass" \
     --expires 90d \
@@ -132,3 +169,19 @@ Look at what just protected you:
    SELECT id, rule_id, exe_path, weight, matched, reason FROM bowery_silences ORDER BY matched DESC;
    ```
 6. **CRDT `unsilence` Across Offline Nodes**: Need to undo a silence across a multi-hop mesh? `bowery alerts unsilence sil-9a04c1... --fanout` **re-issues the identical pattern with a newer timestamp at `weight = 1.0`** instead of deleting a row—guaranteeing every peer converges cleanly even across temporary network partitions!
+
+### Concept Explainer: State-Based CRDTs, Specificity Lattices & Why Leaderless Meshes Hate `DELETE`
+
+If you have ever built a peer-to-peer system without a central Postgres server, you quickly discover one of distributed computing's nastiest traps: **deleting things across partitioned nodes causes zombie resurrections**.
+
+Imagine `db-2` is rebooting for a kernel update at `14:00` when you decide a silence (`sil-9a04c1...`, `weight = 0.0`) was too broad and run `DELETE` across the mesh. `web-1` and `db-1` delete the row from disk. Five minutes later, `db-2` boots back up still holding `sil-9a04c1...`! Worse, if peers ever reconcile state via anti-entropy gossip, `db-2` looks like it possesses a valid operator-signed rule that `web-1` is "missing"—and your deleted blind spot quietly resurrects itself across the entire cluster.
+
+Distributed databases usually solve this with **tombstones** ("grave-marker" records announcing *"ID X was deleted at timestamp T"*), which creates a second headache: when is it ever safe to garbage-collect a tombstone if a node might have been offline for weeks?
+
+`SilenceSet` (`crates/bowery-analysis/src/silence.rs`) sidesteps both zombie resurrections and immortal tombstones by combining **three algebraic properties**:
+
+1. **Length-Prefixed Content Addressing (`sil-<32hex>`)**: You never pick a silence's ID. Instead, `SilenceSpec::id` hashes `[len || cluster_id, len || rule_id, len || exe_sha256_hex, len || exe_path, len || host_fp_hex]` with `SHA-256` (length-prefixing prevents `rule="a", path="bc"` from ever colliding with `rule="ab", path="c"`). Any two operators anywhere on Earth expressing the exact same four-tuple pattern derive the **exact same `sil-<32hex>` register key**.
+2. **Last-Writer-Wins (LWW) CRDT Registers + Neutral Identity Element (`weight = 1.0`)**: For each `sil-<32hex>` key, `SilenceSet::insert` keeps whichever signed record carries the strictly higher `issued_unix_ms`. Because alert damping is multiplicative (`score' = score × weight`), **`weight = 1.0` is the multiplicative identity** (`score × 1.0 = score`)! Thus `bowery alerts unsilence` doesn't send an imperative `DELETE` command—it signs a newer state `{ id: sil-9a04c1..., weight: 1.0, issued_unix_ms: T_new }`.
+   - Whether a peer receives `(silence @ T1, unsilence @ T2)`, `(unsilence @ T2, duplicate silence @ T1)`, or three redelivered copies over multi-hop fan-out, **join is commutative, associative, and idempotent**: every node converges to `weight = 1.0`.
+   - Better yet, because `expires_unix_ms` (`≤ 365d`) is mandatory on *every* `Silence` struct, the `weight = 1.0` tombstone naturally sweeps itself out of RAM and disk once `now ≥ expires_unix_ms`—zero permanent tombstone bloat!
+3. **Deterministic Specificity Ordering (`SilenceSet::governing`)**: What if two *different* silences both match the same alert—say, a fleet-wide silence (`host = *`, `constrains() == 3`, `weight = 0.0`) and a bastion-specific override (`host = bastion-1`, `constrains() == 4`, `weight = 1.0`)? Instead of taking `min(weight)` (which would let a broad `0.0` swallow every narrower exception) or depending on HashMap iteration order, Bowery ranks matching live specs by **specificity count (`1..=4` pinned fields), breaking ties by newest `issued_unix_ms`**. The narrower operator judgment always governs.

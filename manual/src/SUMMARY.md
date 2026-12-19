@@ -7,7 +7,7 @@
 # Part I — Architecture & Protocols
 
 - [System Architecture & Workspace Map](architecture/overview.md)
-- [Cryptography, Identity & Envelope Wire Format](architecture/cryptography.md)
+- [Post-Quantum Cryptography, Identity & Envelope Wire Format](architecture/cryptography.md)
 - [Gossip Mesh, QUIC Transport & Enrollment](architecture/mesh-and-transport.md)
 - [Whisper Q&A & Cross-Host Corroboration](architecture/whisper-and-corroboration.md)
 - [Edge Diode & Zero-Knowledge DMZ Relay](architecture/edge-diode.md)

@@ -40,6 +40,24 @@ Before attaching a single tracepoint, `bowery-ebpf-loader` reads the running ker
 - For `sched_process_fork`, it automatically picks the matching BPF entrypoint (`offset 44` vs. `offset 20`), both bundled inside the same ELF.
 - For `sys_enter_openat`, `module_load`, `ptrace`, and `process_vm_writev`, if any field offset ever disagrees with what the BPF program expects, the loader **refuses to attach that probe** (`attached = 0`) so the watchdog raises a loud `probe.sensor_blind` alert instead of serving silent lies.
 
+#### Concept Explainer: Tracepoints vs. BTF (`BPF Type Format`) vs. BPF-LSM (`KRSI`)
+
+Linux kernel observability documentation often tosses around `tracepoints`, `BTF`, `CO-RE`, and `BPF-LSM (KRSI)` as if every systems engineer lives inside kernel mailing lists. Here is how the three mechanisms actually differ—and why Bowery layers them deliberately:
+
+- **Kernel Tracepoints (Stable Event Hooks)**: Tracepoints (`sched_process_exec`, `sys_enter_openat`, `inet_sock_set_state`) are static instrumentation markers placed inside the kernel C source by Linux subsystem maintainers. They work on almost every kernel without special boot flags, and expose a plain-text schema file under `/sys/kernel/tracing/events/.../format` listing the exact byte offset of every argument. Their limitation is that they **only observe** (a tracepoint can never block a syscall) and syscall tracepoints see raw user-supplied path strings rather than resolved kernel VFS inodes.
+- **BTF (`BPF Type Format` — Self-Describing Kernel Structs)**: Historically, if an eBPF program wanted to chase a kernel pointer—like walking `struct linux_binprm *bprm → bprm->file → f_inode → i_ino`—you had to install hundreds of megabytes of `linux-headers-$(uname -r)` and compile C/BPF code *on each target machine*, because kernel struct layouts shift across kernel versions and `CONFIG_*` flags. **BTF** (`/sys/kernel/btf/vmlinux`) solves this by embedding a compact (~5 MiB) binary dictionary of every struct, union, and field byte offset directly inside the running kernel image. Bowery includes its own zero-dependency pure-Rust BTF parser (`crates/bowery-ebpf-loader/src/btf.rs`) that reads `/sys/kernel/btf/vmlinux` at startup, extracts the five exact struct offsets needed to reach `(s_dev, i_ino)`, writes them into an eBPF `EXEC_OFFSETS` array, and sets an atomic `0xB09E_0001` "armed" magic word last so kernel hooks never read half-initialized offsets.
+- **BPF-LSM / KRSI (Synchronous VFS Security Hooks)**: Introduced in Linux 5.7 (*Kernel Runtime Security Instrumentation*), **BPF-LSM** lets eBPF programs attach directly to the same Linux Security Module hooks (`lsm/file_open`, `lsm/bprm_check_security`) used by SELinux and AppArmor. Because LSM hooks fire *after* the kernel VFS has resolved symlinks, hardlinks, and `openat2` relative directory descriptors into a concrete `(device, inode)` pair—and *before* the operation is permitted—a BPF-LSM program returning `-EACCES` or `-EPERM` stops an attacker dead in kernel space. Because some ARM distributions (like Raspberry Pi OS) compile kernels with `CONFIG_BPF_LSM=n`, Bowery treats tracepoints as the universal baseline and activates BPF-LSM automatically whenever `bowery doctor` sees `bpf` in `/sys/kernel/security/lsm`.
+
+#### Concept Explainer: Why Inbound TCP Connections Have `pid = 0` in the Kernel (`softirq` Context)
+
+If you inspect `bowery_events` for `kind = 'connect'`, you will notice a striking asymmetry: **outbound** rows (`direction = 'out'`) carry the exact `pid`, `uid`, and `comm` (`curl`, `ssh`), whereas **inbound** rows (`direction = 'in'`) always record `pid = 0`. Why doesn't the kernel probe just call `bpf_get_current_pid_tgid()` on inbound connections too?
+
+Trace what the CPU is actually doing at both moments:
+- **Outbound (`TCP_CLOSE → TCP_SYN_SENT`)**: A user process calls `connect(fd, ...)`. That CPU core is executing a synchronous system call *on behalf of that thread*, so the kernel's `current` task pointer (`bpf_get_current_pid_tgid()`) reliably names the process opening the socket.
+- **Inbound (`TCP_SYN_RECV → TCP_ESTABLISHED`)**: A remote client sends the final `ACK` packet of the three-way handshake to your server's network card. The NIC fires a hardware interrupt, and the Linux network stack processes that packet inside an asynchronous **software interrupt (`NET_RX_SOFTIRQ`)**—borrowing the stack of *whatever completely unrelated user thread happened to be scheduled on that CPU core at that microsecond*! Calling `bpf_get_current_pid_tgid()` inside `softirq` would randomly frame `postgres`, `systemd-journald`, or `pid 0 (swapper)` for accepting an incoming SSH packet, while the actual `sshd` daemon hasn't even woken from `accept4()` yet.
+
+Leaving inbound `pid = 0` is the only honest answer a single kernel can give—and it is the exact reason Bowery's **`net.inbound_connect` Whisper round** (Chapter 4) asks the *connecting peer* to look up its outbound `connect` row, recovering the true initiating `pid` and `exe_path` from the one machine whose kernel ran in syscall context!
+
 ---
 
 ## 2. Filtering in the Kernel: Catching Credential Reads Without Drowning
@@ -57,6 +75,18 @@ Bowery solves this in `is_secret_path` by anchoring **constant-offset suffix che
 
 > **Tip — Why Syscall-Entry Filtering Catches Unprivileged Snooping Too:**
 > Because `sys_enter_openat` fires when the syscall *enters* the kernel—**before** Linux checks Unix file permissions and returns `-EACCES (Permission denied)`—an unprivileged web user or rogue coding agent running `cat /etc/shadow` or `cat /etc/bowery/agent.toml` triggers an immediate alert *even though the kernel blocked their read*!
+
+#### Concept Explainer: Outsmarting the Linux eBPF Verifier (The 512-Byte Stack Cap & Suffix Anchoring)
+
+Why couldn't Bowery just allocate a `char path[256]` buffer on the stack inside `sys_enter_openat` and write a normal `for` loop scanning for `'/'` to extract the filename? Because eBPF code does not run like normal C or Rust—before a single instruction is allowed into Ring 0, it must pass the **Linux Kernel eBPF Verifier**.
+
+The verifier is an in-kernel static analyzer that performs symbolic execution across **every possible branch path** of your program to prove mathematically that it can never dereference an out-of-bounds pointer, leak uninitialized kernel memory, or loop forever (up to a strict 1-million verified-instruction complexity ceiling). Two hard verifier constraints shaped Bowery's `file` probe:
+
+1. **The 512-Byte Stack Ceiling → Lock-Free `PerCpuArray` Scratchpads**:
+   Every eBPF program in Linux gets a total call stack of **512 bytes**. A single `FileEvent` struct containing a 256-byte path plus PID, flags, and timestamps (`284 bytes`) eats more than half the stack before calling a single helper! To keep stack usage near zero without introducing lock contention across 64 CPU cores, Bowery allocates `PATH_SCRATCH: PerCpuArray<PathBuf256>`. Because eBPF programs run with kernel preemption/migration disabled on their current core, each physical CPU core owns its own private slot in `PerCpuArray`—giving lock-free, zero-stack-cost scratch memory at full hardware speed.
+2. **Verifier Path Explosion → Constant-Offset Suffix Anchoring**:
+   When we first wrote a 256-iteration loop scanning a user path buffer to locate the final `'/'` basename and compare it against 24 credential patterns, **the eBPF verifier chewed on the program for eight seconds and rejected it**! Each conditional branch inside a variable-length string loop multiplies the number of symbolic register states the verifier has to prove safe.
+   Look at what happens when you flip the problem around: `bpf_probe_read_user_str_bytes` already returns the exact NUL-terminated string length `len` (`1..=256`)! To test whether `path` ends with `"/shadow"` (`7` bytes), there is **no loop at all**—you simply check `len >= 7`, index straight to `buf[(len - 7) & 0xFF]`, and compare 7 fixed bytes! Twenty-four constant-offset tail checks compile down to straight-line bounds-masked loads that the verifier proves safe in milliseconds and the CPU executes in nanoseconds.
 
 ---
 
@@ -125,6 +155,6 @@ When you run `SELECT * FROM bowery_events`, `bowery-sql` `ATTACH`es `events.db` 
 
 Wait: if `events.db` sits locally on each host, couldn't an intruder who escalates to `root` delete `/var/lib/bowery/events.db` (or `DELETE FROM events WHERE ts_ms > ...` and recreate it) to erase their tracks?
 
-Look at `events.seq`: it uses SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`, which tracks its high-water mark in `sqlite_sequence` and **never reuses sequence numbers** across normal retention pruning. Periodically, each agent signs its current `(highest_seq, row_count)` with its Ed25519 key (`bowery/mesh/log-report/v1`) and publishes that `LogReport` to its gossip neighbors.
+Look at `events.seq`: it uses SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`, which tracks its high-water mark in `sqlite_sequence` and **never reuses sequence numbers** across normal retention pruning. Periodically, each agent signs its current `(highest_seq, row_count)` with its ML-DSA-65 key (`bowery/mesh/log-report/v1`) and publishes that `LogReport` to its gossip neighbors.
 
 Every neighbor remembers the highest sequence number you ever attested to (`LogWitness`). If a root attacker deletes `events.db` or restores an old backup so `highest_seq` drops from `412,890` back to `15`, every neighbor immediately notices the regression and raises **`evade.event_log_rollback`**! You cannot quietly retract a history your neighbors have already witnessed.

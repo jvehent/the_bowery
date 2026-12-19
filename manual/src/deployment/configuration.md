@@ -35,7 +35,7 @@ grant_path = "/var/lib/bowery/grant.b64"
 
 [operators]
 pubkeys_b64 = [
-    "7x9K2mPqR4vL8nWzY1cT5jF0hB3gD6sA9eU2iO4pQ7w=",   # alice@secops laptop
+    "<ALICE_ML_DSA_65_PUBKEY_B64>",   # alice@secops laptop
 ]
 
 [eventlog]
@@ -105,8 +105,8 @@ identity_path           = "/var/lib/bowery-dropbox/identity.key"
 bind_addr               = "0.0.0.0:443"
 cluster_id              = "prod-eu"
 revocations_path        = "/var/lib/bowery-dropbox/revocations.b64"
-operators_pubkeys_b64   = ["<OPERATOR_ED25519_PUBKEY_B64>"]
-bridges_pubkeys_b64     = ["<INTERNAL_BRIDGE_ED25519_PUBKEY_B64>"]
+operators_pubkeys_b64   = ["<OPERATOR_ML_DSA_65_PUBKEY_B64>"]
+bridges_pubkeys_b64     = ["<INTERNAL_BRIDGE_ML_DSA_65_PUBKEY_B64>"]
 per_sender_max_items    = 2048
 per_sender_max_bytes    = 16777216
 edge_rate_per_sec       = 8.0
@@ -117,7 +117,7 @@ reverse_sql_max_timeout = "30s"
 ```toml
 # 2. ON UNTRUSTED PUBLIC EDGE HOST (/etc/bowery/agent.toml)
 [operators]
-pubkeys_b64 = ["<OPERATOR_ED25519_PUBKEY_B64>"]
+pubkeys_b64 = ["<OPERATOR_ML_DSA_65_PUBKEY_B64>"]
 
 [honeytokens]
 enabled   = true
@@ -129,10 +129,10 @@ response  = "poison-and-alert"
 enabled                = true
 dropbox_addr           = "203.0.113.10:443"
 dropbox_fp             = "<DROPBOX_64_HEX_FP>"
-dropbox_pubkey_b64     = "<DROPBOX_ED25519_PUBKEY_B64>"
+dropbox_pubkey_b64     = "<DROPBOX_ML_DSA_65_PUBKEY_B64>"
 grant_path             = "/etc/bowery/edge-grant.b64"     # Minted with `bowery trust grant --role edge`
 bridge_fp              = "<BRIDGE_64_HEX_FP>"
-bridge_seal_pubkey_b64 = "<BRIDGE_X25519_SEAL_PUBKEY_B64>" # Printed by `bowery key seal-info`
+bridge_seal_pubkey_b64 = "<BRIDGE_ML_KEM_768_SEAL_PUBKEY_B64>" # Printed by `bowery key seal-info`
 sni                    = "telemetry.example.com"
 flush_interval         = "250ms"
 allow_reverse_sql      = true                              # Set false for strict 0-inbound-stream mode
@@ -144,7 +144,7 @@ allow_reverse_sql      = true                              # Set false for stric
 enabled            = true
 dropbox_addr       = "203.0.113.10:443"
 dropbox_fp         = "<DROPBOX_64_HEX_FP>"
-dropbox_pubkey_b64 = "<DROPBOX_ED25519_PUBKEY_B64>"
+dropbox_pubkey_b64 = "<DROPBOX_ML_DSA_65_PUBKEY_B64>"
 seal_key_path      = "/var/lib/bowery/bridge-seal.key"
 edge_logs_dir      = "/var/lib/bowery/edge-logs"
 poll_interval      = "500ms"
@@ -187,8 +187,8 @@ Duration strings accept `ms`, `s`, `m`, `h`, and `d` suffixes (for example, `"25
 
 | Key | Type | Default | What It Controls |
 |---|---|---|---|
-| `identity.path` | `Path` | `"/var/lib/bowery/identity.key"` | Mode-`0600` Ed25519 identity key (auto-created on first boot). |
-| `operators.pubkeys_b64` | `Vec<String>` | `[]` | Base64 Ed25519 public keys trusted to query, silence, grant, and revoke. |
+| `identity.path` | `Path` | `"/var/lib/bowery/identity.key"` | Mode-`0600` ML-DSA-65 identity key (auto-created on first boot). |
+| `operators.pubkeys_b64` | `Vec<String>` | `[]` | Base64 ML-DSA-65 public keys trusted to query, silence, grant, and revoke. |
 | `known_neighbors.path` | `Path` | `"/var/lib/bowery/known_neighbors.json"` | Persistent `0600` pinned-neighbor store. |
 | `known_neighbors.enrollment` | `"tofu" \| "grant"` | `"tofu"` | Peer admission rule (`"grant"` requires operator-signed `MembershipGrant`). |
 | `known_neighbors.grant_path` | `Path?` | `None` | This node's base64 `--role mesh` grant file, gossiped to neighbors. |

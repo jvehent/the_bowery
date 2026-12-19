@@ -55,6 +55,34 @@ Detecting privilege escalation sounds easy: alert whenever a child process runs 
 2. **`pkexec` does NOT fork at all**: When a desktop service or admin runs `pkexec`, `pkexec` (setuid-root) runs on PID `5000` with your unprivileged real UID, validates Polkit, and then calls `execve("/usr/bin/dash")` **in place on PID `5000`** with real `uid = 0`! At the moment of transition, PID `5000`'s parent is your unprivileged caller (not setuid), and PID `5000`'s current binary is `dash` (not setuid). On one workstation, missing that shape fired `privesc.uid_transition_no_helper` 206 times in two weeks.
    `ProcTable` therefore keeps **one step of `previous_exe` history per PID**: if PID `5000`'s immediately preceding `exec` was a `PackagedIntact`, setuid-root binary (`/usr/bin/pkexec`), the transition is recognized as sanctioned. An unpackaged binary *named* `pkexec` in `/tmp` fails provenance and fires **`privesc.uid_transition_untrusted_setuid` (`0.95`)**!
 
+#### Concept Explainer: Three Unix Process Shapes That Blind Naive Lineage Trackers (Plus Real vs. Effective UID)
+
+Most textbooks teach Unix process creation as a clean `fork()` immediately followed by `execve()`, with one UID per process. On a real Linux host, security-critical programs violate that textbook picture in three ways—and getting any of them wrong produces hundreds of false alarms or giant detection blind spots:
+
+```text
+Shape 1 — Forking Setuid Helper (sudo):
+  bash (pid 4100, ruid=1000)
+   └─► fork+exec /usr/bin/sudo (pid 4101, ruid=1000, euid=0)   [setuid-root, PackagedIntact]
+        └─► fork (pid 4102, intermediate worker — NO execve!)
+             └─► fork+exec /usr/bin/apt (pid 4103, ruid=0, euid=0) ◄── ProcTable walks fork edges back to 4101!
+
+Shape 2 — In-Place Re-Exec Helper (pkexec):
+  shell (pid 4900, ruid=1000)
+   └─► fork+exec /usr/bin/pkexec (pid 5000, ruid=1000, euid=0) [setuid-root, PackagedIntact]
+        │  (validates Polkit, calls setresuid(0,0,0), then calls execve() ON THE SAME PID 5000!)
+        ▼
+       /usr/bin/dash (STILL pid 5000! ruid=0, ppid=4900)       ◄── ProcTable checks previous_exe(5000) == pkexec!
+
+Shape 3 — Ephemeral Fork-Without-Exec Worker (cron + PAM):
+  /usr/sbin/cron (pid 800, PackagedIntact)
+   └─► fork (pid 19402 — ZERO execve calls! Runs cron's exact memory image for 3ms, reads /etc/shadow, exits)
+                                                               ◄── Sanctioning walks forked_from(19402) -> cron!
+```
+
+Notice one more crucial detail in Shapes 1 and 2: **Real UID (`ruid`) vs. Effective UID (`euid`)**. When an unprivileged user (`uid 1000`) invokes a `setuid-root` binary like `/usr/bin/passwd` or `/usr/bin/sudo`, the Linux kernel changes the process's *effective* UID (`euid`) to `0` so it can read root files, while keeping its **real UID (`ruid`) at `1000`** to record who actually launched it! Only after `sudo` or `pkexec` authenticates the user and explicitly calls `setuid(0)` / `setresuid(0,0,0)` does `ruid` become `0`.
+
+`bpf_get_current_uid_gid()` inside eBPF returns `current_uid()`—the **real UID**. If a detector accidentally mixed `euid` from one source with `ruid` from `/proc`, *every* normal `passwd` run would look like a root transition while real kernel-exploit `commit_creds(prepare_kernel_cred(0))` escalations could slip between the cracks. Comparing real UID against real UID across `ProcTable`'s fork + `previous_exe` graph catches genuine kernel/daemon escalations cleanly while letting `sudo`, `pkexec`, and 3-millisecond `cron` workers run in silence.
+
 ---
 
 ## 3. File Writes, Credential Reads & Behavioral Watchdogs

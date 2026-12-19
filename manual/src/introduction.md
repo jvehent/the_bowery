@@ -23,7 +23,7 @@ When a Bowery agent observes something suspicious on a Linux host—an unfamilia
    - *"Have you ever seen this binary?"* If four mature sibling servers answer *"never,"* the neighborhood confirms the anomaly. If they answer *"we run that same package at a slightly different build,"* the alert is damped as routine fleet behavior.
    - *"Did you just open a TCP connection to my port 22?"* If the source server checks its own outbound log and answers *"no, I have no record of making that connection,"* you have just caught either a blinded sensor on a compromised peer or a spoofed source IP—a finding neither machine could ever discover alone.
    - *"Does this daemon touch this configuration file on your host too?"* Even when systemd randomizes maintenance timers across days, peers check their history and reply *"not right now, but I do that twice a day,"* quieting `unattended-upgrades` noise automatically.
-3. **Only conclusions cross to the operator—and queries go where the data lives.** There is no central server to deploy, patch, scale, or lose to an attacker. An operator *is* an Ed25519 keypair. From your laptop or a jumpbox, you connect to any agent in the mesh using the `bowery` CLI, the `bowery-console` terminal UI, or the `bowery-web` browser workspace, and run standard SQL queries (`SELECT ...`) that fan out across the fleet and stream end-to-end signed rows back to you in real time.
+3. **Only conclusions cross to the operator—and queries go where the data lives.** There is no central server to deploy, patch, scale, or lose to an attacker. An operator *is* an ML-DSA-65 keypair. From your laptop or a jumpbox, you connect to any agent in the mesh using the `bowery` CLI, the `bowery-console` terminal UI, or the `bowery-web` browser workspace, and run standard SQL queries (`SELECT ...`) that fan out across the fleet and stream end-to-end signed rows back to you in real time.
 
 ---
 
@@ -40,7 +40,7 @@ $ bowery exec sql --fanout \
     --operator-key ~/.bowery/operator.key \
     --agent-addr 100.64.0.10:9902 \
     --agent-fp 25781c94907396bd... \
-    --agent-pubkey-b64 MCowBQYDK2VwAyEA... \
+    --agent-pubkey-b64 <AGENT_ML_DSA_65_PUBKEY_B64> \
     --format table \
     --sql "SELECT _agent_name, user, command, path FROM crontab WHERE command LIKE '%/tmp/%'"
 ```
@@ -73,7 +73,7 @@ Zero legitimate software has any business reading `/var/opt/runtime/.00-deploy.e
 
 What about exposed public-cloud proxies or DMZ bastions that you *expect* to get rooted? You don't want those hosts inside your Tailscale network or participating in peer gossip where an attacker could enumerate internal IPs.
 
-Bowery's **Edge Diode** lets exposed `[edge]` agents push X25519-encrypted, forward-ratcheted telemetry batches outbound over `UDP/443` to a zero-knowledge DMZ dead-drop (`bowery-dropbox`). An internal `[bridge]` server dials out to that dropbox, pulls and decrypts the stream, mirrors the edge host's events into an off-host SQLite database (`bowery_edge_events`), and asks the internal mesh to corroborate suspicious binaries on the edge node's behalf—while sending **zero bytes back** to the untrusted machine. Even if an attacker wipes and powers off the DMZ host, its entire pre-compromise timeline remains queryable from inside your network.
+Bowery's **Edge Diode** lets exposed `[edge]` agents push ML-KEM-768-encrypted, forward-ratcheted telemetry batches outbound over `UDP/443` to a zero-knowledge DMZ dead-drop (`bowery-dropbox`). An internal `[bridge]` server dials out to that dropbox, pulls and decrypts the stream, mirrors the edge host's events into an off-host SQLite database (`bowery_edge_events`), and asks the internal mesh to corroborate suspicious binaries on the edge node's behalf—while sending **zero bytes back** to the untrusted machine. Even if an attacker wipes and powers off the DMZ host, its entire pre-compromise timeline remains queryable from inside your network.
 
 ---
 

@@ -26,7 +26,26 @@ Originally, askers used a neighbor's Bloom filter to *skip* dialing peers whose 
 1. You would skip dialing the exact peers whose *"never seen it"* answers are required to reach `quorum`!
 2. Worse, Bloom filters ride unauthenticated UDP gossip. If an asker trusted a gossiped Bloom filter as quorum evidence, an attacker on port `9901` could broadcast all-zero Bloom filters and trick your servers into confirming every alert!
 
-Because of both properties, Bowery **automatically disables Bloom dial-skipping whenever `whisper.qa.quorum > 0`**. Every quorum vote comes exclusively from a live, mTLS-pinned, Ed25519-signed `Answer` envelope. (If you set `quorum = 0` to gather context without confirmations, the Bloom optimization re-engages automatically.)
+Because of both properties, Bowery **automatically disables Bloom dial-skipping whenever `whisper.qa.quorum > 0`**. Every quorum vote comes exclusively from a live, mTLS-pinned, ML-DSA-65-signed `Answer` envelope. (If you set `quorum = 0` to gather context without confirmations, the Bloom optimization re-engages automatically.)
+
+### Concept Explainer: Two-Tier Privacy Fingerprints & Double-Hashed Bloom Filters
+
+Why go to the trouble of computing an 8-byte **Tier-1 fingerprint** and packing it into a **Bloom filter** when every binary already has a 32-byte SHA-256 hash?
+
+Think about what happens if fifty servers broadcast lists of their raw SHA-256 hashes over gossip. SHA-256 is deterministic over public files: an attacker who compromises *one* low-value server (or sniffs UDP/9901) can precompute the SHA-256 hashes of every vulnerable Debian/Ubuntu package ever released—say, `sudo 1.9.5p1` (Baron Samedit) or an unpatched `openssh-server`—and instantly look up which servers in your estate haven't patched yet! In security engineering, publishing exact hashes creates a **vulnerability enumeration oracle**.
+
+Bowery breaks that oracle using two layered probabilistic structures:
+
+1. **Intentional `2^192`-to-1 Collisions (Tier-1 Truncation)**:
+   Instead of gossiping the 256-bit SHA-256 hash (*Tier-2*, kept strictly local or exchanged only inside rate-limited, recipient-bound QUIC rounds after an anomaly already fired), gossip adverts use only the first **64 bits (8 bytes)** of `SHA-256("bowery/whisper/tier1/v1" || tier2_sha256)`. Across the 256-bit hash space, `2^192` distinct hypothetical binaries map to the exact same 8-byte Tier-1 hint—enough precision to ask *"could you plausibly know about this?"* without proving *"you are definitely running vulnerable package X."*
+2. **Kirsch–Mitzenmacher Double-Hashed Bloom Filters**:
+   A Bloom filter represents an entire host's software inventory inside a fixed **65,536-bit (`8 KiB`) bit array** initialized to zeroes. Normally, inserting an item into a `k = 6` Bloom filter would require running six separate hash functions. Bowery uses the **Kirsch–Mitzenmacher optimization**: it splits the 64-bit Tier-1 fingerprint in half into two 32-bit integers (`h1 = high32(fp)`, `h2 = low32(fp)`) and sets six bit positions using simple modular arithmetic:
+   ```text
+   bit_pos(i) = (h1 + i * h2) mod 65536     for i in 0..6
+   ```
+   Mathematically, those six linear combinations behave just as well as six independent hash functions at zero extra CPU cost:
+   - **Zero False Negatives**: If *any* of the 6 bits is `0`, that server has **100% never** executed that binary.
+   - **Tunable ~1% False Positives & Irreversibility**: Even with 6,800 distinct binaries inserted, ~99% of non-member lookups still hit at least one `0` bit, while overlapping `1` bits from thousands of binaries blend irreversibly so nobody can invert the 8 KiB bitmask back into a list of programs.
 
 ---
 

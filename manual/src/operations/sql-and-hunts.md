@@ -86,8 +86,45 @@ LIMIT 30;
 ```
 
 > **Note — Why `PRAGMA` and `processes.cmdline` Behave Carefully:**
-> 1. `bowery-sql` runs a strict `SELECT`-only SQLite `set_authorizer` callback. Any `INSERT`, `DROP`, `ATTACH`, or `PRAGMA` (including `PRAGMA table_info(...)`) returns `sqlite error: not authorized`. Use `bowery tables`, `:schema <table>` in `bowery-console`, or the `bowery-web` table browser instead.
+> 1. `bowery-sql` runs a strict `SELECT`-only SQLite `set_authorizer` callback. Read-only schema introspection pragmas (`PRAGMA table_info(...)`, `index_list`, `compile_options`) are whitelisted, while any write or escape primitive (`INSERT`, `DROP`, `ATTACH`, `DETACH`, or `PRAGMA writable_schema = ON`) returns `sqlite error: not authorized`. You can also inspect schemas anytime with `bowery tables`, `:schema <table>` in `bowery-console`, or the `bowery-web` table browser.
 > 2. `processes.cmdline` returns `NULL` unless `[sql] expose_cmdline = true` is set in `agent.toml`, preventing `--fanout` queries from accidentally scraping `--db-password=...` secrets out of live daemon `argv` across hosts. (`bowery_events.args` *is* recorded for exec history, after passing through the 5-encoding honeytoken DLP scrubber.)
+
+### Concept Explainer: Inside SQLite's VDBE Sandbox — Two-Phase Authorizers, Zero-Copy `ATTACH` & Cooperative VM Preemption
+
+Allowing remote operators to send arbitrary SQL strings to a `root`-privileged daemon across fifty production servers sounds terrifying if you only think of SQL through the lens of web-app SQL injection. What stops a mistyped query—or a stolen operator laptop—from running `ATTACH DATABASE '/etc/shadow' AS s`, corrupting `events.db`, or launching an infinite recursive CTE (`WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x) SELECT * FROM x`) that permanently pins a CPU core on every server in your fleet?
+
+Regex-filtering SQL text (`if sql.starts_with("SELECT")`) is famously brittle; SQLite supports comments, CTEs, subqueries, and tricky `PRAGMA` side effects that laugh at string prefixes. Instead, `bowery-sql` (`crates/bowery-sql/src/lib.rs`) sandboxes queries inside **SQLite's compiler and Virtual Database Engine (VDBE)** using a four-stage lifecycle on every single query:
+
+```text
+Per-Query Ephemeral Sandbox Lifecycle (tokio::task::spawn_blocking):
+────────────────────────────────────────────────────────────────────
+  Stage 1: Open isolated `Connection::open_in_memory()` (zero shared mutable state)
+           ├─ Materialize fast `/proc` & in-RAM agent snapshots (`processes`, `bowery_alerts`...)
+           └─ Zero-copy read-only link to 500k-row disk history (`BoweryEventsTable`):
+                ATTACH DATABASE 'file:/var/lib/bowery/events.db?mode=ro' AS bowery_eventlog_db;
+                CREATE TEMP VIEW bowery_events AS SELECT ... FROM bowery_eventlog_db.events;
+
+  Stage 2: Raise the Compile-Time Gate (`sqlite3_set_authorizer`)
+           └─ Installed AFTER Stage 1 registration finishes! From this microsecond on,
+              SQLite's bytecode compiler asks Bowery's Rust closure before emitting ANY
+              opcode: allows `Select`, `Read`, `Recursive`, `Function`, and 7 read-only
+              `SAFE_PRAGMAS`; vetoes `Insert`, `Update`, `Delete`, `Create*`, `Drop*`,
+              `Attach`, `Detach`, `Transaction`, and `PRAGMA writable_schema`!
+
+  Stage 3: Arm Cooperative VDBE Instruction Preemption (`sqlite3_progress_handler`)
+           └─ Every 1,024 VDBE bytecode instructions, SQLite's inner VM loop polls an
+              `AtomicBool` (`cancel_flag`). When Tokio's wall-clock query timeout fires,
+              it flips `cancel_flag = true`, causing the VDBE to abort cleanly with
+              `SQLITE_INTERRUPT` within ~1–2 ms—without unsafe POSIX thread-killing!
+
+  Stage 4: Stream Capped Rows (`row_cap = 1,000,000`) & Drop Connection
+           └─ Refuses pathological cross-joins (`SELECT * FROM a, b, c`) before OOM,
+              seals result chunks to the operator's public key, and frees `:memory:` RAM.
+```
+
+Look at two subtle systems engineering details in that diagram:
+- **Why `bowery_events` uses `ATTACH ?mode=ro` + `CREATE TEMP VIEW`**: Copying 500,000 rows out of `/var/lib/bowery/events.db` into `:memory:` on every query would burn 100 MiB of RAM and hundreds of milliseconds of CPU. Attaching the on-disk WAL database with URI `?mode=ro` before raising the authorizer lets SQLite's query planner use the **real on-disk B-tree indexes** (`idx_events_ts`, `idx_events_kind_ts`) with zero data copying! And because SQLite forbids a `main` schema view from referencing an `ATTACH`ed database, placing `bowery_events` in the per-connection `TEMP` schema makes `SELECT * FROM bowery_events JOIN processes ...` resolve seamlessly while remaining strictly read-only at both the VFS file descriptor level (`mode=ro`) and the compiler level (`set_authorizer`).
+- **Why `sqlite3_progress_handler(1024)` matters in Rust**: In async Rust (`tokio`), dropping a `spawn_blocking` future on timeout **does not stop the underlying OS thread**—a runaway C library call would keep burning 100% of a core in the background blocking pool forever! Hooking SQLite's own VDBE instruction counter every `1,024` opcodes turns an unkillable C loop into a well-behaved, cooperatively preemptible state machine.
 
 ---
 
