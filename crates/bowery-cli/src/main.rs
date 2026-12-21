@@ -155,7 +155,7 @@ enum Command {
 
     /// Validate an agent's signed audit log.
     ///
-    /// The agent emits one Ed25519-signed envelope per action attempt
+    /// The agent emits one ML-DSA-65-signed envelope per action attempt
     /// when `[response] audit_log_path` is configured. This command
     /// verifies every line against the host's pubkey and exits non-
     /// zero on the first failure (signature or parse error).
@@ -316,7 +316,7 @@ enum PeersCommand {
         /// Hex-encoded 32-byte agent fingerprint.
         #[arg(long)]
         fp: String,
-        /// Base64-encoded Ed25519 verifying key.
+        /// Base64-encoded ML-DSA-65 verifying key.
         #[arg(long)]
         pubkey_b64: String,
         /// Optional whisper address (`host:port`, e.g.
@@ -371,7 +371,7 @@ enum ExecCommand {
         /// Hex-encoded fingerprint of the target agent's identity key.
         #[arg(long)]
         agent_fp: String,
-        /// Base64-encoded Ed25519 verifying key of the target agent.
+        /// Base64-encoded ML-DSA-65 verifying key of the target agent.
         #[arg(long)]
         agent_pubkey_b64: String,
         /// Route a single-target reverse-stream SQL query through a
@@ -390,7 +390,7 @@ enum ExecCommand {
         /// (required with `--via`).
         #[arg(long)]
         dropbox_fp: Option<String>,
-        /// Base64-encoded Ed25519 verifying key of the `bowery-dropbox`
+        /// Base64-encoded ML-DSA-65 verifying key of the `bowery-dropbox`
         /// broker (required with `--via`).
         #[arg(long)]
         dropbox_pubkey_b64: Option<String>,
@@ -433,7 +433,7 @@ enum ExecCommand {
         /// result file.
         #[arg(long)]
         verbose_whisper: bool,
-        /// Base64-encoded Ed25519 verifying key of a peer that may
+        /// Base64-encoded ML-DSA-65 verifying key of a peer that may
         /// respond to a fan-out query. Repeat for each peer you
         /// trust; the operator-side verifier registers all of
         /// them in its resolver. Ignored unless `--fanout` is
@@ -466,7 +466,7 @@ enum ExecCommand {
         /// Hex-encoded fingerprint of the agent's identity key.
         #[arg(long)]
         agent_fp: String,
-        /// Base64-encoded Ed25519 verifying key of the agent.
+        /// Base64-encoded ML-DSA-65 verifying key of the agent.
         #[arg(long)]
         agent_pubkey_b64: String,
         /// Path to the `.yar` rule file to distribute.
@@ -491,7 +491,7 @@ enum ExecCommand {
         /// maximum.
         #[arg(long, default_value_t = 4)]
         ttl: u32,
-        /// Base64-encoded Ed25519 verifying key of a peer that may
+        /// Base64-encoded ML-DSA-65 verifying key of a peer that may
         /// report back. Repeat per peer. `~/.bowery/peers.toml` is
         /// loaded automatically; this extends it for one-off pushes.
         #[arg(long = "peer-pubkey-b64")]
@@ -511,7 +511,7 @@ enum AuditCommand {
     Verify {
         /// Path to the agent's audit log (newline-delimited JSON).
         path: PathBuf,
-        /// Base64-encoded Ed25519 verifying key of the agent host.
+        /// Base64-encoded ML-DSA-65 verifying key of the agent host.
         /// Mutually exclusive with `--pubkey-from`.
         #[arg(long)]
         pubkey_b64: Option<String>,
@@ -632,7 +632,7 @@ enum AlertsCommand {
         /// Hex-encoded fingerprint of the agent's identity key.
         #[arg(long)]
         agent_fp: String,
-        /// Base64-encoded Ed25519 verifying key of the agent (the
+        /// Base64-encoded ML-DSA-65 verifying key of the agent (the
         /// pubkey half of its identity). Used for the TLS pinning.
         #[arg(long)]
         agent_pubkey_b64: String,
@@ -776,14 +776,14 @@ enum KeyCommand {
         /// Path to the key file.
         path: PathBuf,
     },
-    /// Generate a new X25519 seal keypair (for a bridge decrypting edge
+    /// Generate a new ML-KEM-768 seal keypair (for a bridge decrypting edge
     /// telemetry) and write it with mode 0600.
     GenerateSeal {
         /// Path to write the new seal key. Refuses to overwrite an existing file.
         #[arg(long)]
         out: PathBuf,
     },
-    /// Print the base64 X25519 public key for an existing seal key file.
+    /// Print the base64 ML-KEM-768 public key for an existing seal key file.
     SealInfo {
         /// Path to the seal key file.
         path: PathBuf,
@@ -791,6 +791,7 @@ enum KeyCommand {
 }
 
 fn main() -> ExitCode {
+    bowery_whisper::tls::install_external_pq_provider();
     match Cli::parse().run() {
         Ok(code) => code,
         Err(e) => {

@@ -1192,12 +1192,7 @@ mod tests {
         PeerInfo {
             platform: bowery_proto::platform_key(),
             fingerprint: Fingerprint::from_bytes([fp_byte; 32]),
-            verifying_key: ed25519_dalek::VerifyingKey::from_bytes(&[
-                0x3a, 0x4f, 0x77, 0x16, 0xd5, 0x3e, 0x9c, 0x6c, 0x76, 0x4b, 0x44, 0x49, 0x12, 0x91,
-                0xfa, 0x9d, 0x6f, 0x1b, 0xea, 0x4d, 0x21, 0x66, 0xa2, 0xa6, 0xc5, 0xe4, 0xa1, 0xab,
-                0x6b, 0x06, 0xc9, 0x07,
-            ])
-            .expect("valid pubkey"),
+            verifying_key: bowery_crypto::Identity::from_seed([fp_byte; 32]).verifying_key(),
             whisper_addr: addr.parse().unwrap(),
             agent_version: "0.0.1".into(),
             role_vector: None,

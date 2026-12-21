@@ -6,7 +6,7 @@
 //! `bowery-eventlog` row is micro-batched, stamped with [`EdgeChainSigner`]
 //! (monotonic `seq` + `prev_digest` + forward-secure symmetric key ratchet),
 //! signed in an inner [`bowery_proto::WhisperEnvelope`] for `bridge_fp`,
-//! encrypted with X25519-ChaCha20-Poly1305 ([`bowery_crypto::SealPublicKey`]),
+//! encrypted with ML-KEM-768 + ChaCha20-Poly1305 ([`bowery_crypto::SealPublicKey`]),
 //! and pushed over an outbound QUIC connection to `bowery-dropbox` on
 //! `UDP/443`.
 //!
@@ -26,7 +26,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bowery_baseline::Baseline;
 use bowery_crypto::ratchet::EdgeChainSigner;
-use bowery_crypto::{Fingerprint, SealPublicKey};
+use bowery_crypto::{Fingerprint, SealPublicKey, VerifyingKey};
 use bowery_eventlog::{
     KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FILE_ACCESS, KIND_FILE_CHANGE, KIND_FILE_OPEN,
     KIND_MODULE_LOAD, KIND_PTRACE,
@@ -42,7 +42,6 @@ use bowery_whisper::forwarding::{command_body_digest, verify_operator_authorizat
 use bowery_whisper::tls::PinnedCertVerifier;
 use bowery_whisper::transport::{BoweryConnection, BoweryEndpoint};
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
-use ed25519_dalek::VerifyingKey;
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
@@ -94,7 +93,7 @@ pub(crate) fn validate_edge_config(cfg: &EdgeConfig) -> Result<ValidatedEdgeMate
     let dropbox_pk_b64 = cfg.dropbox_pubkey_b64.as_deref().ok_or_else(|| {
         "[edge] dropbox_pubkey_b64 is required when edge.enabled = true".to_string()
     })?;
-    let dropbox_vk = parse_ed25519_vk(dropbox_pk_b64, "[edge] dropbox_pubkey_b64")?;
+    let dropbox_vk = parse_verifying_key(dropbox_pk_b64, "[edge] dropbox_pubkey_b64")?;
     if Fingerprint::from_verifying_key(&dropbox_vk) != dropbox_fp {
         return Err("[edge] dropbox_pubkey_b64 does not match dropbox_fp".into());
     }
@@ -147,15 +146,8 @@ fn load_grant_proto_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(crate) fn parse_ed25519_vk(b64: &str, label: &str) -> Result<VerifyingKey, String> {
-    let raw = BASE64
-        .decode(b64.trim().as_bytes())
-        .map_err(|e| format!("{label}: invalid base64: {e}"))?;
-    let arr: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| format!("{label}: expected 32 bytes, got {}", raw.len()))?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| format!("{label}: invalid Ed25519 key: {e}"))
+pub(crate) fn parse_verifying_key(b64: &str, label: &str) -> Result<VerifyingKey, String> {
+    VerifyingKey::from_base64(b64.trim()).map_err(|e| format!("{label}: {e}"))
 }
 
 #[derive(Debug)]

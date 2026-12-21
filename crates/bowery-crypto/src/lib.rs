@@ -1,22 +1,22 @@
-//! Identity keys, signing, and fingerprints for The Bowery.
+//! Post-quantum identity keys, signing, and fingerprints for The Bowery.
 //!
-//! Each agent and each operator owns exactly one Ed25519 identity keypair.
-//! Across the mesh, a key is referred to by its 32-byte SHA-256
-//! [`Fingerprint`] of the verifying (public) key.
-//!
-//! Phase 0 scope: in-memory keys, on-disk persistence with strict permission
-//! checks, and signing helpers. TPM sealing and key rotation are deferred to
-//! later phases (see DESIGN.md §8.2).
+//! Each agent, broker, and operator owns a NIST FIPS 204 **ML-DSA-65**
+//! (Security Category 3) identity keypair. Across the mesh, a key is referred
+//! to by its 32-byte SHA-256 [`Fingerprint`] of the 1,952-byte ML-DSA-65
+//! verifying (public) key.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ed25519_dalek::{SECRET_KEY_LENGTH, Signature, Signer, SigningKey, VerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
+use rand::RngCore as _;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,16 +25,33 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroize;
 
+pub mod kem;
 pub mod ratchet;
 pub mod seal;
 
-pub use seal::{SEALED_BOX_VERSION, SealKey, SealPublicKey, SealedBox};
+pub use seal::{
+    ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, SEAL_ALGORITHM, SEAL_KEY_SEED_LEN, SEALED_BOX_VERSION,
+    SealKey, SealPublicKey, SealedBox,
+};
 
-/// Required mode for an identity key file.
+/// Required mode for an identity or seal key file.
 pub(crate) const KEY_FILE_MODE: u32 = 0o600;
 
-/// Schema version we currently emit. Loaders accept exactly this version.
-const CURRENT_VERSION: u32 = 1;
+/// Schema version for post-quantum ML-DSA-65 identity files.
+/// Version 1 (legacy classical Ed25519) is rejected to prevent downgrade.
+pub const CURRENT_IDENTITY_FILE_VERSION: u32 = 2;
+
+/// Canonical algorithm identifier stored in on-disk [`Identity`] TOML files.
+pub const IDENTITY_ALGORITHM: &str = "ml-dsa-65";
+
+/// Length in bytes of an ML-DSA-65 key-generation seed (`ξ`, FIPS 204 §6.1).
+pub const IDENTITY_SEED_LEN: usize = 32;
+
+/// Encoded byte length of an ML-DSA-65 verifying (public) key (`1,952` bytes).
+pub const PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+
+/// Encoded byte length of an ML-DSA-65 detached signature (`3,309` bytes).
+pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -45,18 +62,18 @@ pub enum Error {
         source: io::Error,
     },
 
-    #[error("identity file is malformed: {0}")]
+    #[error("key or envelope material is malformed: {0}")]
     Malformed(String),
 
-    #[error("unsupported identity-file version {0}; this build supports {CURRENT_VERSION}")]
+    #[error(
+        "unsupported key/envelope version {0}; this build supports post-quantum v{CURRENT_IDENTITY_FILE_VERSION}"
+    )]
     UnsupportedVersion(u32),
 
-    #[error(
-        "identity file at {path} has insecure permissions {mode:o}; expected {KEY_FILE_MODE:o}"
-    )]
+    #[error("key file at {path} has insecure permissions {mode:o}; expected {KEY_FILE_MODE:o}")]
     InsecurePermissions { path: PathBuf, mode: u32 },
 
-    #[error("identity file already exists at {0}; refusing to overwrite")]
+    #[error("key file already exists at {0}; refusing to overwrite")]
     AlreadyExists(PathBuf),
 
     #[error("signature verification failed")]
@@ -75,33 +92,42 @@ pub type Result<T> = std::result::Result<T, Error>;
 // Fingerprint
 // ---------------------------------------------------------------------------
 
-/// SHA-256 fingerprint of a verifying (public) key. 32 bytes.
+/// SHA-256 fingerprint of an ML-DSA-65 verifying (public) key. 32 bytes.
 ///
-/// Displayed as 64 lowercase hex characters. This is the agent's stable
+/// Displayed as 64 lowercase hex characters. This is the principal's stable
 /// identity across the mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    #[must_use]
     pub fn from_verifying_key(vk: &VerifyingKey) -> Self {
+        Self::from_public_key_bytes(vk.as_bytes())
+    }
+
+    #[must_use]
+    pub fn from_public_key_bytes(pk_bytes: &[u8; PUBLIC_KEY_LEN]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(vk.as_bytes());
+        hasher.update(pk_bytes);
         Self(hasher.finalize().into())
     }
 
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
+    #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
+    #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
 
-    /// Parse a 64-character lowercase-hex fingerprint.
+    /// Parse a 64-character hex fingerprint.
     pub fn from_hex(s: &str) -> Result<Self> {
         let bytes = hex::decode(s)
             .map_err(|e| Error::Malformed(format!("invalid hex fingerprint: {e}")))?;
@@ -126,57 +152,210 @@ impl fmt::Display for Fingerprint {
 }
 
 // ---------------------------------------------------------------------------
+// VerifyingKey & Signature (FIPS 204 ML-DSA-65)
+// ---------------------------------------------------------------------------
+
+struct VerifyingKeyInner {
+    bytes: [u8; PUBLIC_KEY_LEN],
+    parsed: ml_dsa_65::PublicKey,
+}
+
+/// NIST FIPS 204 ML-DSA-65 public verifying key (`1,952` encoded bytes).
+///
+/// Internally reference-counted so passing and storing keys in resolver tables
+/// and peer descriptors is `O(1)` without copying 2 KiB buffers on the stack.
+#[derive(Clone)]
+pub struct VerifyingKey(Arc<VerifyingKeyInner>);
+
+impl VerifyingKey {
+    fn from_raw(parsed: ml_dsa_65::PublicKey) -> Self {
+        let bytes = parsed.clone().into_bytes();
+        Self(Arc::new(VerifyingKeyInner { bytes, parsed }))
+    }
+
+    /// Parse and validate a `1,952`-byte ML-DSA-65 public key per FIPS 204 §7.2
+    /// (`pkDecode`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let arr: [u8; PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| {
+            Error::Malformed(format!(
+                "expected {PUBLIC_KEY_LEN}-byte ML-DSA-65 public key, got {}",
+                bytes.len()
+            ))
+        })?;
+        let parsed = ml_dsa_65::PublicKey::try_from_bytes(arr)
+            .map_err(|e| Error::Malformed(format!("invalid ML-DSA-65 public key: {e}")))?;
+        Ok(Self(Arc::new(VerifyingKeyInner { bytes: arr, parsed })))
+    }
+
+    /// Decode and validate a base64-encoded ML-DSA-65 public key.
+    pub fn from_base64(encoded: &str) -> Result<Self> {
+        let raw = BASE64
+            .decode(encoded.trim().as_bytes())
+            .map_err(|e| Error::Malformed(format!("invalid base64 ML-DSA-65 public key: {e}")))?;
+        Self::from_bytes(&raw)
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_LEN] {
+        &self.0.bytes
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
+        self.0.bytes
+    }
+
+    #[must_use]
+    pub fn to_base64(&self) -> String {
+        BASE64.encode(self.0.bytes)
+    }
+
+    #[must_use]
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint::from_public_key_bytes(&self.0.bytes)
+    }
+
+    /// Verify a detached ML-DSA-65 signature with empty FIPS 204 context
+    /// (`ctx = b""`).
+    ///
+    /// Enforces full FIPS 204 Algorithm 3 / Algorithm 27 (`sigDecode` &
+    /// `HintBitUnpack`) non-malleability invariants: canonical strictly
+    /// ascending hint indices, zeroed spare hint padding, and `||z||_∞ < γ_1 - β`.
+    pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<()> {
+        if self.0.parsed.verify(msg, sig.as_bytes(), &[]) {
+            Ok(())
+        } else {
+            Err(Error::BadSignature)
+        }
+    }
+}
+
+impl PartialEq for VerifyingKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.bytes == other.0.bytes
+    }
+}
+
+impl Eq for VerifyingKey {}
+
+impl fmt::Debug for VerifyingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VerifyingKey({})", self.fingerprint())
+    }
+}
+
+/// NIST FIPS 204 ML-DSA-65 detached signature (`3,309` bytes), heap-allocated
+/// to keep async task stack frames small.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signature(Box<[u8; SIGNATURE_LEN]>);
+
+impl Signature {
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {
+        Self(Box::new(bytes))
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let arr: [u8; SIGNATURE_LEN] = bytes.try_into().map_err(|_| {
+            Error::Malformed(format!(
+                "expected {SIGNATURE_LEN}-byte ML-DSA-65 signature, got {}",
+                bytes.len()
+            ))
+        })?;
+        Ok(Self::from_bytes(arr))
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; SIGNATURE_LEN] {
+        *self.0
+    }
+
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl fmt::Debug for Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Signature(ml-dsa-65, {}..)", hex::encode(&self.0[..8]))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Identity
 // ---------------------------------------------------------------------------
 
-/// An agent's (or operator's) local identity: an Ed25519 keypair.
+/// An agent's, broker's, or operator's local post-quantum identity: an
+/// ML-DSA-65 keypair.
 ///
-/// Holds the private key in memory; zeroized on drop via `ed25519-dalek`'s
-/// `zeroize` feature. Not `Clone` on purpose — there should be exactly one
-/// copy of the private key per process.
+/// Private key material is zeroized on drop (`PrivateKey` via `fips204`'s
+/// `ZeroizeOnDrop`, and `seed` in `Identity::drop`). Deliberately not `Clone`
+/// so there is only one copy of the private key in RAM per process.
 pub struct Identity {
-    signing_key: SigningKey,
+    seed: [u8; IDENTITY_SEED_LEN],
+    signing_key: Box<ml_dsa_65::PrivateKey>,
+    verifying_key: VerifyingKey,
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl Identity {
-    /// Generate a fresh keypair using the OS CSPRNG.
+    /// Generate a fresh ML-DSA-65 keypair using 32 bytes from the OS CSPRNG.
+    #[must_use]
     pub fn generate() -> Self {
+        let mut seed = [0u8; IDENTITY_SEED_LEN];
+        OsRng.fill_bytes(&mut seed);
+        let id = Self::from_seed(seed);
+        seed.zeroize();
+        id
+    }
+
+    /// Deterministically derive an ML-DSA-65 keypair from a 32-byte FIPS 204
+    /// `ξ` seed (`ML-DSA.KeyGen_internal`).
+    #[must_use]
+    pub fn from_seed(seed: [u8; IDENTITY_SEED_LEN]) -> Self {
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
         Self {
-            signing_key: SigningKey::generate(&mut OsRng),
+            seed,
+            signing_key: Box::new(sk),
+            verifying_key: VerifyingKey::from_raw(pk),
         }
     }
 
-    pub fn from_signing_key(signing_key: SigningKey) -> Self {
-        Self { signing_key }
-    }
-
-    pub fn signing_key(&self) -> &SigningKey {
-        &self.signing_key
-    }
-
+    #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey {
-        self.signing_key.verifying_key()
+        self.verifying_key.clone()
     }
 
+    #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint::from_verifying_key(&self.verifying_key())
+        self.verifying_key.fingerprint()
     }
 
-    /// Sign a message with this identity.
+    /// Sign `msg` using FIPS 204 §5.2 hedged ML-DSA-65 (`ctx = b""`) with fresh
+    /// randomness from `OsRng`.
+    #[must_use]
     pub fn sign(&self, msg: &[u8]) -> Signature {
-        self.signing_key.sign(msg)
+        let sig = self
+            .signing_key
+            .try_sign_with_rng(&mut OsRng, msg, &[])
+            .expect("OS CSPRNG available for ML-DSA-65 hedged signing");
+        Signature::from_bytes(sig)
     }
 
-    /// Verify a detached Ed25519 signature against a verifying key.
-    ///
-    /// Uses `verify_strict` to reject malleable `s` components and small-
-    /// order/torsion `R` components (RFC 8032 §5.1.7). The lenient `verify`
-    /// path would let an attacker who captured one valid signature produce
-    /// a second, distinct-bytes signature for the same message — which is
-    /// safe today because nothing keys on signature bytes, but a footgun
-    /// for any future use case that does.
+    /// Verify a detached ML-DSA-65 signature against a verifying key.
     pub fn verify(vk: &VerifyingKey, msg: &[u8], sig: &Signature) -> Result<()> {
-        vk.verify_strict(msg, sig).map_err(|_| Error::BadSignature)
+        vk.verify(msg, sig)
     }
 
     /// Persist to disk as a TOML envelope with mode 0600. Refuses to overwrite
@@ -196,28 +375,28 @@ impl Identity {
             })?;
         }
 
-        let mut secret_bytes = self.signing_key.to_bytes();
-        let private_key_b64 = BASE64.encode(secret_bytes);
-        secret_bytes.zeroize();
-
+        let private_key_b64 = BASE64.encode(self.seed);
         let envelope = IdentityFile {
-            version: CURRENT_VERSION,
-            algorithm: "ed25519".to_string(),
+            version: CURRENT_IDENTITY_FILE_VERSION,
+            algorithm: IDENTITY_ALGORITHM.to_string(),
             created: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
                 .map_err(|e| Error::Malformed(e.to_string()))?,
             fingerprint: self.fingerprint().to_hex(),
+            public_key: self.verifying_key.to_base64(),
             private_key: private_key_b64,
         };
 
-        let body =
+        let mut body =
             toml::to_string_pretty(&envelope).map_err(|e| Error::Malformed(e.to_string()))?;
-        let header =
-            "# Bowery identity key — KEEP SECRET, mode 0600.\n# Auto-generated; do not edit.\n\n";
-        let contents = format!("{header}{body}");
+        let header = "# Bowery ML-DSA-65 identity key — KEEP SECRET, mode 0600.\n# Auto-generated; do not edit.\n\n";
+        let mut contents = format!("{header}{body}");
+        body.zeroize();
 
         let tmp = tmp_path_for(path);
-        write_with_mode(&tmp, contents.as_bytes(), KEY_FILE_MODE)?;
+        let write_res = write_with_mode(&tmp, contents.as_bytes(), KEY_FILE_MODE);
+        contents.zeroize();
+        write_res?;
         fs::rename(&tmp, path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
@@ -225,8 +404,9 @@ impl Identity {
         Ok(())
     }
 
-    /// Load an identity from disk. Refuses to load if file mode is not 0600,
-    /// or if the on-disk fingerprint doesn't match the recomputed one.
+    /// Load an ML-DSA-65 identity from disk. Refuses to load if file mode is
+    /// not 0600, if the version/algorithm is legacy classical, or if the
+    /// on-disk public key / fingerprint does not match the seed.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let metadata = fs::metadata(path).map_err(|source| Error::Io {
@@ -241,19 +421,22 @@ impl Identity {
             });
         }
 
-        let contents = fs::read_to_string(path).map_err(|source| Error::Io {
+        let mut contents = fs::read_to_string(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let envelope: IdentityFile =
-            toml::from_str(&contents).map_err(|e| Error::Malformed(e.to_string()))?;
+        let parse_res: std::result::Result<IdentityFile, _> = toml::from_str(&contents);
+        contents.zeroize();
+        let mut envelope = parse_res.map_err(|e| Error::Malformed(e.to_string()))?;
 
-        if envelope.version != CURRENT_VERSION {
+        if envelope.version != CURRENT_IDENTITY_FILE_VERSION {
+            envelope.private_key.zeroize();
             return Err(Error::UnsupportedVersion(envelope.version));
         }
-        if envelope.algorithm != "ed25519" {
+        if envelope.algorithm != IDENTITY_ALGORITHM {
+            envelope.private_key.zeroize();
             return Err(Error::Malformed(format!(
-                "unsupported algorithm: {}",
+                "unsupported identity algorithm: {} (expected {IDENTITY_ALGORITHM})",
                 envelope.algorithm
             )));
         }
@@ -261,26 +444,32 @@ impl Identity {
         let mut decoded = BASE64
             .decode(envelope.private_key.as_bytes())
             .map_err(|e| Error::Malformed(format!("base64 decode failed: {e}")))?;
-        if decoded.len() != SECRET_KEY_LENGTH {
+        envelope.private_key.zeroize();
+        if decoded.len() != IDENTITY_SEED_LEN {
             decoded.zeroize();
             return Err(Error::Malformed(format!(
-                "expected {SECRET_KEY_LENGTH}-byte private key, got {}",
+                "expected {IDENTITY_SEED_LEN}-byte ML-DSA-65 private seed, got {}",
                 decoded.len()
             )));
         }
 
-        let mut bytes = [0u8; SECRET_KEY_LENGTH];
-        bytes.copy_from_slice(&decoded);
+        let mut seed = [0u8; IDENTITY_SEED_LEN];
+        seed.copy_from_slice(&decoded);
         decoded.zeroize();
 
-        let signing_key = SigningKey::from_bytes(&bytes);
-        bytes.zeroize();
+        let identity = Self::from_seed(seed);
+        seed.zeroize();
 
-        let identity = Self::from_signing_key(signing_key);
-
+        if let Some(stored_pk) = envelope.stored_public_key()
+            && identity.verifying_key().to_base64() != stored_pk
+        {
+            return Err(Error::Malformed(
+                "stored public_key does not match ML-DSA-65 seed".into(),
+            ));
+        }
         if identity.fingerprint().to_hex() != envelope.fingerprint {
             return Err(Error::Malformed(
-                "stored fingerprint does not match private key".into(),
+                "stored fingerprint does not match ML-DSA-65 private key".into(),
             ));
         }
         Ok(identity)
@@ -303,6 +492,7 @@ impl Identity {
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
+            .field("algorithm", &IDENTITY_ALGORITHM)
             .field("fingerprint", &self.fingerprint())
             .finish_non_exhaustive()
     }
@@ -318,7 +508,17 @@ struct IdentityFile {
     algorithm: String,
     created: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    public_key: String,
     private_key: String,
+}
+
+// We treat an empty `public_key` as absent only if omitted; on v2 files saved
+// by `Identity::save` it is always populated and verified on load.
+impl IdentityFile {
+    fn stored_public_key(&self) -> Option<&str> {
+        (!self.public_key.is_empty()).then_some(self.public_key.as_str())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +575,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(vk.as_bytes());
         let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(vk.as_bytes().len(), PUBLIC_KEY_LEN);
         assert_eq!(id.fingerprint().as_bytes(), &expected);
     }
 
@@ -389,17 +590,29 @@ mod tests {
     #[test]
     fn sign_and_verify() {
         let id = Identity::generate();
-        let msg = b"the bowery is watching";
+        let msg = b"the bowery is watching (post-quantum)";
         let sig = id.sign(msg);
+        assert_eq!(sig.as_bytes().len(), SIGNATURE_LEN);
         Identity::verify(&id.verifying_key(), msg, &sig).unwrap();
     }
 
     #[test]
-    fn verify_rejects_tampered_message() {
+    fn verify_rejects_tampered_message_and_malleated_signature() {
         let id = Identity::generate();
-        let sig = id.sign(b"original");
+        let msg = b"original";
+        let sig = id.sign(msg);
         assert!(matches!(
             Identity::verify(&id.verifying_key(), b"tampered", &sig),
+            Err(Error::BadSignature)
+        ));
+
+        // Flip a bit in the trailing FIPS 204 hint vector (`h` occupies the
+        // final omega + k = 55 + 6 = 61 bytes of an ML-DSA-65 signature).
+        let mut raw = sig.to_bytes();
+        raw[SIGNATURE_LEN - 1] ^= 0x01;
+        let malleated = Signature::from_bytes(raw);
+        assert!(matches!(
+            Identity::verify(&id.verifying_key(), msg, &malleated),
             Err(Error::BadSignature)
         ));
     }
@@ -417,10 +630,28 @@ mod tests {
 
         let loaded = Identity::load(&path).unwrap();
         assert_eq!(original.fingerprint(), loaded.fingerprint());
-        assert_eq!(
-            original.signing_key().to_bytes(),
-            loaded.signing_key().to_bytes()
-        );
+        assert_eq!(original.verifying_key(), loaded.verifying_key());
+
+        let sig = loaded.sign(b"roundtrip-check");
+        Identity::verify(&original.verifying_key(), b"roundtrip-check", &sig).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_legacy_v1_ed25519_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.key");
+        let legacy = r#"
+version = 1
+algorithm = "ed25519"
+created = "2026-01-01T00:00:00Z"
+fingerprint = "0000000000000000000000000000000000000000000000000000000000000000"
+private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+"#;
+        write_with_mode(&path, legacy.as_bytes(), KEY_FILE_MODE).unwrap();
+        assert!(matches!(
+            Identity::load(&path),
+            Err(Error::UnsupportedVersion(1))
+        ));
     }
 
     #[test]

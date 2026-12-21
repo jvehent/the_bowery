@@ -1,4 +1,4 @@
-//! Envelope sealing and opening with Ed25519 signatures.
+//! Envelope sealing and opening with post-quantum ML-DSA-65 signatures.
 //!
 //! A sealed envelope is the protobuf-encoded [`WhisperEnvelope`] carrying a
 //! signature over `domain || sender_fingerprint || nonce_be || ts_be ||
@@ -13,16 +13,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, SIGNATURE_LEN, Signature, VerifyingKey};
 use bowery_proto::{CANONICAL_SIG_DOMAIN, WhisperEnvelope, WhisperPayload};
-use ed25519_dalek::{Signature, VerifyingKey};
 use prost::Message as _;
 use thiserror::Error;
 
 use crate::replay::{Replay, ReplayGuard};
 
 const FINGERPRINT_LEN: usize = 32;
-const SIGNATURE_LEN: usize = 64;
 const DEFAULT_SKEW: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Error)]
@@ -91,7 +89,7 @@ impl StaticResolver {
 
 impl FingerprintResolver for StaticResolver {
     fn resolve(&self, fp: &Fingerprint) -> Option<VerifyingKey> {
-        self.keys.get(fp).copied()
+        self.keys.get(fp).cloned()
     }
 }
 
@@ -180,7 +178,7 @@ impl Sealer {
             nonce,
             ts_unix_ms: ts,
             payload: payload_bytes,
-            signature: sig.to_bytes().to_vec(),
+            signature: sig.to_vec(),
         };
         env.encode_to_vec()
     }
@@ -247,10 +245,7 @@ impl<R: FingerprintResolver> Verifier<R> {
         let sender = Fingerprint::from_bytes(fp_arr);
 
         let vk = self.resolver.resolve(&sender).ok_or(Error::UnknownSender)?;
-
-        let mut sig_arr = [0u8; SIGNATURE_LEN];
-        sig_arr.copy_from_slice(&env.signature);
-        let sig = Signature::from_bytes(&sig_arr);
+        let sig = Signature::from_slice(&env.signature).map_err(|_| Error::BadSignature)?;
 
         // The signing input includes our own fingerprint as the
         // recipient. An envelope addressed to a different recipient
@@ -263,11 +258,10 @@ impl<R: FingerprintResolver> Verifier<R> {
             env.ts_unix_ms,
             &env.payload,
         );
-        // Strict mode rejects malleable s and small-order/torsion R components
-        // (per RFC 8032 §5.1.7) so a captured envelope can't be turned into a
-        // second, distinct-bytes envelope that verifies under the same key.
-        vk.verify_strict(&canonical, &sig)
-            .map_err(|_| Error::BadSignature)?;
+        // FIPS 204 ML-DSA-65 verification rejects non-canonical hint encodings
+        // (`HintBitUnpack`) and out-of-bound `z` vectors, preventing signature
+        // malleability.
+        Identity::verify(&vk, &canonical, &sig).map_err(|_| Error::BadSignature)?;
 
         let local_ms = current_ms().ok_or(Error::LocalClockBeforeEpoch)?;
         let diff_ms = local_ms.abs_diff(env.ts_unix_ms);
@@ -318,7 +312,7 @@ fn current_ms() -> Option<u64> {
         .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
-/// Construct the bytes Ed25519 signs over for a whisper envelope.
+/// Construct the bytes ML-DSA-65 signs over for a whisper envelope.
 ///
 /// Shape: `domain || recipient_fp || sender_fp || nonce_be || ts_be || payload`.
 ///
@@ -473,7 +467,7 @@ mod tests {
             nonce,
             ts_unix_ms: past_ts,
             payload: payload_bytes,
-            signature: sig.to_bytes().to_vec(),
+            signature: sig.to_vec(),
         };
         let bytes = env.encode_to_vec();
         assert!(matches!(
@@ -518,35 +512,20 @@ mod tests {
         assert!(b.nonce > a.nonce);
     }
 
-    /// Phase-8 hardening: confirm `verify_strict` rejects a malleable
-    /// signature — one with `s' = s + L` (curve order). The lenient
-    /// `Verifier::verify` path used to accept this, letting an attacker
-    /// turn a captured envelope into a second, distinct-bytes envelope.
+    /// Confirm FIPS 204 ML-DSA-65 verification rejects malleated hint padding
+    /// in the trailing `HintBitPack` vector (`omega + k = 61` bytes), ensuring
+    /// a captured envelope cannot be re-encoded with distinct signature bytes.
     #[test]
     fn rejects_malleable_signature() {
-        // Add the curve order L (little-endian) to the lower-half `s` of
-        // the signature. The result is still a structurally valid Ed25519
-        // signature that verifies under lenient mode, but `verify_strict`
-        // rejects it because `s >= L`.
-        const ED25519_ORDER_LE: [u8; 32] = [
-            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
-            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x10,
-        ];
-
         let (_id, sealer, verifier) = paired();
         let bytes = sealer.seal_for(
             &self_recipient(&sealer),
             &WhisperPayload::heartbeat("0.0.1"),
         );
         let mut env = WhisperEnvelope::decode(bytes.as_slice()).unwrap();
-
-        let mut carry: u16 = 0;
-        for (s_dst, l_src) in env.signature[32..].iter_mut().zip(ED25519_ORDER_LE.iter()) {
-            let sum = u16::from(*s_dst) + u16::from(*l_src) + carry;
-            *s_dst = (sum & 0xff) as u8;
-            carry = sum >> 8;
-        }
+        // Mutate the final hint-index boundary byte of the ML-DSA-65 signature.
+        let last = env.signature.len() - 1;
+        env.signature[last] ^= 0x01;
         let mangled = env.encode_to_vec();
         assert!(matches!(verifier.open(&mangled), Err(Error::BadSignature)));
     }

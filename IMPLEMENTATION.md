@@ -44,10 +44,12 @@ envelope follow-up sections will be added when those land.
 The codebase is small but layered. From cheapest-to-understand to
 most-coupled:
 
-1. [`bowery-crypto`](crates/bowery-crypto/src/lib.rs) — 200 LOC, no
-   project dependencies. Defines `Identity` (Ed25519 keypair) and
-   `Fingerprint` (SHA-256 of the verifying key). Everything else
-   refers to fingerprints.
+1. [`bowery-crypto`](crates/bowery-crypto/src/lib.rs) — pure-Rust
+   post-quantum cryptography, no internal project dependencies. Defines
+   `Identity` (NIST FIPS 204 ML-DSA-65 keypair), `SealKey` / `SealedBox`
+   (NIST FIPS 203 ML-KEM-768 + ChaCha20-Poly1305), `EdgeChainSigner`
+   (forward-secure SHA-256/HMAC-SHA256 ratchet), and `Fingerprint`
+   (SHA-256 of the verifying key). Everything else refers to fingerprints.
 2. [`bowery-proto`](crates/bowery-proto/src/lib.rs) — prost-derived
    wire types. The `WhisperEnvelope`, the `WhisperPayload` oneof, and
    each variant.
@@ -257,15 +259,17 @@ the same process, give them different config, watch them gossip.
 
 [`crates/bowery-crypto/src/lib.rs`](crates/bowery-crypto/src/lib.rs).
 
-`Identity` is a thin wrapper around `ed25519_dalek::SigningKey`. Two
-fields: the keypair itself, and the cached verifying key for fast
-fingerprint computation.
+`Identity` wraps a pure-Rust NIST FIPS 204 **ML-DSA-65** keypair
+(`fips204::ml_dsa_65`). It stores the 32-byte `ξ` key-expansion seed
+and expanded signing key in a heap-allocated, zeroize-on-drop struct,
+plus the cached 1,952-byte `VerifyingKey` (`Arc`-backed) and 32-byte
+SHA-256 `Fingerprint`.
 
-The on-disk format is intentionally minimal — 32 bytes of seed in a
-file at mode `0600`. We use `pkcs8` only when interoperating with
-external tooling; the agent's own state files use the raw seed because
-parsing PEM/PKCS8 to verify mode-0600 invariants on every startup is
-needless work for a key we generated ourselves.
+The on-disk v2 TOML format (`version = 2`, `algorithm = "ml-dsa-65"`)
+stores the 32-byte `ξ` seed and 1,952-byte public key at mode `0600`.
+Legacy v1 (`ed25519`) key files are rejected to prevent classical
+downgrade. On load, `Identity::load` re-derives `(pk, sk)` from `ξ`
+and cross-checks both `public_key` and `fingerprint`.
 
 `Identity::load_or_generate(path)` is the standard call site. It
 either decodes an existing file or generates a fresh keypair and
@@ -302,15 +306,20 @@ fingerprint by the `PinnedCertVerifier`, so by the time we're checking
 an envelope's signature we already know which key corresponds to the
 fingerprint.
 
-### 4.3 Why Ed25519 + SHA-256
+### 4.3 Why ML-DSA-65 + ML-KEM-768 + SHA-256
 
-- **Ed25519**: deterministic signatures, no per-signature randomness
-  to leak, fast verification (~50 µs on a modern core), small
-  signatures (64 bytes), no curve-choice bikeshed.
-- **SHA-256 for fingerprints**: 32 bytes is a comfortable size to put
-  in TOML / JSON, broad library support, no preimage attacks at this
-  cost level. We don't need SHA-3 or BLAKE3's speed for an operation
-  that runs once per peer.
+- **ML-DSA-65 (FIPS 204)**: post-quantum lattice digital signatures
+  (NIST Security Category 3, equivalent to AES-192), hedged signing
+  with fresh OS randomness against fault attacks, strict norm and hint
+  non-malleability checks (`3,309`-byte signatures, `1,952`-byte
+  verifying keys), pure `#![no_std]` `#![deny(unsafe_code)]` Rust.
+- **ML-KEM-768 (FIPS 203)**: post-quantum key encapsulation (`1,184`-byte
+  encapsulation key, `1,088`-byte ciphertext) used for both QUIC TLS 1.3
+  key exchange (`NamedGroup::MLKEM768`, `0x0201`) and DMZ `SealedBox` v2
+  payload encryption (paired with HKDF-SHA256 + 256-bit ChaCha20-Poly1305).
+- **SHA-256 for fingerprints & ratchets**: 32 bytes (128-bit post-quantum
+  security against Grover's / BHT quantum search), comfortable in TOML /
+  JSON, broad library support.
 
 ## 5. Wire format and envelope crypto
 
@@ -338,7 +347,7 @@ pub struct WhisperEnvelope {
     nonce:             u64,        // monotonic per-sender
     ts_unix_ms:        u64,
     payload:           Vec<u8>,    // prost-encoded WhisperPayload
-    signature:         Vec<u8>,    // 64 bytes (Ed25519)
+    signature:         Vec<u8>,    // 3,309 bytes (ML-DSA-65)
 }
 ```
 
@@ -356,7 +365,7 @@ domain ‖ recipient_fingerprint ‖ sender_fingerprint ‖ nonce_be ‖ ts_be �
 ```
 
 Domain prefix `b"bowery/whisper/envelope/v2"` ([`CANONICAL_SIG_DOMAIN`](crates/bowery-proto/src/lib.rs))
-is the standard Ed25519 domain separation trick: if our keys are ever
+is the standard cryptographic domain separation pattern: if our keys are ever
 loaded into another protocol, that protocol's signature inputs won't
 collide with ours.
 
@@ -382,10 +391,10 @@ with a "not pinned" error.
 does, in order:
 
 1. Decode the outer prost envelope.
-2. Length-check fingerprint (32) and signature (64).
+2. Length-check fingerprint (`32` B) and signature (`3,309` B).
 3. Resolve the sender's verifying key from a `FingerprintResolver`
    (the TOFU store, an operator registry, or a composite of both).
-4. Verify the Ed25519 signature.
+4. Verify the ML-DSA-65 signature.
 5. Clock-skew gate: the timestamp must be within ±5 minutes of local
    wall clock. Configurable.
 6. Replay guard: nonces must be either monotonically increasing past
@@ -417,22 +426,27 @@ is well under 1 MB.
 
 ### 6.1 The shape
 
-QUIC needs TLS. Bowery uses raw-public-key TLS via rustls' "dangerous"
-custom verifier hook:
+QUIC needs TLS 1.3. Bowery uses pinned post-quantum X.509 certificates
+via rustls' custom verifier and custom `CryptoProvider` hooks:
 
-- We generate a self-signed Ed25519 certificate at startup that
-  carries our identity public key (rcgen). The cert never expires
-  because we're not using PKI — we throw the cert away on next
-  restart.
-- The remote side's `PinnedCertVerifier` extracts the SubjectPublicKey
-  from the presented cert and computes its fingerprint, then asks a
-  `FingerprintResolver` whether that fingerprint is recognised.
+- We generate a self-signed X.509 v3 DER certificate at startup carrying
+  our 1,952-byte ML-DSA-65 public key (`id-ml-dsa-65`, OID
+  `2.16.840.1.101.3.4.3.18`) in pure Rust without `rcgen` or OpenSSL.
+- TLS 1.3 negotiates pure `MLKEM768` (`0x0201`) key exchange, `ML_DSA_65`
+  (`0x0905`) `CertificateVerify` signatures, and 256-bit AEAD
+  (`AES-256-GCM-SHA384` / `CHACHA20-POLY1305-SHA256`, with TLS 1.2 and
+  128-bit session traffic disabled).
+- The remote side's `PinnedCertVerifier` extracts the ML-DSA-65
+  SubjectPublicKeyInfo from the presented cert, computes its SHA-256
+  fingerprint, and checks a `FingerprintResolver` whether that
+  fingerprint is recognised.
 - mTLS: both sides do the same. Client cert verification rides the
   same path.
 
 [`crates/bowery-whisper/src/tls.rs`](crates/bowery-whisper/src/tls.rs)
-contains the rcgen-driven cert generation; [`crates/bowery-whisper/src/transport.rs`](crates/bowery-whisper/src/transport.rs)
-wires the rustls `ClientConfig` and `ServerConfig` for both directions.
+contains the pure-Rust ASN.1 DER certificate generator, `MLKEM768` KX
+provider, and `ML_DSA_65` TLS signer/verifier; [`crates/bowery-whisper/src/transport.rs`](crates/bowery-whisper/src/transport.rs)
+wires the rustls `ClientConfig` and `ServerConfig` (`MAX_FRAME_BYTES = 128 KiB`).
 
 ### 6.2 PinnedCertVerifier
 
@@ -1689,7 +1703,7 @@ declaration order. The signature covers `AUDIT_SIG_DOMAIN ||
 canonical_record_bytes`, where `AUDIT_SIG_DOMAIN =
 b"bowery/audit/envelope/v1"` — the per-payload domain separator
 pattern (§18.5) keeps this signing context disjoint from envelope
-sigs and any future Ed25519 use.
+sigs and any other ML-DSA-65 signing domain.
 
 `AuditSink` is a tiny trait with two impls today:
 
@@ -1975,7 +1989,7 @@ posture as of v0.1.
 | Finding | Fix | Files |
 |---|---|---|
 | **C1+H13 prompt injection** via `argv` / `exe_path` / `comm` / rule reasons | `sanitise(s, max_len)` neutralises chatml token leadins (`<|...|>` → zero-width-space split), replaces control chars with visible glyphs, truncates per-field at safe caps. | [`bowery-llm/src/prompt.rs`](crates/bowery-llm/src/prompt.rs) |
-| **H2 Ed25519 lenient verify** at three call sites | Switched to `verify_strict` (RFC 8032 §5.1.7); added a malleability-test that constructs `s' = s + L`. | [`bowery-whisper/src/envelope.rs`](crates/bowery-whisper/src/envelope.rs), [`bowery-crypto/src/lib.rs`](crates/bowery-crypto/src/lib.rs), [`bowery-response/src/audit.rs`](crates/bowery-response/src/audit.rs) |
+| **H2 strict non-malleable signature verify** at three call sites | Initially switched Ed25519 to `verify_strict` (RFC 8032 §5.1.7); subsequently migrated to FIPS 204 ML-DSA-65 (`AuditRecord` v3) which enforces norm and canonical hint-vector non-malleability. | [`bowery-whisper/src/envelope.rs`](crates/bowery-whisper/src/envelope.rs), [`bowery-crypto/src/lib.rs`](crates/bowery-crypto/src/lib.rs), [`bowery-response/src/audit.rs`](crates/bowery-response/src/audit.rs) |
 | **H3 mutex panic on poison** | `unwrap_or_else(into_inner)` recovery + `tracing::error!`. The replay-guard's bitmap is monotone, so recovering yields a valid (slightly stale) state. | [`bowery-whisper/src/envelope.rs`](crates/bowery-whisper/src/envelope.rs) |
 | **M31 NaN suspicion** bypassing every threshold | `is_nan()` gate before `clamp` returns `BadResponse`; ±Inf still saturates. | [`bowery-llm/src/parse.rs`](crates/bowery-llm/src/parse.rs) |
 | **M20+M21+M22 LLM channel** correctness | Bounded mpsc to the llama worker (32 deep); `analyze` honors `LlamaCppConfig.max_tokens`; doc updated to call shedding "shed-newest" honestly. | [`bowery-llm/src/llama_cpp.rs`](crates/bowery-llm/src/llama_cpp.rs), [`bowery-llm/src/queue.rs`](crates/bowery-llm/src/queue.rs) |
@@ -1986,7 +2000,7 @@ posture as of v0.1.
 
 | Finding | Fix | Files |
 |---|---|---|
-| **H4+H5 TOFU/QUIC** resource-exhaustion | Default `bootstrap_window` 7d → 2h. New `KnownNeighborsConfig.max_pinned_peers` (default 1024) with `PinOutcome::AtCapacity`. Quinn `TransportConfig` adds `max_idle_timeout=30s`, `keep_alive_interval=10s`, `max_concurrent_uni_streams=8`. `MAX_FRAME_BYTES` 1MiB → 64KiB. | [`bowery-whisper/src/transport.rs`](crates/bowery-whisper/src/transport.rs), [`bowery-whisper/src/known_neighbors.rs`](crates/bowery-whisper/src/known_neighbors.rs), [`bowery-agent/src/config.rs`](crates/bowery-agent/src/config.rs) |
+| **H4+H5 TOFU/QUIC** resource-exhaustion | Default `bootstrap_window` 7d → 2h. New `KnownNeighborsConfig.max_pinned_peers` (default 1024) with `PinOutcome::AtCapacity`. Quinn `TransportConfig` adds `max_idle_timeout=30s`, `keep_alive_interval=10s`, `max_concurrent_uni_streams=8`. `MAX_FRAME_BYTES` bounded to `128 KiB` (accommodating post-quantum ML-DSA-65 / ML-KEM-768 frames). | [`bowery-whisper/src/transport.rs`](crates/bowery-whisper/src/transport.rs), [`bowery-whisper/src/known_neighbors.rs`](crates/bowery-whisper/src/known_neighbors.rs), [`bowery-agent/src/config.rs`](crates/bowery-agent/src/config.rs) |
 | **H7+H8 BPF map + loader** | `BLOCKED_COMMS`: `HashMap` → `LruHashMap`, capacity 256 → 4096. Loader integrity check (root-owned, mode `0o644`, no symlinks) on every candidate path. `BOWERY_BPF_OBJ_PATH` env var only honored when `BOWERY_BPF_DEV_MODE=1`. `Ebpf::load_file` wrapped in `catch_unwind` — which catches nothing in a release build, since `[profile.release]` sets `panic = "abort"`; the graceful path is real only in debug and test builds, and a release agent handed a malformed object aborts and is restarted into the same object. | [`bowery-ebpf/src/main.rs`](crates/bowery-ebpf/src/main.rs), [`bowery-ebpf-loader/src/lib.rs`](crates/bowery-ebpf-loader/src/lib.rs) |
 | **H9 audit log deletion-blind** | Hash-chain via new signed fields `seq: u64` + `prev_sig_hex`. `JsonlFileSink` recovers chain state on `open()`. `bowery audit verify` detects gaps and broken links. Schema bumped 1 → 2. | [`bowery-response/src/audit.rs`](crates/bowery-response/src/audit.rs), [`bowery-cli/src/audit.rs`](crates/bowery-cli/src/audit.rs) |
 | **H1 envelope cross-recipient replay** | Signing input now includes `recipient_fp`; not on the wire, each side computes it locally. `Sealer::seal_for(recipient, payload)` and `Verifier::new(resolver, self_fp)`. Domain `v1` → `v2`. | [`bowery-proto/src/lib.rs`](crates/bowery-proto/src/lib.rs), [`bowery-whisper/src/envelope.rs`](crates/bowery-whisper/src/envelope.rs), [`bowery-whisper/src/qa.rs`](crates/bowery-whisper/src/qa.rs), [`bowery-agent/src/agent.rs`](crates/bowery-agent/src/agent.rs) |

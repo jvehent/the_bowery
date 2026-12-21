@@ -274,7 +274,7 @@ SQLite via `rusqlite`, bundled, WAL mode, at `/var/lib/bowery/baseline.db`.
 
 ### 8.2 Identity and trust
 
-- Each agent generates an Ed25519 identity keypair on first start.
+- Each agent generates a post-quantum ML-DSA-65 identity keypair on first start.
 - Private key stored TPM-sealed when available (`tpm2-tss`); otherwise `/etc/bowery/keys/identity.key` mode 0600.
 - Public-key fingerprint = `SHA-256(pubkey)` (32 bytes).
 - TOFU bootstrap: during a configurable window after first start, mDNS-or-seed-discovered peers are pinned by fingerprint.
@@ -284,7 +284,7 @@ SQLite via `rusqlite`, bundled, WAL mode, at `/var/lib/bowery/baseline.db`.
 ### 8.3 Transport
 
 - **QUIC** (`quinn`) over UDP/443 by default; TLS 1.3-over-TCP fallback.
-- mTLS via Ed25519 raw public keys (RFC 7250). No PKI.
+- mTLS via pinned self-signed ML-DSA-65 X.509 SPKI keys + ML-KEM-768 key exchange. No PKI.
 - Authentication = fingerprint pinning, not certificate chain validation.
 
 ### 8.4 Wire format
@@ -297,7 +297,7 @@ message WhisperEnvelope {
   uint64 nonce              = 2;
   uint64 ts_unix_ms         = 3;
   bytes  payload            = 4;   // ChaCha20-Poly1305 ciphertext
-  bytes  signature          = 5;   // Ed25519 over (1..4)
+  bytes  signature          = 5;   // ML-DSA-65 over (1..4)
 }
 
 message WhisperPayload {
@@ -313,7 +313,7 @@ message WhisperPayload {
 }
 ```
 
-Per-pair session keys derived via X25519 ECDH at handshake; rotated every N minutes. Replay protection via nonce + timestamp window + per-peer LRU of recent nonces.
+Per-pair session keys derived via ML-KEM-768 (`0x0201`) in TLS 1.3 handshake with 256-bit AEAD. Replay protection via nonce + timestamp window + per-peer sliding bitmap of recent nonces.
 
 ### 8.5 Two-tier privacy fingerprints
 
@@ -342,7 +342,7 @@ No paths, PIDs, IPs, or usernames leak. Neighbors evaluate against their own bas
 ```
 ChaCha20-Poly1305(
   rich_context_blob,
-  key = X25519(my_ephemeral, their_pinned)
+  key = ML-KEM-768(their_pinned_ek)
 )
 ```
 
@@ -462,7 +462,7 @@ rules, baseline binaries, alerts, audit — + 7 scalar file/hash
 functions). Streams chunked
 `OperatorResult::SqlChunk` envelopes over QUIC. Multi-agent
 fan-out uses operator-signed delegation: the original
-operator's Ed25519 signature on an `OperatorAuthorization`
+operator's ML-DSA-65 signature on an `OperatorAuthorization`
 rides inside the relay-forwarded envelope; peers verify
 against their own `[operators]` set and seal `SqlChunk`
 envelopes directly for the operator, so the relay can drop
@@ -488,7 +488,7 @@ design + slice plan.
   "size": 870123456,
   "sha256": "…",
   "signed_by": "<operator_pubkey_fp>",
-  "signature": "<base64 ed25519 sig over (name,version,size,sha256)>"
+  "signature": "<base64 ml-dsa-65 sig over (name,version,size,sha256)>"
 }
 ```
 

@@ -5,11 +5,9 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use bowery_analysis::{Analyzer, RoleFeatures, RoleVector, Verdict};
 use bowery_baseline::{Baseline, UpsertOutcome};
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use bowery_events::source::EventSource;
 use bowery_events::{Event, enrich};
 use bowery_llm::{
@@ -31,7 +29,6 @@ use bowery_whisper::pool::PeerConnections;
 use bowery_whisper::tls::PinnedCertVerifier;
 use bowery_whisper::transport::{BoweryConnection, BoweryEndpoint};
 use bowery_whisper::{CompositeResolver, FingerprintResolver, Sealer, StaticResolver, Verifier};
-use ed25519_dalek::VerifyingKey;
 
 use crate::bloom_publisher;
 use crate::inbox::AlertInbox;
@@ -1600,18 +1597,9 @@ fn open_baseline(path: &std::path::Path) -> bowery_baseline::Result<Baseline> {
 fn load_operators(pubkeys_b64: &[String]) -> Result<StaticResolver, AgentError> {
     let mut resolver = StaticResolver::new();
     for s in pubkeys_b64 {
-        let bytes = BASE64
-            .decode(s.as_bytes())
-            .map_err(|e| AgentError::Config(format!("operator key `{s}` not base64: {e}")))?;
-        let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        let vk = VerifyingKey::from_base64(s).map_err(|e| {
             AgentError::Config(format!(
-                "operator key `{s}` has {} bytes; expected 32",
-                bytes.len()
-            ))
-        })?;
-        let vk = VerifyingKey::from_bytes(&arr).map_err(|e| {
-            AgentError::Config(format!(
-                "operator key `{s}` is not a valid Ed25519 key: {e}"
+                "operator key `{s}` is not a valid ML-DSA-65 key: {e}"
             ))
         })?;
         resolver.insert(vk);
@@ -1977,7 +1965,7 @@ pub(crate) async fn respond_to_subscribe(
 }
 
 /// Budget for one `Alerts` envelope's items, well under `MAX_FRAME_BYTES`
-/// (64 KiB) so the sealed envelope (signature + header + wrapper) still
+/// (128 KiB) so the sealed envelope (signature + header + wrapper) still
 /// fits the transport frame cap.
 const ALERTS_CHUNK_BUDGET_BYTES: usize = 48 * 1024;
 
@@ -2025,7 +2013,7 @@ async fn send_alerts_chunk(
 }
 
 /// Soft cap on rows per `SqlChunk` envelope. Trades off
-/// per-envelope encoded size (proto + ed25519 sig + QUIC framing
+/// per-envelope encoded size (proto + ML-DSA-65 sig + QUIC framing
 /// overhead) against the operator's "first row" latency. 256 rows
 /// of typical /proc-shaped columns sit well under the
 /// `MAX_FRAME_BYTES` envelope cap with headroom for wide rows.
@@ -2156,8 +2144,8 @@ pub(crate) fn command_body_digest(body: &bowery_proto::OperatorCommandBody) -> [
 
 /// Phase-9 final-3: hard cap on the bytes any single cell may
 /// occupy on the wire. SECURITY-AUDIT-PHASE9 F-6: previously a
-/// query like `SELECT randomblob(80000)` would build a row
-/// larger than `MAX_FRAME_BYTES` (64 KiB), and the unstructured
+/// query like `SELECT randomblob(150000)` would build a row
+/// larger than `MAX_FRAME_BYTES` (128 KiB), and the unstructured
 /// `FrameTooLarge` would tear down the QUIC stream with no
 /// signal to the operator. We now truncate large cells at the
 /// agent and substitute a `Text` placeholder so the operator
@@ -2984,7 +2972,7 @@ async fn publish_log_report(
         host_fp: fp.as_bytes().to_vec(),
         highest_seq: highest,
         reported_unix_ms: now,
-        signature: signature.to_bytes().to_vec(),
+        signature: signature.to_vec(),
     };
     let encoded = {
         use base64::Engine as _;
@@ -3027,10 +3015,9 @@ fn witness_peer_logs(
         let Some(input) = report.signing_input() else {
             continue;
         };
-        let Ok(sig_bytes): Result<[u8; 64], _> = report.signature.as_slice().try_into() else {
+        let Ok(signature) = bowery_crypto::Signature::from_slice(&report.signature) else {
             continue;
         };
-        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
         if bowery_crypto::Identity::verify(&peer.verifying_key, &input, &signature).is_err() {
             warn!(peer = %peer.fingerprint, "log report signature did not verify; ignored");
             continue;

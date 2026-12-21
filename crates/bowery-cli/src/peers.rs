@@ -2,7 +2,7 @@
 //! `~/.bowery/peers.toml`.
 //!
 //! Pre-populates the operator's verifier resolver with the
-//! Ed25519 pubkey of every peer that might respond to a
+//! ML-DSA-65 pubkey of every peer that might respond to a
 //! `bowery exec sql --fanout` query. Without this, fan-out
 //! responses fail with `BadSignature` because the operator's
 //! `StaticResolver` doesn't know the peer's key.
@@ -13,7 +13,7 @@
 //! [[peer]]
 //! name = "web-1"
 //! fp = "<64 hex chars>"
-//! pubkey_b64 = "<base64 Ed25519 pubkey>"
+//! pubkey_b64 = "<base64 ML-DSA-65 pubkey>"
 //! ```
 //!
 //! Operators add entries via `bowery peers add --name … --fp …
@@ -26,8 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use bowery_crypto::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -283,36 +282,30 @@ fn validate_fp(fp: &str) -> Result<()> {
 }
 
 fn validate_pubkey(b64: &str) -> Result<()> {
-    let bytes = BASE64
-        .decode(b64.as_bytes())
-        .map_err(|e| anyhow!("base64 decode: {e}"))?;
-    if bytes.len() != 32 {
-        bail!("pubkey must be 32 bytes (got {})", bytes.len());
-    }
-    Ok(())
+    VerifyingKey::from_base64(b64.trim())
+        .map(|_| ())
+        .map_err(|e| anyhow!("invalid ML-DSA-65 pubkey: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bowery_crypto::Identity;
+
+    fn sample_pubkey_b64(seed: u8) -> String {
+        Identity::from_seed([seed; 32]).verifying_key().to_base64()
+    }
 
     #[test]
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peers.toml");
-        add(
-            &path,
-            "alpha",
-            &"a".repeat(64),
-            &BASE64.encode([1u8; 32]),
-            None,
-        )
-        .unwrap();
+        add(&path, "alpha", &"a".repeat(64), &sample_pubkey_b64(1), None).unwrap();
         add(
             &path,
             "beta",
             &"b".repeat(64),
-            &BASE64.encode([2u8; 32]),
+            &sample_pubkey_b64(2),
             Some("100.0.0.2:9902"),
         )
         .unwrap();
@@ -329,22 +322,9 @@ mod tests {
     fn add_replaces_same_fp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peers.toml");
-        add(
-            &path,
-            "alpha",
-            &"a".repeat(64),
-            &BASE64.encode([1u8; 32]),
-            None,
-        )
-        .unwrap();
-        add(
-            &path,
-            "alpha-renamed",
-            &"a".repeat(64),
-            &BASE64.encode([1u8; 32]),
-            None,
-        )
-        .unwrap();
+        let pk = sample_pubkey_b64(1);
+        add(&path, "alpha", &"a".repeat(64), &pk, None).unwrap();
+        add(&path, "alpha-renamed", &"a".repeat(64), &pk, None).unwrap();
         let mf = Manifest::load(&path).unwrap();
         assert_eq!(mf.peers.len(), 1);
         assert_eq!(mf.peers[0].name, "alpha-renamed");
@@ -359,7 +339,7 @@ mod tests {
                 &path,
                 "x",
                 &"a".repeat(64),
-                &BASE64.encode([1u8; 32]),
+                &sample_pubkey_b64(1),
                 Some("not-an-addr")
             )
             .is_err()

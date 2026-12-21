@@ -173,7 +173,7 @@ proptest! {
     /// Flipping any single byte of the decoded signature must fail.
     #[test]
     fn sig_byte_flip_fails_verify(
-        byte_idx in 0usize..64,
+        byte_idx in 0usize..bowery_crypto::SIGNATURE_LEN,
         flip_mask in 1u8..=255,
     ) {
         let id = Identity::generate();

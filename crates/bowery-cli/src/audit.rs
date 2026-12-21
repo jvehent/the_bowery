@@ -21,11 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use bowery_crypto::Identity;
+use bowery_crypto::{Identity, VerifyingKey};
 use bowery_response::AuditEnvelope;
-use ed25519_dalek::VerifyingKey;
 use serde::Serialize;
 
 /// Per-line verification result, emitted by `--json`.
@@ -174,16 +171,8 @@ fn check_chain(env: &AuditEnvelope, expected_seq: u64, last_sig_hex: &str) -> Re
 
 fn load_pubkey(b64: Option<String>, from: Option<PathBuf>) -> Result<VerifyingKey> {
     match (b64, from) {
-        (Some(b64), None) => {
-            let bytes = BASE64
-                .decode(b64.trim())
-                .context("decoding --pubkey-b64 as base64")?;
-            let arr: [u8; 32] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("expected 32 bytes, got {}", bytes.len()))?;
-            VerifyingKey::from_bytes(&arr).context("parsing verifying key")
-        }
+        (Some(b64), None) => VerifyingKey::from_base64(b64.trim())
+            .context("parsing --pubkey-b64 as ML-DSA-65 verifying key"),
         (None, Some(path)) => {
             let identity = Identity::load(&path)
                 .with_context(|| format!("loading identity from {}", path.display()))?;
@@ -199,6 +188,8 @@ fn load_pubkey(b64: Option<String>, from: Option<PathBuf>) -> Result<VerifyingKe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use bowery_response::{Action, ActionOutcome, AuditRecord};
     use std::io::Write;
 

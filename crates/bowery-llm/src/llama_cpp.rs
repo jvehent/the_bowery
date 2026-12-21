@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -219,10 +219,8 @@ impl Worker {
             .new_context(&self.backend, self.ctx_params.clone())
             .map_err(|e| LlmError::Inference(format!("new_context: {e}")))?;
 
-        let tokens = self
-            .model
-            .str_to_token(prompt, AddBos::Always)
-            .map_err(|e| LlmError::Inference(format!("tokenize: {e}")))?;
+        let vocab = self.model.vocab();
+        let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
 
         if tokens.is_empty() {
             return Err(LlmError::Inference("empty tokenisation".into()));
@@ -251,17 +249,11 @@ impl Worker {
         while n_cur < max_total {
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
             sampler.accept(token);
-            if self.model.is_eog_token(token) {
+            if vocab.is_eog(token) {
                 break;
             }
-            // Args: token, max_bytes, render_special, vocab_id_override.
-            // 64 bytes covers any single Qwen3 piece; `false` means
-            // "don't render <|special|> tokens as their text form".
-            let piece = self
-                .model
-                .token_to_piece_bytes(token, 64, false, None)
-                .map_err(|e| LlmError::Inference(format!("token_to_piece_bytes: {e}")))?;
-            output_bytes.extend_from_slice(&piece);
+            // `false` means "don't render <|special|> tokens as their text form".
+            vocab.token_to_piece_into(token, &mut output_bytes, false, None);
 
             batch.clear();
             batch

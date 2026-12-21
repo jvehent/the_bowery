@@ -13,12 +13,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::danger::ClientCertVerifier;
+use rustls::sign::SingleCertAndKey;
 use thiserror::Error;
 
 use crate::envelope::FingerprintResolver;
@@ -32,14 +33,11 @@ pub const ALPN: &[u8] = b"bowery/1";
 pub const ALPN_H3: &[u8] = b"h3";
 const DEFAULT_SNI: &str = "bowery.local";
 
-/// Hard cap on a single envelope length-prefix. 64 KiB is well above
-/// any expected envelope today (heartbeats are ~150 B; the largest
-/// `Alerts` response is bounded by inbox capacity × per-alert size,
-/// typically a few hundred KiB but capped per-Subscribe). The
-/// previous 1 MiB cap was excessive — under no per-peer connection
-/// or per-conn stream limit, a single peer could amplify ~100 MiB of
-/// pre-fill buffer per connection.
-const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Hard cap on a single envelope length-prefix. 128 KiB bounds per-stream
+/// allocation across `MAX_CONCURRENT_UNI_STREAMS` (<= 1 MiB per peer) while
+/// accommodating 3,309-byte ML-DSA-65 signatures and 1,952-byte ML-DSA-65
+/// public keys inside multi-grant `DropboxDrainChunk` and fan-out envelopes.
+const MAX_FRAME_BYTES: usize = 128 * 1024;
 
 /// QUIC idle timeout — connections sitting silent for this long are
 /// dropped. Defends against slow-loris attacks where a peer completes
@@ -109,7 +107,7 @@ pub struct TransportOptions {
     /// remote peer (`0` blocks peer-opened bidi streams at the QUIC layer).
     pub max_concurrent_bidi_streams: u32,
     /// Optional prost-encoded [`bowery_proto::MembershipGrant`] embedded into
-    /// the local self-signed Ed25519 leaf certificate.
+    /// the local self-signed ML-DSA-65 leaf certificate.
     pub grant_extension: Option<Vec<u8>>,
 }
 
@@ -162,7 +160,7 @@ impl TransportOptions {
 /// A bidirectional QUIC endpoint.
 ///
 /// Owns the agent's identity and TLS material; both sides of every
-/// connection are authenticated with the same Ed25519 keypair. Use
+/// connection are authenticated with the same ML-DSA-65 keypair. Use
 /// [`BoweryEndpoint::dial`] for outbound and [`BoweryEndpoint::accept`] for
 /// inbound.
 #[derive(Debug, Clone)]
@@ -202,8 +200,8 @@ impl BoweryEndpoint {
         addr: SocketAddr,
         options: TransportOptions,
     ) -> Result<Self, Error> {
-        let material = Arc::new(tls::build_self_signed_cert_with_grant(
-            &identity,
+        let material = Arc::new(tls::build_tls_material(
+            identity.clone(),
             options.grant_extension.as_deref(),
         )?);
         let fingerprint = identity.fingerprint();
@@ -236,8 +234,8 @@ impl BoweryEndpoint {
         addr: SocketAddr,
         options: TransportOptions,
     ) -> Result<Self, Error> {
-        let material = Arc::new(tls::build_self_signed_cert_with_grant(
-            &identity,
+        let material = Arc::new(tls::build_tls_material(
+            identity.clone(),
             options.grant_extension.as_deref(),
         )?);
         let fingerprint = identity.fingerprint();
@@ -488,9 +486,7 @@ impl BoweryConnection {
 
     /// TLS-authenticated `(Fingerprint, VerifyingKey)` extracted from the
     /// remote peer's leaf certificate.
-    pub fn peer_verifying_key(
-        &self,
-    ) -> Result<(Fingerprint, ed25519_dalek::VerifyingKey), tls::Error> {
+    pub fn peer_verifying_key(&self) -> Result<(Fingerprint, VerifyingKey), tls::Error> {
         let cert = self
             .peer_cert()
             .ok_or_else(|| tls::Error::CertParse("missing peer certificate".into()))?;
@@ -539,17 +535,20 @@ fn build_server_config(
     client_verifier: Arc<dyn ClientCertVerifier>,
     options: &TransportOptions,
 ) -> Result<ServerConfig, Error> {
-    let provider = Arc::new(tls::ring_crypto_provider());
+    let provider = Arc::new(tls::pq_crypto_provider());
+    let resolver = Arc::new(SingleCertAndKey::from(material.certified_key.clone()));
     let mut rustls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(Error::Rustls)?
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(vec![material.cert.clone()], material.key.clone_key())?;
+        .with_cert_resolver(resolver);
+    rustls_cfg.ignore_client_order = true;
     rustls_cfg
         .alpn_protocols
         .clone_from(&options.alpn_protocols);
 
-    let quic_cfg = QuicServerConfig::try_from(rustls_cfg).map_err(Error::NoQuicCrypto)?;
+    let quic_cfg = QuicServerConfig::with_initial(Arc::new(rustls_cfg), tls::quic_initial_suite())
+        .map_err(Error::NoQuicCrypto)?;
     let mut server = ServerConfig::with_crypto(Arc::new(quic_cfg));
     server.transport_config(Arc::new(hardened_transport_config(options)));
     Ok(server)
@@ -563,18 +562,20 @@ fn build_client_config<R>(
 where
     R: FingerprintResolver + 'static,
 {
-    let provider = Arc::new(tls::ring_crypto_provider());
+    let provider = Arc::new(tls::pq_crypto_provider());
+    let resolver = Arc::new(SingleCertAndKey::from(material.certified_key.clone()));
     let mut rustls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(Error::Rustls)?
         .dangerous()
         .with_custom_certificate_verifier(server_verifier as Arc<dyn ServerCertVerifier>)
-        .with_client_auth_cert(vec![material.cert.clone()], material.key.clone_key())?;
+        .with_client_cert_resolver(resolver);
     rustls_cfg
         .alpn_protocols
         .clone_from(&options.alpn_protocols);
 
-    let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(Error::NoQuicCrypto)?;
+    let quic_cfg = QuicClientConfig::with_initial(Arc::new(rustls_cfg), tls::quic_initial_suite())
+        .map_err(Error::NoQuicCrypto)?;
     let mut client = ClientConfig::new(Arc::new(quic_cfg));
     client.transport_config(Arc::new(hardened_transport_config(options)));
     Ok(client)
@@ -771,7 +772,7 @@ mod tests {
             issued_unix_ms: 1_700_000_000_000,
             expires_unix_ms: 0,
             operator_fp: operator.fingerprint().as_bytes().to_vec(),
-            sig: operator.sign(&grant_input).to_bytes().to_vec(),
+            sig: operator.sign(&grant_input).to_vec(),
             role: GrantRole::EdgeIngress as i32,
         };
         let mut edge_opts = TransportOptions::edge_client(false, grant.encode_to_vec());

@@ -21,7 +21,6 @@ bowery-crypto = { workspace = true }
 bowery-proto = { workspace = true }
 bowery-whisper = { workspace = true }
 clap = { workspace = true }
-ed25519-dalek = { workspace = true }
 humantime-serde = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }

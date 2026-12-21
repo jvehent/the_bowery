@@ -1483,7 +1483,7 @@ fn resolve_effective_operator(
     if auth.command_digest.len() != 32 {
         return Err("forwarded_from_operator: bad command_digest length");
     }
-    if auth.signature.len() != 64 {
+    if auth.signature.len() != bowery_crypto::SIGNATURE_LEN {
         return Err("forwarded_from_operator: bad signature length");
     }
     if auth.request_id != request_id {
@@ -1529,10 +1529,9 @@ fn resolve_effective_operator(
         &auth.request_id,
         &digest_arr,
     );
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&auth.signature);
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
-    if vk.verify_strict(&signing_input, &sig).is_err() {
+    let sig = bowery_crypto::Signature::from_slice(&auth.signature)
+        .map_err(|_| "forwarded_from_operator: bad signature length")?;
+    if bowery_crypto::Identity::verify(&vk, &signing_input, &sig).is_err() {
         return Err("forwarded_from_operator: signature verification failed");
     }
     Ok(operator_fp)

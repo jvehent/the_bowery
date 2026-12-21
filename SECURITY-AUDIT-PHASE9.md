@@ -15,7 +15,7 @@ The operator dials one agent (the *relay*) with a signed
 `OperatorCommand::Sql`. The relay runs the query locally via
 `bowery-sql`. With `fanout = true` it also dispatches the query to
 its pinned peers, multiplexing each peer's chunked responses back
-to the operator. Every envelope is Ed25519-signed; receivers verify
+to the operator. Every envelope is ML-DSA-65-signed (originally Ed25519 at the time of Phase 9, now migrated to FIPS 204 ML-DSA-65); receivers verify
 against a configured public-key set.
 
 Trust positions:
@@ -67,7 +67,7 @@ arbitrary `agent_fp` attribution.
 **The fix shipped.** New proto field
 `OperatorCommand.forwarded_from_operator` carries an
 operator-signed `OperatorAuthorization` (operator_fp,
-ts_unix_ms, request_id, command_digest, Ed25519 signature with
+ts_unix_ms, request_id, command_digest, ML-DSA-65 signature with
 domain `b"bowery/operator-authorization/v1"`). The relay copies
 this verbatim into each peer-bound command. Peers verify the
 operator's signature against their own `[operators]` set,

@@ -52,7 +52,7 @@ crates/
   bowery-baseline/         # SQLite-backed observation store
   bowery-cli/              # operator CLI (`bowery`) — lib + bin
   bowery-console/          # ncurses operator workspace (`bowery-console`, ratatui)
-  bowery-crypto/           # Ed25519 identity + fingerprint + atomic-write key file
+  bowery-crypto/           # Post-quantum ML-DSA-65 identity + ML-KEM-768 seal + ratchet
   bowery-ebpf/             # kernel-side eBPF programs (separate workspace)
   bowery-ebpf-loader/      # userspace loader for the BPF object
   bowery-events/           # typed event schema + /proc enrichment

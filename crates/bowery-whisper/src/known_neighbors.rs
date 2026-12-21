@@ -16,10 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use bowery_crypto::Fingerprint;
-use ed25519_dalek::VerifyingKey;
+use bowery_crypto::{Fingerprint, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -28,7 +25,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::envelope::FingerprintResolver;
 
 const FILE_MODE: u32 = 0o600;
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -227,7 +224,7 @@ impl KnownNeighbors {
             state.insert(
                 fp,
                 Peer {
-                    verifying_key: *vk,
+                    verifying_key: vk.clone(),
                     pinned_at: SystemTime::now(),
                 },
             );
@@ -298,7 +295,7 @@ impl KnownNeighbors {
             .map(|(fp, peer)| {
                 Ok(PinnedPeerFile {
                     fingerprint: fp.to_hex(),
-                    verifying_key: BASE64.encode(peer.verifying_key.as_bytes()),
+                    verifying_key: peer.verifying_key.to_base64(),
                     pinned_at: format_rfc3339(peer.pinned_at)?,
                 })
             })
@@ -340,7 +337,7 @@ impl FingerprintResolver for KnownNeighbors {
             .read()
             .expect("known_neighbors poisoned")
             .get(fp)
-            .map(|p| p.verifying_key)
+            .map(|p| p.verifying_key.clone())
     }
 }
 
@@ -367,14 +364,7 @@ struct PinnedPeerFile {
 // ---------------------------------------------------------------------------
 
 fn decode_verifying_key(s: &str) -> Result<VerifyingKey> {
-    let bytes = BASE64
-        .decode(s.as_bytes())
-        .map_err(|e| Error::Malformed(format!("base64: {e}")))?;
-    let arr: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::Malformed(format!("expected 32-byte vk, got {}", bytes.len())))?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| Error::Malformed(format!("verifying key: {e}")))
+    VerifyingKey::from_base64(s).map_err(|e| Error::Malformed(format!("verifying key: {e}")))
 }
 
 fn parse_rfc3339(s: &str) -> Result<SystemTime> {
@@ -477,7 +467,7 @@ mod tests {
             issued_unix_ms: issued,
             reason,
             operator_fp: operator.fingerprint().as_bytes().to_vec(),
-            sig: operator.sign(&input).to_bytes().to_vec(),
+            sig: operator.sign(&input).to_vec(),
         };
         store.insert(target_fp, &rev).unwrap();
 

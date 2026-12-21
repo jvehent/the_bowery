@@ -104,7 +104,7 @@ pub fn mint_grant_with_role(
         issued_unix_ms,
         expires_unix_ms,
         operator_fp: operator_fp.as_bytes().to_vec(),
-        sig: sig.to_bytes().to_vec(),
+        sig: sig.to_vec(),
         role: proto_role as i32,
     };
     let encoded = BASE64.encode(grant.encode_to_vec());
@@ -169,7 +169,7 @@ pub fn mint_revocation(
         issued_unix_ms,
         reason: reason.to_string(),
         operator_fp: operator_fp.as_bytes().to_vec(),
-        sig: sig.to_bytes().to_vec(),
+        sig: sig.to_vec(),
     };
     let encoded = BASE64.encode(revocation.encode_to_vec());
 
@@ -204,10 +204,10 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use bowery_crypto::VerifyingKey;
     use bowery_whisper::mesh_trust::{
         GrantError, verify_grant, verify_grant_for_role, verify_revocation,
     };
-    use ed25519_dalek::VerifyingKey;
 
     use super::*;
 
@@ -239,8 +239,9 @@ mod tests {
 
         let op_fp = operator.fingerprint();
         let op_vk = operator.verifying_key();
-        let resolve =
-            move |fp: &Fingerprint| -> Option<VerifyingKey> { (*fp == op_fp).then_some(op_vk) };
+        let resolve = move |fp: &Fingerprint| -> Option<VerifyingKey> {
+            (*fp == op_fp).then(|| op_vk.clone())
+        };
         assert_eq!(
             verify_grant(
                 &grant,
@@ -277,8 +278,9 @@ mod tests {
 
         let op_fp = operator.fingerprint();
         let op_vk = operator.verifying_key();
-        let resolve =
-            move |fp: &Fingerprint| -> Option<VerifyingKey> { (*fp == op_fp).then_some(op_vk) };
+        let resolve = move |fp: &Fingerprint| -> Option<VerifyingKey> {
+            (*fp == op_fp).then(|| op_vk.clone())
+        };
         let later = SystemTime::now() + Duration::from_hours(1);
         assert_eq!(
             verify_grant(&grant, &agent.fingerprint(), "prod", &resolve, later),
@@ -312,8 +314,9 @@ mod tests {
 
         let op_fp = operator.fingerprint();
         let op_vk = operator.verifying_key();
-        let resolve =
-            move |fp: &Fingerprint| -> Option<VerifyingKey> { (*fp == op_fp).then_some(op_vk) };
+        let resolve = move |fp: &Fingerprint| -> Option<VerifyingKey> {
+            (*fp == op_fp).then(|| op_vk.clone())
+        };
         assert_eq!(
             verify_revocation(&rev, "prod", &resolve),
             Ok(target.fingerprint())
@@ -345,8 +348,9 @@ mod tests {
 
         let op_fp = operator.fingerprint();
         let op_vk = operator.verifying_key();
-        let resolve =
-            move |fp: &Fingerprint| -> Option<VerifyingKey> { (*fp == op_fp).then_some(op_vk) };
+        let resolve = move |fp: &Fingerprint| -> Option<VerifyingKey> {
+            (*fp == op_fp).then(|| op_vk.clone())
+        };
         assert_eq!(
             verify_grant_for_role(
                 &grant,

@@ -163,6 +163,7 @@ fn download(url: &str, target: &Path) -> Result<()> {
     let downloader = pick_downloader()?;
     let status = match downloader {
         Downloader::Curl => std::process::Command::new("curl")
+            .arg("--tlsv1.3")
             .arg("--fail") // nonzero exit on HTTP errors instead of writing the error page
             .arg("--location")
             .arg("--progress-bar")
@@ -176,6 +177,7 @@ fn download(url: &str, target: &Path) -> Result<()> {
             .status()
             .context("invoking curl")?,
         Downloader::Wget => std::process::Command::new("wget")
+            .arg("--secure-protocol=TLSv1_3")
             .arg("--tries=3")
             .arg("--timeout=60")
             .arg("--show-progress")

@@ -14,7 +14,6 @@ readme.workspace = true
 bowery-crypto = { workspace = true }
 
 async-trait = { workspace = true }
-ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

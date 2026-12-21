@@ -4,27 +4,27 @@
 //! state. Each node publishes:
 //! - `version`: agent semver string
 //! - `whisper_addr`: the QUIC endpoint to dial for whisper RPC
-//! - `verifying_key`: raw 32-byte Ed25519 pubkey, base64-encoded
+//! - `verifying_key`: raw 1,952-byte ML-DSA-65 pubkey, base64-encoded
 //!
 //! Subscribers receive a typed [`PeerInfo`] for every live peer, with
 //! cross-checked fingerprint↔pubkey integrity.
+
+mod transport;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use bowery_crypto::{Fingerprint, Identity};
-use chitchat::transport::UdpTransport;
+use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use chitchat::{
     ChitchatConfig, ChitchatHandle, ChitchatId, FailureDetectorConfig, NodeState, spawn_chitchat,
 };
-use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::warn;
+
+use crate::transport::ChunkedUdpTransport;
 
 const KEY_VERSION: &str = "version";
 /// `arch/os` of the publishing agent.
@@ -171,7 +171,7 @@ impl Mesh {
             ),
             (
                 KEY_VERIFYING_KEY.to_string(),
-                BASE64.encode(config.identity.verifying_key().as_bytes()),
+                config.identity.verifying_key().to_base64(),
             ),
         ];
 
@@ -187,7 +187,7 @@ impl Mesh {
             extra_liveness_predicate: None,
         };
 
-        let handle = spawn_chitchat(chitchat_config, initial_kvs, &UdpTransport)
+        let handle = spawn_chitchat(chitchat_config, initial_kvs, &ChunkedUdpTransport)
             .await
             .map_err(|e| Error::Start(e.to_string()))?;
 
@@ -277,9 +277,7 @@ fn build_peer_infos(
             let platform = state.get(KEY_PLATFORM).unwrap_or_default().to_string();
             let whisper_addr = state.get(KEY_WHISPER_ADDR)?.parse().ok()?;
             let vk_b64 = state.get(KEY_VERIFYING_KEY)?;
-            let bytes = BASE64.decode(vk_b64.as_bytes()).ok()?;
-            let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
-            let vk = VerifyingKey::from_bytes(&arr).ok()?;
+            let vk = VerifyingKey::from_base64(vk_b64).ok()?;
             // Cross-check: the published vk must hash to the claimed fingerprint.
             let derived_fp = Fingerprint::from_verifying_key(&vk);
             if derived_fp != fp {
@@ -368,6 +366,34 @@ mod tests {
 
         assert_eq!(observed_b.whisper_addr, whisper_addr_a);
         assert_eq!(observed_b.verifying_key, id_a.verifying_key());
+
+        // Verify a ~5 KB PQC-signed KV (e.g. ML-DSA-65 MembershipGrant) also
+        // propagates cleanly without IP fragmentation drops.
+        let grant_b64 = "G".repeat(5_000);
+        mesh_b
+            .set_state(KEY_MEMBERSHIP_GRANT, grant_b64.clone())
+            .await
+            .expect("set grant");
+
+        let mut watcher = mesh_a.peers_watcher();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let saw_grant = loop {
+            if watcher.borrow().iter().any(|p| {
+                p.fingerprint == id_b.fingerprint()
+                    && p.membership_grant.as_deref() == Some(grant_b64.as_str())
+            }) {
+                break true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero()
+                || tokio::time::timeout(remaining, watcher.changed())
+                    .await
+                    .is_err()
+            {
+                break false;
+            }
+        };
+        assert!(saw_grant, "5 KB PQC grant KV propagated over chunked UDP");
 
         mesh_a.shutdown().await.expect("shutdown a");
         mesh_b.shutdown().await.expect("shutdown b");

@@ -64,7 +64,7 @@ struct Args {
     #[arg(long)]
     agent_fp: String,
 
-    /// Base64 verifying key of the relay agent.
+    /// Base64-encoded ML-DSA-65 verifying key of the relay agent.
     #[arg(long)]
     agent_pubkey_b64: String,
 
@@ -108,6 +108,7 @@ fn expand_home(p: PathBuf) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    bowery_cli::install_external_pq_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

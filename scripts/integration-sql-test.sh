@@ -51,7 +51,8 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "$TEST_DIR"
-mkdir -p "$TEST_DIR/state" "$TEST_DIR/op"
+mkdir -p "$TEST_DIR/state" "$TEST_DIR/op" "$TEST_DIR/home"
+export HOME="$TEST_DIR/home"
 
 echo "==> generate operator key"
 "$BOWERY_BIN" key generate --out "$TEST_DIR/op/operator.key" >/dev/null

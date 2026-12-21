@@ -5,7 +5,7 @@
 //!
 //! - **Untrusted edge hosts** presenting an operator-signed
 //!   `GrantRole::EdgeIngress` certificate extension: permitted only to push
-//!   X25519-encrypted [`bowery_proto::DropboxPush`] frames into their own
+//!   ML-KEM-768-encrypted [`bowery_proto::DropboxPush`] frames into their own
 //!   quota-isolated ring buffer (and, when opted in, answer single-target
 //!   operator-delegated SQL queries down the same outbound QUIC connection).
 //! - **Trusted control callers** (mesh bridges and operators): bridges pull
@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use bowery_proto::{
     Body, DropboxDrainChunk, DropboxDrainRequest, DropboxItem, DropboxPush, OperatorAuthorization,
     OperatorCommand, OperatorCommandBody, OperatorError, OperatorResult, OperatorResultBody,
@@ -37,7 +37,6 @@ use bowery_whisper::mesh_trust::{RevocationStore, verify_revocation};
 use bowery_whisper::tls::DropboxClientCertVerifier;
 use bowery_whisper::transport::{BoweryConnection, BoweryEndpoint, TransportOptions};
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
-use ed25519_dalek::VerifyingKey;
 use prost::Message as _;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -47,7 +46,7 @@ use crate::config::DropboxConfig;
 use crate::store::{DropboxStore, EdgeRateLimiter, MAX_SEALED_BOX_BYTES, SenderCredentials};
 
 /// Byte budget per `DropboxDrainChunk` envelope, keeping serialized envelopes
-/// safely below `bowery_whisper`'s 64 KiB `MAX_FRAME_BYTES` ceiling.
+/// safely below `bowery_whisper`'s 128 KiB `MAX_FRAME_BYTES` ceiling.
 const DRAIN_CHUNK_BUDGET_BYTES: usize = 54 * 1024;
 const DEFAULT_DRAIN_MAX_ITEMS: usize = 256;
 const MAX_INFLIGHT_SQL_PER_EDGE: usize = 2;
@@ -189,7 +188,7 @@ impl Dropbox {
 
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey {
-        self.verifying_key
+        self.verifying_key.clone()
     }
 
     #[must_use]
@@ -286,7 +285,7 @@ async fn dispatch_connection(conn: BoweryConnection, ctx: Arc<BrokerContext>) {
     let (peer_fp, peer_vk) = match conn.peer_verifying_key() {
         Ok(pair) => pair,
         Err(e) => {
-            warn!(error = %e, "accepted connection missing Ed25519 peer cert");
+            warn!(error = %e, "accepted connection missing ML-DSA-65 peer cert");
             conn.close(1, b"bad cert");
             return;
         }

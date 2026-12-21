@@ -214,8 +214,9 @@ publish their role vector, a bloom summary of what they've seen, their whisper
 address, and their membership grant. Bootstrap is via a seed list; no multicast
 assumption, because multicast doesn't exist in a VPC.
 
-**Transport.** QUIC via [quinn](https://github.com/quinn-rs/quinn), with mTLS
-over raw Ed25519 public keys (RFC 7250). There is no PKI and no certificate
+**Transport.** QUIC via [quinn](https://github.com/quinn-rs/quinn), with post-quantum
+TLS 1.3 mTLS (`ML-KEM-768` key exchange, 256-bit AEAD, and pinned `ML-DSA-65`
+public keys). There is no PKI and no certificate
 chain validation — authentication is **fingerprint pinning**. Every message is
 a signed envelope, bound to its recipient, with a replay guard and clock-skew
 bounds. Connections are pooled and bidirectional, so a peer can whisper back
@@ -342,7 +343,7 @@ work reads as containment. It must not.
 
 ### 4.8 The operator
 
-There is no server. An operator is an Ed25519 key.
+There is no server. An operator is an ML-DSA-65 key.
 
 - **`bowery` CLI** — signed commands to any agent: SQL queries, alert tailing,
   YARA distribution, trust operations, reachability checks.
@@ -365,7 +366,7 @@ a direct answer.
 
 ### Identity
 
-Every agent and every operator is an Ed25519 keypair. A fingerprint is
+Every agent and every operator is an ML-DSA-65 keypair. A fingerprint is
 `SHA-256(pubkey)`. All authentication is fingerprint pinning; there is no CA
 and no chain validation, because a PKI would be a central authority in a system
 whose entire premise is not having one.

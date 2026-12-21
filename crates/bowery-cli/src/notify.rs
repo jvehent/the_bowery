@@ -1527,21 +1527,31 @@ fn compose_message(cfg: &NotifyConfig, subject: &str, text: &str, html: &str) ->
 
 async fn send_email(cfg: &NotifyConfig, subject: &str, text: &str, html: &str) -> Result<()> {
     use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Tls, TlsParameters, TlsVersion};
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+
+    bowery_whisper::tls::install_external_pq_provider();
 
     let password = cfg.password()?;
     let email = compose_message(cfg, subject, text, html)?;
+
+    let tls_params = TlsParameters::builder(cfg.email.smtp_host.clone())
+        .set_min_tls_version(TlsVersion::Tlsv13)
+        .build()
+        .with_context(|| format!("configuring TLS 1.3 parameters for {}", cfg.email.smtp_host))?;
 
     let creds = Credentials::new(cfg.email.username.clone(), password);
     let transport: AsyncSmtpTransport<Tokio1Executor> = if cfg.email.starttls {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.email.smtp_host)
             .with_context(|| format!("configuring STARTTLS relay {}", cfg.email.smtp_host))?
+            .tls(Tls::Required(tls_params))
             .port(cfg.email.smtp_port)
             .credentials(creds)
             .build()
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.email.smtp_host)
             .with_context(|| format!("configuring TLS relay {}", cfg.email.smtp_host))?
+            .tls(Tls::Wrapper(tls_params))
             .port(cfg.email.smtp_port)
             .credentials(creds)
             .build()

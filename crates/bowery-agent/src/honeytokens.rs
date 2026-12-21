@@ -17,7 +17,7 @@
 //!    so the refusal token poisons the rogue agent's buffer/transcript and a
 //!    `1.0` alert fires without killing processes. When configured for
 //!    `poison-and-kill` or `deny-and-kill`, verified `pidfd` `SIGKILL` and an
-//!    Ed25519-signed `AuditEnvelope` execute immediately.
+//!    ML-DSA-65-signed `AuditEnvelope` execute immediately.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};

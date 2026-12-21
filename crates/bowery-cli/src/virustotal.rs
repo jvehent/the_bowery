@@ -263,7 +263,9 @@ impl std::fmt::Debug for VtClient {
 
 impl VtClient {
     pub fn new(api_key: String) -> Result<Self> {
+        bowery_whisper::tls::install_external_pq_provider();
         let http = reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("bowery/", env!("CARGO_PKG_VERSION")))
             .build()

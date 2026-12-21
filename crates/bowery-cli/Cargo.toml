@@ -35,7 +35,6 @@ lettre = { workspace = true }
 rusqlite = { workspace = true }
 reqwest = { workspace = true }
 time = { workspace = true }
-ed25519-dalek = { workspace = true }
 humantime = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }

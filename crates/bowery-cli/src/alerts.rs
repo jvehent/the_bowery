@@ -11,13 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use bowery_proto::{Alert, Body, Subscribe, WhisperPayload};
 use bowery_whisper::known_neighbors::KnownNeighbors;
 use bowery_whisper::tls::PinnedCertVerifier;
 use bowery_whisper::transport::BoweryEndpoint;
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
-use ed25519_dalek::VerifyingKey;
 use tokio::time::sleep;
 
 /// Drain the inbox once and return `(alerts, new_cursor)`. Library
@@ -176,16 +175,7 @@ fn parse_fingerprint(s: &str) -> Result<Fingerprint> {
 }
 
 fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    let bytes = BASE64
-        .decode(b64.as_bytes())
-        .map_err(|e| anyhow!("base64 decode: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("verifying key is {} bytes; expected 32", bytes.len()))?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| anyhow!("invalid Ed25519 pubkey: {e}"))
+    VerifyingKey::from_base64(b64.trim()).map_err(|e| anyhow!("invalid ML-DSA-65 pubkey: {e}"))
 }
 
 fn print_human(alert: &Alert) {

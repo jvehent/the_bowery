@@ -1,6 +1,6 @@
 [package]
 name = "bowery-whisper"
-description = "The Bowery whispering protocol — envelope crypto, replay protection, and (later) QUIC RPC."
+description = "The Bowery whispering protocol — post-quantum ML-DSA-65 envelopes, ML-KEM-768 QUIC mTLS, and replay protection."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,12 +15,10 @@ bowery-crypto = { workspace = true }
 bowery-proto = { workspace = true }
 
 base64 = { workspace = true }
-ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 prost = { workspace = true }
 quinn = { workspace = true }
 rand = { workspace = true }
-rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
@@ -31,6 +29,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 x509-parser = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

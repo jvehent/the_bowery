@@ -79,7 +79,7 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
-    /// Path to the agent's Ed25519 identity key file (mode 0600).
+    /// Path to the agent's ML-DSA-65 identity key file (mode 0600).
     pub path: PathBuf,
 }
 
@@ -736,7 +736,7 @@ fn default_llm_request_deadline() -> Duration {
 // ---------------------------------------------------------------------------
 
 /// Trusted operator public keys. Each entry is a base64-encoded
-/// 32-byte Ed25519 verifying key (the same format `bowery key
+/// 1,952-byte ML-DSA-65 verifying key (the same format `bowery key
 /// fingerprint` prints alongside the fingerprint). The agent will
 /// accept signed `Subscribe` envelopes from any of these keys; all
 /// other senders are rejected, even if the connection's TLS cert
@@ -1040,7 +1040,7 @@ pub struct YaraConfig {
     /// silently evicting detection content an operator is relying on.
     #[serde(default = "default_yara_max_rules")]
     pub max_rules: usize,
-    /// Per-rule byte cap. Must stay well under the 64 KiB transport frame
+    /// Per-rule byte cap. Must stay well under the 128 KiB transport frame
     /// cap, since the rule travels inside a signed operator command.
     #[serde(default = "default_yara_max_rule_bytes")]
     pub max_rule_bytes: usize,
@@ -1087,7 +1087,7 @@ fn default_yara_max_rules() -> usize {
     256
 }
 
-/// 48 KiB — comfortably inside the 64 KiB frame cap once the envelope
+/// 48 KiB — comfortably inside the 128 KiB frame cap once the envelope
 /// signature, operator authorization, and proto framing are accounted for.
 fn default_yara_max_rule_bytes() -> usize {
     48 * 1024
@@ -1199,7 +1199,7 @@ pub struct ResponseConfig {
     #[serde(default)]
     pub mode: ResponseMode,
     /// Phase-7 slice 4: signed audit-envelope log. When set, every
-    /// `execute(&action)` call produces an Ed25519-signed
+    /// `execute(&action)` call produces an ML-DSA-65-signed
     /// [`AuditEnvelope`](bowery_response::AuditEnvelope) appended to
     /// this newline-delimited JSON file. When unset, the agent uses
     /// the [`NoopSink`](bowery_response::NoopSink) and emits no
@@ -1563,7 +1563,7 @@ impl Config {
 /// When `enabled = true`, the agent binds **no** `chitchat` UDP gossip socket
 /// (`9901`) and **no** inbound QUIC server (`9902`). Instead, it opens a
 /// client-only QUIC connection to `dropbox_addr` (`UDP/443`) using an
-/// operator-signed `EdgeIngress` grant and streams X25519-sealed,
+/// operator-signed `EdgeIngress` grant and streams ML-KEM-768-sealed,
 /// forward-ratcheted batches of alerts, whisper candidates, and high-signal
 /// `bowery-eventlog` events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1583,7 +1583,7 @@ pub struct EdgeConfig {
     /// 64-hex fingerprint of the target trusted bridge.
     #[serde(default)]
     pub bridge_fp: Option<String>,
-    /// Base64 static X25519 [`bowery_crypto::SealPublicKey`] of the bridge.
+    /// Base64 static ML-KEM-768 [`bowery_crypto::SealPublicKey`] of the bridge.
     #[serde(default)]
     pub bridge_seal_pubkey_b64: Option<String>,
     /// TLS SNI sent on outbound `UDP/443` QUIC connections.
@@ -1656,7 +1656,7 @@ fn default_edge_stream_kinds() -> Vec<String> {
 /// Trusted mesh bridge puller (`[bridge]`).
 ///
 /// Dials `dropbox_addr` outbound from inside the protected network, drains
-/// X25519-sealed `EdgeBatch`es, verifies operator `EdgeIngress` grants plus
+/// ML-KEM-768-sealed `EdgeBatch`es, verifies operator `EdgeIngress` grants plus
 /// per-host hash/ratchet chains, mirrors high-signal events into
 /// `edge_logs_dir/<edge_fp>.db`, and executes proxy `whisper_qa` rounds against
 /// the trusted mesh on the edge host's behalf.
@@ -1681,7 +1681,7 @@ pub struct BridgeConfig {
     pub drain_batch_size: u32,
     #[serde(default = "default_bridge_per_edge_inbox_capacity")]
     pub per_edge_inbox_capacity: usize,
-    /// Optional explicit Ed25519 verifying keys for edge hosts (in addition to
+    /// Optional explicit ML-DSA-65 verifying keys for edge hosts (in addition to
     /// operator-signed `EdgeIngress` grants verified end-to-end).
     #[serde(default)]
     pub edge_pubkeys_b64: Vec<String>,
@@ -2055,5 +2055,13 @@ template = "aws-credentials"
             Config::load(&link).is_err(),
             "Config::load must refuse symlinked config files"
         );
+    }
+
+    #[test]
+    fn example_agent_toml_parses_cleanly() {
+        let raw = include_str!("../../../deploy/agent.toml.example");
+        let parsed: Config =
+            toml::from_str(raw).expect("deploy/agent.toml.example must match Config schema");
+        assert_eq!(parsed.response.mode, ResponseMode::Off);
     }
 }

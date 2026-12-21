@@ -1,7 +1,7 @@
 //! Forward-secure hash chain and symmetric key ratchet for edge streams.
 //!
 //! An untrusted edge host generates a fresh 16-byte `boot_id` and 32-byte
-//! `K_0` at startup. On `seq = 0`, `K_0` is carried inside the X25519
+//! `K_0` at startup. On `seq = 0`, `K_0` is carried inside the ML-KEM-768
 //! [`crate::seal::SealedBox`] addressed exclusively to the bridge, and is
 //! immediately overwritten in memory with
 //! `K_1 = SHA-256("bowery/edge-ratchet-step/v1" || K_0)` and zeroized.

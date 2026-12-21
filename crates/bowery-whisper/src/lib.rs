@@ -1,11 +1,10 @@
 //! The Bowery whispering protocol.
 //!
-//! Phase 1a scope: envelope sealing/opening with Ed25519 signatures, a
-//! per-sender sliding-window replay guard, and a `FingerprintResolver`
-//! abstraction for callers to plug in their pinned-neighbor store.
-//!
-//! Phase 1b adds the QUIC transport. Phase 5 wraps payloads in
-//! ChaCha20-Poly1305 ciphertext keyed by an X25519 ECDH session key.
+//! All envelopes are signed with post-quantum NIST FIPS 204 **ML-DSA-65**
+//! identities, guarded by a per-sender sliding-window replay filter, and
+//! transported over QUIC / TLS 1.3 authenticated with pinned ML-DSA-65 raw
+//! public-key X.509 certificates, NIST FIPS 203 **ML-KEM-768** key exchange,
+//! and 256-bit AEAD cipher suites (`AES-256-GCM` / `ChaCha20-Poly1305`).
 
 pub mod corroborate;
 mod envelope;

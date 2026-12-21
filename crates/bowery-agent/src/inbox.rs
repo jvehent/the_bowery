@@ -1136,7 +1136,7 @@ mod tests {
                 sig: Vec::new(),
             };
             let input = s.to_signing_input().expect("signable");
-            s.sig = op.sign(&input).to_bytes().to_vec();
+            s.sig = op.sign(&input).to_vec();
             let resolve = move |fp: &bowery_crypto::Fingerprint| {
                 (*fp == op.fingerprint()).then(|| op.verifying_key())
             };

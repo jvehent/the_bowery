@@ -45,9 +45,8 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bowery_analysis::silence::{AlertSubject, Silence, SilenceDecision, SilenceSet, SilenceSpec};
-use bowery_crypto::Fingerprint;
+use bowery_crypto::{Fingerprint, Signature, VerifyingKey};
 use bowery_proto::AlertSilence;
-use ed25519_dalek::{Signature, VerifyingKey};
 use tracing::{info, warn};
 
 /// Why a silence was refused.
@@ -234,15 +233,11 @@ impl SilenceStore {
             .map_err(|_| SilenceRejected::Malformed)?;
         let vk = trusted_operators(&Fingerprint::from_bytes(operator_fp))
             .ok_or(SilenceRejected::UntrustedOperator)?;
-        let sig: [u8; 64] = silence
-            .sig
-            .as_slice()
-            .try_into()
-            .map_err(|_| SilenceRejected::BadSignature)?;
+        let sig = Signature::from_slice(&silence.sig).map_err(|_| SilenceRejected::BadSignature)?;
         let input = silence
             .to_signing_input()
             .ok_or(SilenceRejected::Malformed)?;
-        bowery_crypto::Identity::verify(&vk, &input, &Signature::from_bytes(&sig))
+        bowery_crypto::Identity::verify(&vk, &input, &sig)
             .map_err(|_| SilenceRejected::BadSignature)?;
         Ok(())
     }
@@ -491,7 +486,7 @@ mod tests {
     fn sign(operator: &Identity, mut s: AlertSilence) -> AlertSilence {
         s.operator_fp = operator.fingerprint().as_bytes().to_vec();
         let input = s.to_signing_input().expect("signable");
-        s.sig = operator.sign(&input).to_bytes().to_vec();
+        s.sig = operator.sign(&input).to_vec();
         s
     }
 

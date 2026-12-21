@@ -3,7 +3,7 @@
 //! Phase-7 slice 4. Every time the response engine completes an
 //! `execute(&action)` call — whether the outcome was `Executed`,
 //! `AlreadyGone`, or `Suppressed` — the agent constructs an
-//! [`AuditRecord`], signs it with the host's Ed25519 identity, and
+//! [`AuditRecord`], signs it with the host's ML-DSA-65 identity, and
 //! hands the resulting [`AuditEnvelope`] to an [`AuditSink`].
 //!
 //! The point isn't secrecy (operators reading the local sink already
@@ -27,8 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bowery_crypto::{Fingerprint, Identity};
-use ed25519_dalek::{Signature, VerifyingKey};
+use bowery_crypto::{Fingerprint, Identity, SIGNATURE_LEN, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs::{File, OpenOptions};
@@ -93,11 +92,9 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
-    /// Current schema version. Phase-8 H9 bumped this from 1 to 2 to
-    /// add the `seq` and `prev_sig_hex` chain fields. v1 envelopes
-    /// (pre-Phase-8) won't verify under this build — there are no
-    /// production deployments to migrate.
-    pub const VERSION: u32 = 2;
+    /// Current schema version. Version 3 requires post-quantum
+    /// ML-DSA-65 signatures (earlier classical versions are rejected).
+    pub const VERSION: u32 = 3;
 
     /// Build a record without chain fields populated. The sink fills
     /// in `seq` and `prev_sig_hex` at write time. Stamps
@@ -156,7 +153,7 @@ impl AuditRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEnvelope {
     pub record: AuditRecord,
-    /// Hex-encoded 64-byte Ed25519 signature over
+    /// Hex-encoded 3,309-byte ML-DSA-65 signature over
     /// `AUDIT_SIG_DOMAIN || serde_json(record)`.
     pub sig_hex: String,
 }
@@ -168,7 +165,7 @@ impl AuditEnvelope {
         let sig = identity.sign(&input);
         Ok(Self {
             record,
-            sig_hex: hex::encode(sig.to_bytes()),
+            sig_hex: hex::encode(sig.as_bytes()),
         })
     }
 
@@ -188,16 +185,16 @@ impl AuditEnvelope {
         }
         let sig_bytes = hex::decode(&self.sig_hex)
             .map_err(|e| AuditError::MalformedSignature(e.to_string()))?;
-        let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into().map_err(|_| {
-            AuditError::MalformedSignature(format!("expected 64 bytes, got {}", sig_bytes.len()))
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
+            AuditError::MalformedSignature(format!(
+                "expected {SIGNATURE_LEN} bytes, got {}",
+                sig_bytes.len()
+            ))
         })?;
-        let sig = Signature::from_bytes(&sig_arr);
         let input = self.record.signing_input()?;
-        // Strict mode (RFC 8032 §5.1.7) — reject malleable / small-order
-        // signatures. Cheap defense against any future tooling that
-        // indexes audit entries by sig bytes.
-        vk.verify_strict(&input, &sig)
-            .map_err(|_| AuditError::BadSignature)
+        // FIPS 204 ML-DSA-65 verification rejects non-canonical hint encodings
+        // and out-of-range `z` vectors, preventing signature malleability.
+        Identity::verify(vk, &input, &sig).map_err(|_| AuditError::BadSignature)
     }
 }
 

@@ -30,3 +30,5 @@ pub mod notify;
 pub mod peers;
 pub mod silence;
 pub mod virustotal;
+
+pub use bowery_whisper::tls::install_external_pq_provider;

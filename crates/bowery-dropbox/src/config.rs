@@ -6,10 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use bowery_crypto::VerifyingKey;
 use bowery_whisper::StaticResolver;
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_IDENTITY_PATH: &str = "/var/lib/bowery-dropbox/identity.key";
@@ -35,11 +33,11 @@ pub struct DropboxConfig {
     pub cluster_id: String,
     #[serde(default = "default_revocations_path")]
     pub revocations_path: PathBuf,
-    /// Operator Ed25519 public keys (base64). Trusted to sign `EdgeIngress`
+    /// Operator ML-DSA-65 public keys (base64). Trusted to sign `EdgeIngress`
     /// grants, revocations, single-target SQL delegations, and drain requests.
     #[serde(default)]
     pub operators_pubkeys_b64: Vec<String>,
-    /// Mesh bridge Ed25519 public keys (base64). Trusted to drain buffered
+    /// Mesh bridge ML-DSA-65 public keys (base64). Trusted to drain buffered
     /// edge ciphertext batches.
     #[serde(default)]
     pub bridges_pubkeys_b64: Vec<String>,
@@ -118,16 +116,7 @@ fn parse_key_list(keys: &[String], field: &str) -> Result<StaticResolver> {
 }
 
 fn decode_vk(encoded: &str, field: &str) -> Result<VerifyingKey> {
-    let bytes = BASE64
-        .decode(encoded.trim().as_bytes())
-        .map_err(|e| anyhow!("{field}: invalid base64 verifying key: {e}"))?;
-    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-        anyhow!(
-            "{field}: expected 32-byte Ed25519 pubkey, got {}",
-            bytes.len()
-        )
-    })?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| anyhow!("{field}: invalid Ed25519 key: {e}"))
+    VerifyingKey::from_base64(encoded).map_err(|e| anyhow!("{field}: {e}"))
 }
 
 fn default_identity_path() -> PathBuf {
@@ -172,4 +161,17 @@ fn default_reverse_sql_timeout() -> Duration {
 
 fn default_reverse_sql_max_chunks() -> usize {
     DEFAULT_REVERSE_SQL_MAX_CHUNKS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_dropbox_toml_parses_cleanly() {
+        let raw = include_str!("../../../deploy/dropbox.toml.example");
+        let cfg: DropboxConfig =
+            toml::from_str(raw).expect("deploy/dropbox.toml.example must match DropboxConfig");
+        assert_eq!(cfg.bind_addr.port(), 443);
+    }
 }

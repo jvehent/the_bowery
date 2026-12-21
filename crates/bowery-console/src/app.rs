@@ -1338,7 +1338,7 @@ async fn push_silence(
     let input = silence
         .to_signing_input()
         .ok_or_else(|| anyhow::anyhow!("could not build the signing input"))?;
-    silence.sig = identity.sign(&input).to_bytes().to_vec();
+    silence.sig = identity.sign(&input).to_vec();
     let id = silence.id.clone();
 
     bowery_cli::exec::silence_push(

@@ -8,9 +8,8 @@
 //! [`bowery-agent`'s `respond_to_operator_command`] and uses the
 //! same canonical input.
 
-use bowery_crypto::{Fingerprint, Identity};
+use bowery_crypto::{Fingerprint, Identity, SIGNATURE_LEN, Signature, VerifyingKey};
 use bowery_proto::{OperatorAuthorization, OperatorCommand, OperatorCommandBody};
-use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
@@ -26,7 +25,7 @@ use sha2::{Digest, Sha256};
 ///   authorisation issued for some other query,
 /// - is timestamped with the current wall-clock to anchor the
 ///   skew check on the receiver,
-/// - is signed by `identity`'s Ed25519 key.
+/// - is signed by `identity`'s ML-DSA-65 key.
 ///
 /// Encode with `prost::Message::encode_to_vec` and assign to
 /// `OperatorCommand.forwarded_from_operator`.
@@ -45,14 +44,14 @@ pub fn sign_operator_authorization(
         request_id,
         &command_digest,
     );
-    let signature: Signature = identity.signing_key().sign(&signing_input);
+    let signature: Signature = identity.sign(&signing_input);
 
     OperatorAuthorization {
         operator_fp: operator_fp.as_bytes().to_vec(),
         ts_unix_ms,
         request_id: request_id.to_string(),
         command_digest: command_digest.to_vec(),
-        signature: signature.to_bytes().to_vec(),
+        signature: signature.to_vec(),
     }
 }
 
@@ -75,7 +74,7 @@ pub fn verify_operator_authorization(
     if auth.command_digest.len() != 32 {
         return Err("bad command_digest length");
     }
-    if auth.signature.len() != 64 {
+    if auth.signature.len() != SIGNATURE_LEN {
         return Err("bad signature length");
     }
     let mut fp_arr = [0u8; 32];
@@ -88,11 +87,8 @@ pub fn verify_operator_authorization(
         &auth.request_id,
         &digest_arr,
     );
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&auth.signature);
-    let sig = Signature::from_bytes(&sig_arr);
-    operator_vk
-        .verify_strict(&signing_input, &sig)
+    let sig = Signature::from_slice(&auth.signature).map_err(|_| "bad signature length")?;
+    Identity::verify(operator_vk, &signing_input, &sig)
         .map_err(|_| "signature verification failed")?;
     Ok(Fingerprint::from_bytes(fp_arr))
 }

@@ -16,8 +16,8 @@ about itself. The operator CLI is a client that talks to agents
 directly. If your laptop is off, the fleet keeps working; you simply
 aren't asking it anything.
 
-**An agent is an identity.** On first start each agent generates an
-Ed25519 keypair. Its **fingerprint** — `SHA-256` of the public key — is
+**An agent is an identity.** On first start each agent generates a
+post-quantum ML-DSA-65 keypair. Its **fingerprint** — `SHA-256` of the public key — is
 its permanent name. Everything is signed with it and pinned to it, so
 "which host said this" is a cryptographic fact rather than a hostname
 you hope is right.

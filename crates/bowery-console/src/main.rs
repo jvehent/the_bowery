@@ -51,7 +51,7 @@ struct Args {
     #[arg(long)]
     agent_fp: String,
 
-    /// Base64 verifying key of the relay agent.
+    /// Base64-encoded ML-DSA-65 verifying key of the relay agent.
     #[arg(long)]
     agent_pubkey_b64: String,
 
@@ -82,6 +82,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    bowery_cli::install_external_pq_provider();
     let args = Args::parse();
     let operator_key = expand_tilde(&args.operator_key);
     let agent_addr = args
@@ -202,6 +203,7 @@ async fn build_chat_backend(
     n_ctx: u32,
 ) -> std::sync::Arc<dyn bowery_llm::Chat> {
     use bowery_llm::{LlamaCppChat, LlamaCppChatConfig, MockChat};
+    use std::io::Write as _;
 
     eprintln!("Chat backend: llm-llama-cpp feature is ON (Gemma 4 ready).");
     let Some(mut path) = model_path else {
@@ -243,7 +245,6 @@ async fn build_chat_backend(
          `Illegal instruction (core dumped)`, the binary was built \
          for a different CPU — rebuild with `./scripts/build-console`."
     );
-    use std::io::Write as _;
     std::io::stderr().flush().ok();
 
     match LlamaCppChat::new(cfg).await {

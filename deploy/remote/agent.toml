@@ -15,7 +15,7 @@
 # seeds / advertise_addr fields in [mesh] and [whisper] below.
 
 [identity]
-# Ed25519 identity key. Generated on first start if absent (mode 0600).
+# ML-DSA-65 identity key. Generated on first start if absent (mode 0600).
 path = "/var/lib/bowery/identity.key"
 
 [known_neighbors]

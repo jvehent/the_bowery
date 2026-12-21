@@ -39,9 +39,8 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bowery_crypto::Fingerprint;
+use bowery_crypto::{Fingerprint, Signature, VerifyingKey};
 use bowery_proto::{GrantRole, MembershipGrant, Revocation};
-use ed25519_dalek::{Signature, VerifyingKey};
 use thiserror::Error;
 
 use crate::known_neighbors::{Error as KnError, Result as KnResult};
@@ -137,11 +136,7 @@ pub fn verify_grant_for_role(
     let operator_fp = Fingerprint::from_bytes(operator_fp_bytes);
     let vk = trusted_operators(&operator_fp).ok_or(GrantError::UntrustedOperator)?;
 
-    let sig_bytes: [u8; 64] = grant
-        .sig
-        .as_slice()
-        .try_into()
-        .map_err(|_| GrantError::BadSignature)?;
+    let sig = Signature::from_slice(&grant.sig).map_err(|_| GrantError::BadSignature)?;
     // Verify signature over the grant's declared role BEFORE comparing against
     // `expected_role`, so rewriting `role = 0` on a v2 grant reports
     // `BadSignature` rather than masking tamper behind `RoleMismatch`.
@@ -149,7 +144,7 @@ pub fn verify_grant_for_role(
     let signing_input = grant
         .to_signing_input()
         .ok_or(GrantError::MalformedFingerprint)?;
-    bowery_crypto::Identity::verify(&vk, &signing_input, &Signature::from_bytes(&sig_bytes))
+    bowery_crypto::Identity::verify(&vk, &signing_input, &sig)
         .map_err(|_| GrantError::BadSignature)?;
     if actual_role != expected_role {
         return Err(GrantError::RoleMismatch);
@@ -188,15 +183,11 @@ pub fn verify_revocation(
 
     let operator_fp = Fingerprint::from_bytes(operator_fp_bytes);
     let vk = trusted_operators(&operator_fp).ok_or(GrantError::UntrustedOperator)?;
-    let sig_bytes: [u8; 64] = revocation
-        .sig
-        .as_slice()
-        .try_into()
-        .map_err(|_| GrantError::BadSignature)?;
+    let sig = Signature::from_slice(&revocation.sig).map_err(|_| GrantError::BadSignature)?;
     let signing_input = revocation
         .to_signing_input()
         .ok_or(GrantError::MalformedFingerprint)?;
-    bowery_crypto::Identity::verify(&vk, &signing_input, &Signature::from_bytes(&sig_bytes))
+    bowery_crypto::Identity::verify(&vk, &signing_input, &sig)
         .map_err(|_| GrantError::BadSignature)?;
     Ok(Fingerprint::from_bytes(agent_fp))
 }
@@ -456,7 +447,7 @@ mod tests {
             issued_unix_ms: issued,
             expires_unix_ms,
             operator_fp: op_fp.as_bytes().to_vec(),
-            sig: sig.to_bytes().to_vec(),
+            sig: sig.to_vec(),
             role: role as i32,
         }
     }
@@ -464,7 +455,7 @@ mod tests {
     fn resolver(operator: &Identity) -> impl Fn(&Fingerprint) -> Option<VerifyingKey> + use<> {
         let fp = operator.fingerprint();
         let vk = operator.verifying_key();
-        move |q: &Fingerprint| (*q == fp).then_some(vk)
+        move |q: &Fingerprint| (*q == fp).then(|| vk.clone())
     }
 
     #[test]
@@ -613,7 +604,7 @@ mod tests {
             issued_unix_ms: issued,
             reason,
             operator_fp: op_fp.as_bytes().to_vec(),
-            sig: sig.to_bytes().to_vec(),
+            sig: sig.to_vec(),
         }
     }
 

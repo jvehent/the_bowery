@@ -94,7 +94,7 @@ upgrade the binary; it won't clobber an existing config.
 
 ## Step 4 — read the node's identity (Pi)
 
-The agent generates its Ed25519 identity on first start and logs the
+The agent generates its ML-DSA-65 identity on first start and logs the
 fingerprint:
 ```bash
 journalctl -u bowery-agent | grep fingerprint

@@ -1,6 +1,6 @@
 [package]
 name = "bowery-crypto"
-description = "Identity keys, signing, and fingerprints for The Bowery agents and operators."
+description = "Post-quantum identity keys (ML-DSA-65), payload sealing (ML-KEM-768), and forward-secure ratchets for The Bowery."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,8 @@ readme.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-curve25519-dalek = { workspace = true }
-ed25519-dalek = { workspace = true }
+fips203 = { workspace = true }
+fips204 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }

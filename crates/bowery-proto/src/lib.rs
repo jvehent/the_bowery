@@ -25,7 +25,7 @@ use prost::Oneof;
 /// - `ts_unix_ms`: send timestamp, ms since Unix epoch (for skew gating).
 /// - `payload`: a `WhisperPayload`, encoded with prost. Phase 1a transmits
 ///   plaintext; Phase 5 wraps this in ChaCha20-Poly1305 ciphertext.
-/// - `signature`: Ed25519 signature over a canonical concatenation of the
+/// - `signature`: ML-DSA-65 signature over a canonical concatenation of the
 ///   four fields above (see [`crate::CANONICAL_SIG_DOMAIN`]).
 #[derive(Clone, PartialEq, Eq, ProstMessage)]
 pub struct WhisperEnvelope {
@@ -1018,7 +1018,7 @@ pub struct OperatorAuthorization {
     /// query.
     #[prost(bytes = "vec", tag = "4")]
     pub command_digest: Vec<u8>,
-    /// Ed25519 signature over `OPERATOR_AUTHORIZATION_DOMAIN ||
+    /// ML-DSA-65 signature over `OPERATOR_AUTHORIZATION_DOMAIN ||
     /// operator_fp || ts_be || request_id_len_be || request_id ||
     /// command_digest`.
     #[prost(bytes = "vec", tag = "5")]
@@ -1030,7 +1030,7 @@ pub struct OperatorAuthorization {
 pub const OPERATOR_AUTHORIZATION_DOMAIN: &[u8] = b"bowery/operator-authorization/v1";
 
 impl OperatorAuthorization {
-    /// Build the canonical bytes that the operator's Ed25519 key
+    /// Build the canonical bytes that the operator's ML-DSA-65 key
     /// signs over.
     pub fn signing_input(
         operator_fp: &[u8; 32],
@@ -1089,7 +1089,7 @@ pub struct SqlQuery {
 /// command (see [`OperatorAuthorization`]): a relaying agent can drop a
 /// rule but cannot forge or alter one.
 ///
-/// Size: the whole envelope must fit the transport frame cap (64 KiB),
+/// Size: the whole envelope must fit the transport frame cap (128 KiB),
 /// so `rules` is bounded well below that — the agent rejects an
 /// oversized push with a `rule_too_large` error rather than letting the
 /// stream tear down.
@@ -1593,7 +1593,7 @@ pub struct DropboxItem {
     pub edge_seq: u64,
     #[prost(bytes = "vec", tag = "6")]
     pub sealed_box: Vec<u8>,
-    /// Raw 32-byte Ed25519 verifying key from the edge sender's TLS leaf cert.
+    /// Raw 1,952-byte ML-DSA-65 verifying key from the edge sender's TLS leaf cert.
     #[prost(bytes = "vec", tag = "7")]
     pub sender_pubkey: Vec<u8>,
     /// Prost-encoded [`MembershipGrant`] (`GrantRole::EdgeIngress`) from the
@@ -1681,7 +1681,7 @@ pub struct LogReport {
     /// consistent gossip will do.
     #[prost(uint64, tag = "3")]
     pub reported_unix_ms: u64,
-    /// Ed25519 signature over [`LogReport::signing_input`].
+    /// ML-DSA-65 signature over [`LogReport::signing_input`].
     #[prost(bytes = "vec", tag = "4")]
     pub signature: Vec<u8>,
 }
@@ -1752,7 +1752,7 @@ pub struct MembershipGrant {
     /// which configured operator key to verify against.
     #[prost(bytes = "vec", tag = "5")]
     pub operator_fp: Vec<u8>,
-    /// Ed25519 signature over [`MembershipGrant::signing_input`] (or
+    /// ML-DSA-65 signature over [`MembershipGrant::signing_input`] (or
     /// [`MembershipGrant::signing_input_with_role`] for non-zero `role`).
     #[prost(bytes = "vec", tag = "6")]
     pub sig: Vec<u8>,

@@ -7,12 +7,12 @@ bind_addr        = "0.0.0.0:443"
 cluster_id       = "bowery"
 revocations_path = "/var/lib/bowery-dropbox/revocations.b64"
 
-# Operator Ed25519 verifying keys (base64). Authorises EdgeIngress grants,
+# Operator ML-DSA-65 verifying keys (base64). Authorises EdgeIngress grants,
 # RevokePush, and explicit single-target reverse SQL queries.
 operators_pubkeys_b64 = []
 
-# Trusted mesh bridge Ed25519 verifying keys (base64). Permitted to dial in
-# from the protected network and drain X25519-sealed edge batches.
+# Trusted mesh bridge ML-DSA-65 verifying keys (base64). Permitted to dial in
+# from the protected network and drain ML-KEM-768-sealed edge batches.
 bridges_pubkeys_b64 = []
 
 # Per-sender ring isolation caps (flooding one edge node never evicts another).

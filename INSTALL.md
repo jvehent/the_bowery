@@ -467,10 +467,10 @@ temperature = 0.2
 
 # Phase 6a — operator I/O
 [operators]
-# Base64 of each authorised operator's 32-byte verifying key. Get the
-# value from `bowery key generate --out …` or `bowery key info`.
+# Base64 of each authorised operator's 1,952-byte ML-DSA-65 verifying key.
+# Get the value from `bowery key generate --out …` or `bowery key info`.
 pubkeys_b64 = [
-    "8KChxFSe2t0i91xtXDj7swk0QYL1cOCXGea3cx5kaqQ=",
+    "<base64-encoded-ml-dsa-65-operator-pubkey>",
 ]
 
 [inbox]
@@ -622,7 +622,7 @@ Notes:
 
 ### Identity key
 
-The agent generates an Ed25519 identity key on first start at the path
+The agent generates a post-quantum ML-DSA-65 identity key on first start at the path
 set by `[identity]`. The key is the agent's mesh identity; SHA-256 of its
 public key is the **fingerprint** used everywhere in the protocol.
 
@@ -671,7 +671,7 @@ bowery key generate --out ~/.bowery/operator.key
 # Output:
 #   wrote identity to /home/julien/.bowery/operator.key
 #   fingerprint: 4290a9c2efbe37aed0aa4dafe1d8535987d01c638156ef3c97f1bcde8f8e36c7
-#   pubkey_b64:  8KChxFSe2t0i91xtXDj7swk0QYL1cOCXGea3cx5kaqQ=
+#   pubkey_b64:  <base64-encoded 1,952-byte ML-DSA-65 verifying key>
 ```
 
 Add the printed `pubkey_b64` to every agent's `[operators] pubkeys_b64`

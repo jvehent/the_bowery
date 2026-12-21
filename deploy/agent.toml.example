@@ -1,19 +1,22 @@
 # The Bowery agent configuration. Install at /etc/bowery/agent.toml (mode 0600, root:root).
 
 [identity]
-# Path to the agent's Ed25519 identity key. Generated automatically on first
+# Path to the agent's ML-DSA-65 identity key. Generated automatically on first
 # start if absent. Must be mode 0600.
 path = "/var/lib/bowery/identity.key"
 
 [known_neighbors]
-# Persistent TOFU pinning store. New peers are auto-pinned during the
-# bootstrap window after first start; outside of it, only operator-signed
-# add-neighbor messages can extend the pin set.
+# Persistent neighbor pinning store. For production fleets, set
+# `enrollment = "grant"` and point `grant_path` at an offline-minted
+# operator ML-DSA-65 `MembershipGrant` (`bowery trust grant`).
 path = "/var/lib/bowery/known_neighbors.json"
-# Phase-8 hardened default: 2 hours. Lengthen temporarily for staged
+# enrollment = "grant"
+# grant_path = "/var/lib/bowery/grant.b64"
+# revocations_path = "/var/lib/bowery/revocations.b64"
+# Phase-8 hardened TOFU default: 2 hours. Lengthen temporarily for staged
 # fleet rollouts; do NOT set back to multi-day defaults in production.
-# Anyone who can reach the chitchat UDP port during this window can
-# get permanently pinned.
+# Anyone who can reach the chitchat UDP port during this window under
+# `enrollment = "tofu"` can get permanently pinned.
 bootstrap_window = "2h"
 # Hard cap on the pin set. Defends against a chitchat-mesh flood that
 # race-publishes synthetic identities during the bootstrap window.
@@ -41,6 +44,19 @@ interval = "30s"
 # SQLite-backed baseline of observed binaries and process lineage. Use the
 # literal `:memory:` to keep the baseline in RAM (test/ephemeral agents).
 path = "/var/lib/bowery/baseline.db"
+
+[eventlog]
+# Append-only bounded SQLite history exposed as `bowery_events` over SQL.
+enabled   = true
+path      = "/var/lib/bowery/events.db"
+retention = "7d"
+max_rows  = 500000
+
+[operators]
+# Base64-encoded 1,952-byte ML-DSA-65 verifying keys authorised to drain
+# alerts, run SQL/YARA queries, push silences, and sign grants/revocations.
+# Print yours with: `bowery key info ~/.bowery/operator.key`
+pubkeys_b64 = []
 
 [role]
 # How often to recompute and publish this node's role vector via the mesh
@@ -107,10 +123,12 @@ request_deadline = "10s"
 # max_timeout = "30s"
 
 [response]
-# Phase-7 response engine. Default-deny: with `engine = "noop"` and
-# empty `policy_path`, the agent observes and alerts but takes no
-# enforcement action. Switch to `process-kill` or `bpf-lsm` only after
-# validating the LLM verdict quality on this fleet.
+# Phase-7 response engine. Default-deny: with `mode = "off"` and
+# `engine = "noop"`, the agent observes and alerts but takes no
+# enforcement action. Use `mode = "dry-run"` to audit `would_execute`
+# outcomes before switching to `mode = "enforce"` with `process-kill` or
+# `bpf-lsm`.
+mode   = "off"
 engine = "noop"
 # Path to a TOML file listing `allowed_actions = [...]`. Missing file
 # means deny-all (the safe default). Existing entries that don't match
@@ -118,7 +136,7 @@ engine = "noop"
 # policy_path = "/etc/bowery/response-policy.toml"
 
 # Phase-8 H9: signed audit log. Every action attempt produces an
-# Ed25519-signed envelope with a hash-chain (per-host monotonic seq +
+# ML-DSA-65-signed envelope with a hash-chain (per-host monotonic seq +
 # prev_sig). Operators verify with `bowery audit verify`. Off by
 # default; set to enable.
 # audit_log_path = "/var/log/bowery/audit.jsonl"
@@ -166,14 +184,14 @@ engine = "noop"
 # # Untrusted public-cloud edge / honeypot diode mode. Disables chitchat gossip
 # # (9901/udp) and inbound QUIC accept (9902/udp), dialing `dropbox_addr`
 # # outbound over QUIC UDP/443 (`h3` ALPN) with an operator-signed EdgeIngress
-# # grant and X25519 end-to-end payload encryption to `bridge_seal_pubkey_b64`.
+# # grant and ML-KEM-768 end-to-end payload encryption to `bridge_seal_pubkey_b64`.
 # enabled                = true
 # dropbox_addr           = "203.0.113.10:443"
 # dropbox_fp             = "<64-hex-dropbox-fingerprint>"
-# dropbox_pubkey_b64     = "<base64-dropbox-ed25519-pubkey>"
+# dropbox_pubkey_b64     = "<base64-dropbox-ml-dsa-65-pubkey>"
 # grant_path             = "/etc/bowery/edge-grant.b64"
 # bridge_fp              = "<64-hex-bridge-fingerprint>"
-# bridge_seal_pubkey_b64 = "<base64-bridge-x25519-seal-pubkey>"
+# bridge_seal_pubkey_b64 = "<base64-bridge-ml-kem-768-seal-pubkey>"
 # sni                    = "telemetry.example.com"
 # flush_interval         = "250ms"
 # allow_reverse_sql      = false
@@ -186,7 +204,7 @@ engine = "noop"
 # enabled            = true
 # dropbox_addr       = "203.0.113.10:443"
 # dropbox_fp         = "<64-hex-dropbox-fingerprint>"
-# dropbox_pubkey_b64 = "<base64-dropbox-ed25519-pubkey>"
+# dropbox_pubkey_b64 = "<base64-dropbox-ml-dsa-65-pubkey>"
 # seal_key_path      = "/var/lib/bowery/bridge-seal.key"
 # edge_logs_dir      = "/var/lib/bowery/edge-logs"
 # poll_interval      = "500ms"

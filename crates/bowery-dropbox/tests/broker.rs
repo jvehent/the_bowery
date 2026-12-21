@@ -41,7 +41,7 @@ fn mint_edge_grant_bytes(operator: &Identity, edge: &Identity, cluster: &str) ->
         issued_unix_ms: 1_700_000_000_000,
         expires_unix_ms: 0,
         operator_fp: operator.fingerprint().as_bytes().to_vec(),
-        sig: operator.sign(&input).to_bytes().to_vec(),
+        sig: operator.sign(&input).to_vec(),
         role: GrantRole::EdgeIngress as i32,
     }
     .encode_to_vec()
@@ -242,7 +242,7 @@ async fn revoke_push_immediately_disconnects_live_edge_and_blocks_reconnect() {
         issued_unix_ms: 1_700_000_200_000,
         reason: "compromised host".into(),
         operator_fp: operator.fingerprint().as_bytes().to_vec(),
-        sig: operator.sign(&rev_input).to_bytes().to_vec(),
+        sig: operator.sign(&rev_input).to_vec(),
     };
     let op_sealer = Sealer::new(operator.clone());
     let cmd = OperatorCommand {

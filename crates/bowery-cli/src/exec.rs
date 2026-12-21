@@ -24,11 +24,11 @@ use bowery_proto::{
     SqlValueKind, WhisperPayload,
 };
 
+use bowery_crypto::VerifyingKey;
 use bowery_whisper::tls::PinnedCertVerifier;
 use bowery_whisper::transport::{ALPN, ALPN_H3, BoweryEndpoint, TransportOptions};
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
 use clap::ValueEnum;
-use ed25519_dalek::VerifyingKey;
 
 /// Connection parameters for routing a single-target reverse-stream SQL query
 /// through a standalone `bowery-dropbox` DMZ broker to an opted-in edge host
@@ -39,7 +39,7 @@ pub struct ViaDropbox {
     pub addr: SocketAddr,
     /// 64-char hex fingerprint of `bowery-dropbox`'s identity key.
     pub fp_hex: String,
-    /// Base64-encoded Ed25519 verifying key of `bowery-dropbox`.
+    /// Base64-encoded ML-DSA-65 verifying key of `bowery-dropbox`.
     pub pubkey_b64: String,
 }
 
@@ -1342,16 +1342,7 @@ fn parse_fingerprint(s: &str) -> Result<Fingerprint> {
 }
 
 fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    let bytes = BASE64
-        .decode(b64.as_bytes())
-        .map_err(|e| anyhow!("base64 decode: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("verifying key is {} bytes; expected 32", bytes.len()))?;
-    VerifyingKey::from_bytes(&arr).map_err(|e| anyhow!("invalid Ed25519 pubkey: {e}"))
+    VerifyingKey::from_base64(b64.trim()).map_err(|e| anyhow!("invalid ML-DSA-65 pubkey: {e}"))
 }
 
 /// Minimal JSON string escaper — only used for the `--json` envelope

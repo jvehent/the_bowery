@@ -18,7 +18,7 @@ const WINDOW_BITS: u64 = 128;
 ///
 /// The map has no cap of its own, and does not need one: an entry is
 /// created only after [`crate::Verifier`] has verified a recipient-bound
-/// Ed25519 signature, and the QUIC handshake that carried it already
+/// ML-DSA-65 signature, and the QUIC handshake that carried it already
 /// refused any peer whose fingerprint is not pinned
 /// ([`crate::tls::PinnedCertVerifier`]). So the key space is the pinned
 /// set, which `known_neighbors.max_pinned_peers` bounds — not the set of

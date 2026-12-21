@@ -570,7 +570,7 @@ async fn a_silence_propagates_and_only_covers_what_it_names() {
         sig: Vec::new(),
     };
     let input = silence.to_signing_input().expect("signable");
-    silence.sig = operator.sign(&input).to_bytes().to_vec();
+    silence.sig = operator.sign(&input).to_vec();
 
     let a_pub = BASE64.encode(id_a.verifying_key().to_bytes());
     let b_pub = BASE64.encode(id_b.verifying_key().to_bytes());
@@ -664,7 +664,7 @@ async fn a_silence_propagates_and_only_covers_what_it_names() {
     revoked.issued_unix_ms = now + 1;
     revoked.sig = Vec::new();
     let revoked_input = revoked.to_signing_input().expect("signable");
-    revoked.sig = operator.sign(&revoked_input).to_bytes().to_vec();
+    revoked.sig = operator.sign(&revoked_input).to_vec();
 
     bowery_cli::exec::silence_push(
         &bowery_cli::silence::Target {

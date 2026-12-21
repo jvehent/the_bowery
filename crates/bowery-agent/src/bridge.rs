@@ -1,7 +1,7 @@
 //! Trusted mesh bridge puller (`[bridge]`).
 //!
 //! Dials `bowery-dropbox` **outbound** from inside the protected network,
-//! drains X25519-encrypted [`bowery_proto::DropboxItem`] frames, verifies
+//! drains ML-KEM-768-encrypted [`bowery_proto::DropboxItem`] frames, verifies
 //! operator-signed `EdgeIngress` grants and [`RevocationStore`] status
 //! end-to-end without trusting `bowery-dropbox`, validates per-host
 //! forward-ratcheted hash chains ([`EdgeChainVerifier`]), mirrors high-signal
@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use bowery_crypto::ratchet::{
     BOOT_ID_LEN, ChainAnomaly, DIGEST_LEN, EdgeChainVerifier, RATCHET_KEY_LEN, RATCHET_TAG_LEN,
 };
-use bowery_crypto::{Fingerprint, Identity, SealKey, SealedBox};
+use bowery_crypto::{Fingerprint, Identity, SealKey, SealedBox, VerifyingKey};
 use bowery_eventlog::{EventLog, RawEventRow};
 use bowery_proto::{
     Body, DropboxDrainRequest, DropboxItem, EdgeBatch, EdgeBatchContent, EdgeEvent, GrantRole,
@@ -29,7 +29,6 @@ use bowery_whisper::mesh_trust::{RevocationStore, verify_grant_for_role};
 use bowery_whisper::tls::PinnedCertVerifier;
 use bowery_whisper::transport::{BoweryConnection, BoweryEndpoint, TransportOptions};
 use bowery_whisper::{Sealer, StaticResolver, Verifier};
-use ed25519_dalek::VerifyingKey;
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
@@ -40,7 +39,7 @@ use crate::agent::AgentEvent;
 use crate::alert_builder::{AlertBuilder, PRE_FILTER_BACKEND};
 use crate::config::BridgeConfig;
 use crate::detection_stats::DetectionStats;
-use crate::edge::{edge_seal_aad, parse_ed25519_vk};
+use crate::edge::{edge_seal_aad, parse_verifying_key};
 use crate::inbox::{AlertInbox, sanitize_untrusted_text};
 use crate::whisper_qa::{ProxyWhisperDeps, corroborate_edge_candidate};
 
@@ -75,7 +74,7 @@ pub(crate) fn validate_bridge_config(
     let dropbox_pk_b64 = cfg.dropbox_pubkey_b64.as_deref().ok_or_else(|| {
         "[bridge] dropbox_pubkey_b64 is required when bridge.enabled = true".to_string()
     })?;
-    let dropbox_vk = parse_ed25519_vk(dropbox_pk_b64, "[bridge] dropbox_pubkey_b64")?;
+    let dropbox_vk = parse_verifying_key(dropbox_pk_b64, "[bridge] dropbox_pubkey_b64")?;
     if Fingerprint::from_verifying_key(&dropbox_vk) != dropbox_fp {
         return Err("[bridge] dropbox_pubkey_b64 does not match dropbox_fp".into());
     }
@@ -90,12 +89,12 @@ pub(crate) fn validate_bridge_config(
         path = %cfg.seal_key_path.display(),
         generated,
         seal_pubkey_b64 = %seal_key.public_key().to_base64(),
-        "bridge X25519 seal key ready"
+        "bridge ML-KEM-768 seal key ready"
     );
 
     let mut explicit_edges = StaticResolver::new();
     for key_b64 in &cfg.edge_pubkeys_b64 {
-        let vk = parse_ed25519_vk(key_b64, "[bridge] edge_pubkeys_b64")?;
+        let vk = parse_verifying_key(key_b64, "[bridge] edge_pubkeys_b64")?;
         explicit_edges.insert(vk);
     }
 
@@ -162,7 +161,7 @@ async fn run_bridge_loop(endpoint: BoweryEndpoint, deps: BridgePullerDeps) {
     let bridge_fp = identity.fingerprint();
     let sealer = Sealer::new(identity);
     let mut dropbox_pin = StaticResolver::new();
-    dropbox_pin.insert(material.dropbox_vk);
+    dropbox_pin.insert(material.dropbox_vk.clone());
     let dial_verifier = Arc::new(PinnedCertVerifier::expecting(
         dropbox_pin.clone(),
         material.dropbox_fp,
@@ -331,7 +330,7 @@ async fn ingest_dropbox_item(
     });
 
     let Ok(inner_env) = state.verifier.open(&inner_bytes) else {
-        warn!(edge = %sender_fp, "inner edge envelope failed Ed25519 or replay check");
+        warn!(edge = %sender_fp, "inner edge envelope failed ML-DSA-65 or replay check");
         return;
     };
     if inner_env.sender != sender_fp {
@@ -424,8 +423,7 @@ fn authenticate_edge_sender(
     if let Some(vk) = explicit_edges.resolve(sender_fp) {
         return Some(vk);
     }
-    let pk_arr: [u8; 32] = pubkey_bytes.try_into().ok()?;
-    let vk = VerifyingKey::from_bytes(&pk_arr).ok()?;
+    let vk = VerifyingKey::from_bytes(pubkey_bytes).ok()?;
     if Fingerprint::from_verifying_key(&vk) != *sender_fp {
         return None;
     }

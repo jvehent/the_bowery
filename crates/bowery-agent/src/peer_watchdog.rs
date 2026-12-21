@@ -342,10 +342,10 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use bowery_crypto::Identity;
 
     fn peer(seed: u8) -> PeerInfo {
-        let key = SigningKey::from_bytes(&[seed; 32]);
+        let key = Identity::from_seed([seed; 32]);
         let verifying_key = key.verifying_key();
         PeerInfo {
             platform: bowery_proto::platform_key(),

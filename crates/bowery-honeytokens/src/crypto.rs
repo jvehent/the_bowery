@@ -5,7 +5,7 @@
 //!
 //! No monitored host needs to hold the fleet-wide [`OrgMasterSeed`]. Instead,
 //! an offline operator key or honeychecker derives a host-scoped [`HostSeed`]
-//! bound to the agent's Ed25519 [`Fingerprint`]:
+//! bound to the agent's ML-DSA-65 [`Fingerprint`]:
 //!
 //! ```text
 //! host_seed = HMAC-SHA256(org_master_seed, "bowery/ht-host/v1\0" || host_fp)
@@ -231,7 +231,7 @@ impl HostSeed {
 }
 
 /// Derive a host-scoped [`HostSeed`] from an [`OrgMasterSeed`] and the host's
-/// Ed25519 [`Fingerprint`].
+/// ML-DSA-65 [`Fingerprint`].
 #[must_use]
 pub fn derive_host_seed(master: &OrgMasterSeed, host_fp: &Fingerprint) -> HostSeed {
     let raw = hmac_sha256_parts(master.as_bytes(), &[HOST_SEED_DOMAIN, host_fp.as_bytes()]);

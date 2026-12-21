@@ -497,7 +497,7 @@ fn mint(
     let input = silence
         .to_signing_input()
         .context("building the signing input")?;
-    silence.sig = identity.sign(&input).to_bytes().to_vec();
+    silence.sig = identity.sign(&input).to_vec();
     Ok(silence)
 }
 
@@ -607,15 +607,8 @@ mod tests {
         let spec = derive_spec(&alert(), &widen());
         let s = mint(&op, "prod", &spec, 0.0, "benign", Duration::from_hours(1)).expect("mints");
         let input = s.to_signing_input().expect("signable");
-        let sig: [u8; 64] = s.sig.as_slice().try_into().expect("64 bytes");
-        assert!(
-            Identity::verify(
-                &op.verifying_key(),
-                &input,
-                &ed25519_dalek::Signature::from_bytes(&sig)
-            )
-            .is_ok()
-        );
+        let sig = bowery_crypto::Signature::from_slice(&s.sig).expect("ml-dsa-65 signature");
+        assert!(Identity::verify(&op.verifying_key(), &input, &sig).is_ok());
         assert!(s.expires_unix_ms > s.issued_unix_ms, "must expire later");
         assert_eq!(s.weight_permille, 0);
     }

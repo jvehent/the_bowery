@@ -60,8 +60,8 @@ bowery-whisper = { path = "crates/bowery-whisper", version = "0.2.0" }
 bowery-yara = { path = "crates/bowery-yara", version = "0.2.0" }
 
 # Crypto
-curve25519-dalek = "4"
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize", "pkcs8"] }
+fips203 = { version = "0.5", default-features = false, features = ["default-rng", "ml-kem-768"] }
+fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
 ring = "0.17"
 sha2 = "0.10"
 subtle = "2"
@@ -73,9 +73,8 @@ hex = "0.4"
 aho-corasick = "1"
 
 # TLS / transport
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 x509-parser = "0.18"
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 

@@ -13,7 +13,7 @@ use bowery_crypto::Fingerprint;
 use bowery_proto::DropboxItem;
 
 /// Hard ceiling on a single `SealedBox` stored by `bowery-dropbox`, leaving
-/// headroom below `MAX_FRAME_BYTES` (64 KiB) for `DropboxDrainChunk` framing.
+/// headroom below `MAX_FRAME_BYTES` (128 KiB) for `DropboxDrainChunk` framing.
 pub const MAX_SEALED_BOX_BYTES: usize = 52 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
