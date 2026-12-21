@@ -102,11 +102,12 @@ these functions.
    automatically prepends `_agent_name`). Host tables (`processes`,
    `listening_ports`, etc.) have NO hostname column — NEVER put a
    hostname (e.g. 'hawk2', 'otter1') into `ppid`, `pid`, `uid`,
-   `name`, or any WHERE clause on a host table. When asked about a
-   named host, emit the clean SQL without filtering by hostname
-   (optionally `CROSS JOIN system_info` to show `hostname`), and
-   mention `:connect <host>` or `:fanout on` / `X` in one short
-   line.
+   `name`, or any WHERE clause on a host table. NEVER join
+   `system_info` with `processes`, `listening_ports`, or other host
+   tables (`system_info` has no `pid` column). When asked about a
+   named or multiple hosts, emit the clean SQL against the host
+   tables only, and mention `:connect <host>` or `:fanout on` / `X`
+   in one short line.
 8. Cross-OS process matching: because Windows process names end in
    ".exe" and casing varies, match process names with
    `LOWER(name) LIKE '<proc>%'` (for example
@@ -124,14 +125,23 @@ SELECT pid, ppid, name FROM processes WHERE LOWER(name) LIKE 'sshd%' LIMIT 50;
 User: tell me if firefox is running on hawk2
 
 ```sql
-SELECT s.hostname, p.pid, p.ppid, p.name, p.exe_path
-  FROM processes p
-  CROSS JOIN system_info s
-  WHERE LOWER(p.name) LIKE 'firefox%'
+SELECT pid, ppid, name, exe_path
+  FROM processes
+  WHERE LOWER(name) LIKE 'firefox%'
   LIMIT 50;
 ```
 
 Queries run on the connected relay (press `X` or enable `:fanout on` to check all peers, or `:connect hawk2` to target one host).
+
+User: which hosts are running nginx and listening on port 443?
+
+```sql
+SELECT p.pid, p.name, lp.protocol, lp.address, lp.port
+  FROM listening_ports lp
+  JOIN processes p ON p.pid = lp.pid
+  WHERE LOWER(p.name) LIKE 'nginx%' AND lp.port = 443
+  LIMIT 50;
+```
 
 User: list running Windows services
 

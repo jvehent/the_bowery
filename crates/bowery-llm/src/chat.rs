@@ -106,55 +106,63 @@ impl Chat for MockChat {
 
 // ---------------------------------------------------------------------------
 // Gemma 4 prompt template renderer (standalone — usable from any
-// chat backend that wants Gemma chat formatting).
+// chat backend that wants Gemma 4 chat formatting).
 // ---------------------------------------------------------------------------
 
 /// Render a list of chat messages into a Gemma 4 prompt. Per the
-/// model card the template is:
+/// official Gemma 4 `tokenizer.chat_template` embedded in the GGUF:
 ///
 /// ```text
-/// <start_of_turn>user
-/// {content}<end_of_turn>
-/// <start_of_turn>model
-/// {content}<end_of_turn>
+/// <|turn>system
+/// {content}<turn|>
+/// <|turn>user
+/// {content}<turn|>
+/// <|turn>model
+/// {content}<turn|>
 /// ```
 ///
-/// Gemma doesn't have a separate `system` role; we fold any
-/// `System` messages into the first `User` turn the same way the
-/// reference Transformers chat template does.
+/// Leading/system messages are merged into a native `<|turn>system`
+/// block, and the prompt ends with `<|turn>model\n` to open the
+/// assistant generation turn.
 #[must_use]
 pub fn render_gemma_prompt(messages: &[ChatMessage]) -> String {
     let mut out =
         String::with_capacity(messages.iter().map(|m| m.content.len() + 32).sum::<usize>() + 32);
-    let mut pending_system: Option<String> = None;
+    let mut system_parts: Vec<&str> = Vec::new();
+    let mut rest: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
 
     for msg in messages {
-        match msg.role {
-            ChatRole::System => match pending_system.as_mut() {
-                Some(s) => {
-                    s.push('\n');
-                    s.push_str(&msg.content);
-                }
-                None => pending_system = Some(msg.content.clone()),
-            },
-            ChatRole::User => {
-                out.push_str("<start_of_turn>user\n");
-                if let Some(sys) = pending_system.take() {
-                    out.push_str(&sys);
-                    out.push_str("\n\n");
-                }
-                out.push_str(&msg.content);
-                out.push_str("<end_of_turn>\n");
+        if msg.role == ChatRole::System {
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() {
+                system_parts.push(trimmed);
             }
-            ChatRole::Assistant => {
-                out.push_str("<start_of_turn>model\n");
-                out.push_str(&msg.content);
-                out.push_str("<end_of_turn>\n");
-            }
+        } else {
+            rest.push(msg);
         }
     }
-    // Open a model turn for the model to continue from.
-    out.push_str("<start_of_turn>model\n");
+
+    if !system_parts.is_empty() {
+        out.push_str("<|turn>system\n");
+        out.push_str(&system_parts.join("\n\n"));
+        out.push_str("<turn|>\n");
+    }
+
+    for msg in rest {
+        let role = match msg.role {
+            ChatRole::User => "user",
+            ChatRole::Assistant => "model",
+            ChatRole::System => unreachable!(),
+        };
+        out.push_str("<|turn>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(msg.content.trim());
+        out.push_str("<turn|>\n");
+    }
+
+    // Open a model turn for Gemma 4 to continue from.
+    out.push_str("<|turn>model\n");
     out
 }
 
@@ -165,17 +173,19 @@ mod tests {
     #[test]
     fn render_basic_user_only() {
         let p = render_gemma_prompt(&[ChatMessage::user("hello")]);
-        assert!(p.contains("<start_of_turn>user\nhello<end_of_turn>"));
-        assert!(p.ends_with("<start_of_turn>model\n"));
+        assert!(p.contains("<|turn>user\nhello<turn|>\n"));
+        assert!(p.ends_with("<|turn>model\n"));
     }
 
     #[test]
-    fn render_system_folds_into_first_user() {
+    fn render_system_as_native_turn() {
         let p = render_gemma_prompt(&[
             ChatMessage::system("you are bowery's helper"),
             ChatMessage::user("list ssh processes"),
         ]);
-        assert!(p.contains("you are bowery's helper\n\nlist ssh processes"));
+        assert!(p.starts_with("<|turn>system\nyou are bowery's helper<turn|>\n"));
+        assert!(p.contains("<|turn>user\nlist ssh processes<turn|>\n"));
+        assert!(p.ends_with("<|turn>model\n"));
     }
 
     #[test]
@@ -185,10 +195,10 @@ mod tests {
             ChatMessage::assistant("hello"),
             ChatMessage::user("bye"),
         ]);
-        assert!(p.contains("<start_of_turn>user\nhi<end_of_turn>"));
-        assert!(p.contains("<start_of_turn>model\nhello<end_of_turn>"));
-        assert!(p.contains("<start_of_turn>user\nbye<end_of_turn>"));
-        assert!(p.ends_with("<start_of_turn>model\n"));
+        assert!(p.contains("<|turn>user\nhi<turn|>\n"));
+        assert!(p.contains("<|turn>model\nhello<turn|>\n"));
+        assert!(p.contains("<|turn>user\nbye<turn|>\n"));
+        assert!(p.ends_with("<|turn>model\n"));
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ const BACKEND_TAG: &str = "llama-cpp/gemma-4";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaCppChatConfig {
     /// Path to the Gemma 4 GGUF file (or any other GGUF that uses
-    /// the `<start_of_turn>` chat template).
+    /// the `<|turn>` chat template).
     pub model_path: PathBuf,
     /// Context window in tokens. Gemma 4 E2B supports 128K but we
     /// default to 8K which fits the schema-grounded chat prompt
@@ -63,7 +63,7 @@ impl Default for LlamaCppChatConfig {
             n_threads: 0,
             n_gpu_layers: crate::default_n_gpu_layers(),
             max_tokens: 512,
-            temperature: 0.4,
+            temperature: 0.2,
         }
     }
 }
@@ -198,13 +198,19 @@ impl Chat for LlamaCppChat {
     }
 }
 
-/// Trim Gemma's `<end_of_turn>` if the model emitted it explicitly.
-/// llama.cpp greedy sampling stops at EOG which usually catches it,
-/// but some quants emit the literal string.
+/// Strip any leading Gemma 4 `<|channel>thought...<channel|>` block and
+/// trailing `<turn|>` / legacy `<end_of_turn>` stop markers if emitted as
+/// literal text.
 fn strip_gemma_end_marker(s: &str) -> String {
-    s.trim_end_matches('\n')
+    let body = if let Some(rest) = s.trim_start().strip_prefix("<|channel>thought") {
+        rest.split_once("<channel|>").map_or(s, |(_, after)| after)
+    } else {
+        s
+    };
+    body.trim()
+        .trim_end_matches("<turn|>")
         .trim_end_matches("<end_of_turn>")
-        .trim_end_matches('\n')
+        .trim()
         .to_string()
 }
 
@@ -217,6 +223,7 @@ struct Worker {
     model: LlamaModel,
     ctx_params: LlamaContextParams,
     n_ctx: usize,
+    temperature: f32,
 }
 
 impl Worker {
@@ -254,6 +261,7 @@ impl Worker {
                 model,
                 ctx_params,
                 n_ctx: n_ctx.get() as usize,
+                temperature: config.temperature,
             },
             info,
         ))
@@ -298,7 +306,20 @@ impl Worker {
                 .map_err(|e| LlmError::Inference(format!("decode prompt: {e}")))?;
         }
 
-        let mut sampler = LlamaSampler::greedy();
+        let mut sampler = if self.temperature <= 0.0 {
+            LlamaSampler::chain_simple([
+                LlamaSampler::penalties(vocab.n_tokens(), 64, 1.1, 0.0, 0.0),
+                LlamaSampler::greedy(),
+            ])
+        } else {
+            LlamaSampler::chain_simple([
+                LlamaSampler::penalties(vocab.n_tokens(), 64, 1.1, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.95, 1),
+                LlamaSampler::temp(self.temperature),
+                LlamaSampler::dist(42),
+            ])
+        };
         let mut output_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
         let mut n_cur = prompt_len as i32;
         let max_total = (prompt_len + max_tokens).min(self.n_ctx) as i32;
@@ -351,6 +372,12 @@ mod tests {
 
     #[test]
     fn end_marker_stripped() {
+        assert_eq!(strip_gemma_end_marker("hello<turn|>"), "hello");
+        assert_eq!(strip_gemma_end_marker("hello<turn|>\n"), "hello");
+        assert_eq!(
+            strip_gemma_end_marker("<|channel>thought\nplan\n<channel|>SELECT 1;<turn|>"),
+            "SELECT 1;"
+        );
         assert_eq!(strip_gemma_end_marker("hello<end_of_turn>"), "hello");
         assert_eq!(strip_gemma_end_marker("hello<end_of_turn>\n"), "hello");
         assert_eq!(strip_gemma_end_marker("hello"), "hello");
