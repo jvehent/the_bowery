@@ -139,48 +139,87 @@ if [[ -n "$WIN_VULKAN_SDK" && -d "${WIN_VULKAN_SDK}/Include" && -f "${WIN_VULKAN
     if command -v glslc >/dev/null 2>&1; then
         GLSLC_BIN="$(command -v glslc)"
     elif [[ -f "${XWIN_LINK_DIR}/vulkan/Bin/glslc.exe" ]]; then
+        WSL_ROOT_PREFIX="$(wslpath -w /)"
+        WSL_ROOT_PREFIX="${WSL_ROOT_PREFIX%\\}"
+        mkdir -p "${XWIN_LINK_DIR}/glslc-slots"
         GLSLC_BIN="${XWIN_LINK_DIR}/glslc-xwin.sh"
         cat > "$GLSLC_BIN" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+GLSLC_EXE='${XWIN_LINK_DIR}/vulkan/Bin/glslc.exe'
+WSL_ROOT_PREFIX='${WSL_ROOT_PREFIX}'
+GLSLC_SLOTS_DIR='${XWIN_LINK_DIR}/glslc-slots'
+EOF
+        cat >> "$GLSLC_BIN" <<'EOF'
+to_win_path() {
+    local p="$1"
+    if [[ "$p" =~ ^/mnt/([A-Za-z])(/.*)?$ ]]; then
+        local drv="${BASH_REMATCH[1]^^}"
+        local rest="${BASH_REMATCH[2]:-}"
+        printf '%s:%s' "$drv" "${rest//\//\\}"
+    else
+        printf '%s%s' "$WSL_ROOT_PREFIX" "${p//\//\\}"
+    fi
+}
+
 win_args=()
 mf_path=""
 prev_mf=0
-for a in "\$@"; do
-    if [[ "\$prev_mf" -eq 1 ]]; then
-        mf_path="\$a"
+for a in "$@"; do
+    if [[ "$prev_mf" -eq 1 ]]; then
+        mf_path="$a"
         prev_mf=0
-        win_args+=("\$(wslpath -w "\$a")")
+        win_args+=("$(to_win_path "$a")")
         continue
     fi
-    case "\$a" in
+    case "$a" in
         -MF)
             prev_mf=1
-            win_args+=("\$a")
+            win_args+=("$a")
             ;;
         -I/*)
-            win_args+=("-I\$(wslpath -w "\${a#-I}")")
+            win_args+=("-I$(to_win_path "${a#-I}")")
             ;;
         /*)
-            win_args+=("\$(wslpath -w "\$a")")
+            win_args+=("$(to_win_path "$a")")
             ;;
         *)
-            win_args+=("\$a")
+            win_args+=("$a")
             ;;
     esac
 done
-"${XWIN_LINK_DIR}/vulkan/Bin/glslc.exe" "\${win_args[@]}" </dev/null
-if [[ -n "\$mf_path" && -f "\$mf_path" ]]; then
-    python3 - "\$mf_path" <<'PY'
-import re, sys
-p = sys.argv[1]
-with open(p, "r", encoding="utf-8", errors="replace") as f:
-    text = f.read()
-text = text.replace("\\\\", "/")
-text = re.sub(r"([A-Za-z]):/", lambda m: f"/mnt/{m.group(1).lower()}/", text)
-with open(p, "w", encoding="utf-8") as f:
-    f.write(text)
-PY
+
+err_file="$(mktemp)"
+trap 'rm -f "$err_file"' EXIT
+
+# Cap concurrent WSL2 -> Win32 glslc.exe calls across all make jobs so
+# vulkan-shaders-gen (up to 64 threads * -j24) cannot exhaust interop.
+slot=$(( ($$ + RANDOM) % 8 ))
+exec 9>"${GLSLC_SLOTS_DIR}/slot.${slot}"
+flock 9
+
+rc=0
+"$GLSLC_EXE" "${win_args[@]}" </dev/null 2>"$err_file" || rc=$?
+if [[ "$rc" -ne 0 && ! -s "$err_file" ]]; then
+    sleep 0.2
+    rc=0
+    "$GLSLC_EXE" "${win_args[@]}" </dev/null 2>"$err_file" || rc=$?
+fi
+
+if [[ -s "$err_file" ]]; then
+    cat "$err_file" >&2
+fi
+
+if [[ "$rc" -ne 0 ]]; then
+    exit "$rc"
+fi
+
+if [[ -n "$mf_path" && -f "$mf_path" ]]; then
+    sed -i -E \
+        -e 's#\\#/#g' \
+        -e 's#//(wsl\.localhost|wsl\$)/[^/]+/#/#g' \
+        -e 's#([A-Za-z]):/#/mnt/\L\1/#g' \
+        "$mf_path"
 fi
 EOF
         chmod +x "$GLSLC_BIN"
