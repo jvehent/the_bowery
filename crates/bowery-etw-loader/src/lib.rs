@@ -446,9 +446,23 @@ fn decode_kernel_process(
             };
             let parent_comm = enrich::pid_comm(parent_id).unwrap_or_default();
             let uid = enrich::pid_uid(proc_id).unwrap_or(0);
-            let args = exe_path
-                .as_ref()
-                .map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()]);
+            let live_matches_image = match (&exe_path, enrich::pid_exe_path(proc_id)) {
+                (Some(expected), Some(live)) => expected
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&live.to_string_lossy()),
+                _ => false,
+            };
+            let args = if live_matches_image {
+                enrich::pid_cmdline(proc_id).unwrap_or_else(|| {
+                    exe_path
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()])
+                })
+            } else {
+                exe_path
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()])
+            };
             DecodedRecord::Emit {
                 probe: PROBE_EXEC,
                 event: Event::ProcessExec(ProcessExec {

@@ -13,9 +13,21 @@ use bowery_analysis::RuleSeverity;
 use bowery_events::FileOp;
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_IDENTITY_PATH: &str = "/var/lib/bowery/identity.key";
-const DEFAULT_KNOWN_NEIGHBORS_PATH: &str = "/var/lib/bowery/known_neighbors.json";
-const DEFAULT_BASELINE_PATH: &str = "/var/lib/bowery/baseline.db";
+fn default_state_file(name: &str) -> PathBuf {
+    Path::new(bowery_platform::default_agent_state_dir()).join(name)
+}
+
+fn default_identity_path() -> PathBuf {
+    default_state_file("identity.key")
+}
+
+fn default_known_neighbors_path() -> PathBuf {
+    default_state_file("known_neighbors.json")
+}
+
+fn default_baseline_path() -> PathBuf {
+    default_state_file("baseline.db")
+}
 // Phase-8 hardening (H4): a 7-day default TOFU window meant any
 // attacker on the chitchat UDP port had a week to race-publish a
 // synthetic identity and get permanently pinned. 2 hours is short
@@ -86,7 +98,7 @@ pub struct IdentityConfig {
 impl Default for IdentityConfig {
     fn default() -> Self {
         Self {
-            path: PathBuf::from(DEFAULT_IDENTITY_PATH),
+            path: default_identity_path(),
         }
     }
 }
@@ -149,13 +161,13 @@ pub enum EnrollmentPolicy {
 }
 
 fn default_revocations_path() -> PathBuf {
-    PathBuf::from("/var/lib/bowery/revocations.b64")
+    default_state_file("revocations.b64")
 }
 
 impl Default for KnownNeighborsConfig {
     fn default() -> Self {
         Self {
-            path: PathBuf::from(DEFAULT_KNOWN_NEIGHBORS_PATH),
+            path: default_known_neighbors_path(),
             bootstrap_window: default_bootstrap_window(),
             max_pinned_peers: default_max_pinned_peers(),
             enrollment: EnrollmentPolicy::default(),
@@ -582,7 +594,7 @@ const fn default_true() -> bool {
 }
 
 fn default_eventlog_path() -> PathBuf {
-    PathBuf::from("/var/lib/bowery/events.db")
+    default_state_file("events.db")
 }
 
 const fn default_eventlog_retention() -> Duration {
@@ -605,7 +617,7 @@ const fn default_eventlog_queue() -> usize {
 impl Default for BaselineConfig {
     fn default() -> Self {
         Self {
-            path: PathBuf::from(DEFAULT_BASELINE_PATH),
+            path: default_baseline_path(),
         }
     }
 }
@@ -809,7 +821,7 @@ impl Default for AlertsConfig {
 }
 
 fn default_silences_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("/var/lib/bowery/silences.b64")
+    default_state_file("silences.b64")
 }
 
 fn default_alert_threshold() -> f32 {
@@ -1080,7 +1092,7 @@ impl Default for YaraConfig {
 }
 
 fn default_yara_path() -> PathBuf {
-    PathBuf::from("/var/lib/bowery/yara")
+    default_state_file("yara")
 }
 
 fn default_yara_max_rules() -> usize {
@@ -1309,10 +1321,12 @@ fn default_bloom_k() -> u8 {
 // Honeytokens (`[honeytokens]`)
 // ---------------------------------------------------------------------------
 
-const DEFAULT_HONEYTOKEN_SEED_PATH: &str = "/var/lib/bowery/honeytoken.seed";
-/// Neutral FHS operational path: avoids both `/var/lib/bowery` (`0700`,
-/// untraversable by non-root processes) and giveaway `"bowery"` / `"honeytoken"`
+/// Neutral operational path: avoids both the agent's private state directory
+/// (`0700` / protected NTFS DACL) and giveaway `"bowery"` / `"honeytoken"`
 /// path tokens that tip off reasoning LLM attackers.
+#[cfg(windows)]
+const DEFAULT_HONEYTOKEN_LURES_DIR: &str = r"C:\ProgramData\Runtime";
+#[cfg(not(windows))]
 const DEFAULT_HONEYTOKEN_LURES_DIR: &str = "/var/opt/runtime";
 const DEFAULT_HONEYTOKEN_FILE_MODE: u32 = 0o644;
 
@@ -1471,7 +1485,7 @@ pub struct PeerHoneytokenConfig {
 }
 
 fn default_honeytoken_seed_path() -> PathBuf {
-    PathBuf::from(DEFAULT_HONEYTOKEN_SEED_PATH)
+    default_state_file("honeytoken.seed")
 }
 
 fn default_honeytoken_lures_dir() -> PathBuf {
@@ -1693,11 +1707,11 @@ impl Default for BridgeConfig {
 }
 
 fn default_bridge_seal_key_path() -> PathBuf {
-    PathBuf::from("/var/lib/bowery/bridge-seal.key")
+    default_state_file("bridge-seal.key")
 }
 
 fn default_bridge_edge_logs_dir() -> PathBuf {
-    PathBuf::from("/var/lib/bowery/edge-logs")
+    default_state_file("edge-logs")
 }
 
 fn default_bridge_poll_interval() -> Duration {
@@ -1771,11 +1785,8 @@ mod tests {
     fn default_when_file_absent() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::load(&dir.path().join("missing.toml")).unwrap();
-        assert_eq!(cfg.identity.path, PathBuf::from(DEFAULT_IDENTITY_PATH));
-        assert_eq!(
-            cfg.known_neighbors.path,
-            PathBuf::from(DEFAULT_KNOWN_NEIGHBORS_PATH)
-        );
+        assert_eq!(cfg.identity.path, default_identity_path());
+        assert_eq!(cfg.known_neighbors.path, default_known_neighbors_path());
         assert_eq!(
             cfg.heartbeat.interval,
             Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS)
@@ -1963,8 +1974,8 @@ interval = "5s"
         assert!(!cfg.honeytokens.enabled);
         assert_eq!(
             cfg.honeytokens.lures_dir,
-            PathBuf::from("/var/opt/runtime"),
-            "default lures_dir must avoid /var/lib/bowery (0700) and giveaway path names"
+            PathBuf::from(DEFAULT_HONEYTOKEN_LURES_DIR),
+            "default lures_dir must avoid private agent dir and giveaway path names"
         );
         assert_eq!(
             cfg.honeytokens.response,
@@ -2050,6 +2061,14 @@ template = "aws-credentials"
         let raw = include_str!("../../../deploy/agent.toml.example");
         let parsed: Config =
             toml::from_str(raw).expect("deploy/agent.toml.example must match Config schema");
+        assert_eq!(parsed.response.mode, ResponseMode::Off);
+    }
+
+    #[test]
+    fn windows_example_agent_toml_parses_cleanly() {
+        let raw = include_str!("../../../deploy/windows/agent.toml.example");
+        let parsed: Config = toml::from_str(raw)
+            .expect("deploy/windows/agent.toml.example must match Config schema");
         assert_eq!(parsed.response.mode, ResponseMode::Off);
     }
 }

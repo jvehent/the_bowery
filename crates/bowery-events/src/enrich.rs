@@ -232,6 +232,98 @@ pub fn pid_cgroup(pid: u32) -> Option<String> {
     }
 }
 
+/// Split a Windows command-line string into `argv` tokens following Win32
+/// `CommandLineToArgvW` quoting and backslash-escaping rules:
+/// - `argv[0]` runs until whitespace (or closing `"` when quoted, without
+///   special backslash escaping).
+/// - Subsequent arguments treat `2n` backslashes before `"` as `n` literal
+///   backslashes + quote toggle, `2n + 1` backslashes before `"` as `n`
+///   literal backslashes + literal `"`, and backslashes not followed by `"`
+///   as literal backslashes.
+#[must_use]
+pub fn split_windows_command_line(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut args = Vec::new();
+
+    // Parse argv[0]
+    let mut first = String::new();
+    if chars.peek() == Some(&'"') {
+        let _ = chars.next();
+        for c in chars.by_ref() {
+            if c == '"' {
+                break;
+            }
+            first.push(c);
+        }
+    } else {
+        while let Some(&c) = chars.peek() {
+            if c == ' ' || c == '\t' {
+                break;
+            }
+            first.push(c);
+            let _ = chars.next();
+        }
+    }
+    args.push(first);
+
+    loop {
+        while matches!(chars.peek(), Some(' ' | '\t')) {
+            let _ = chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        while let Some(&c) = chars.peek() {
+            if !in_quotes && (c == ' ' || c == '\t') {
+                break;
+            }
+            if c == '\\' {
+                let mut slashes = 0usize;
+                while chars.peek() == Some(&'\\') {
+                    slashes += 1;
+                    let _ = chars.next();
+                }
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.extend(std::iter::repeat_n('\\', slashes / 2));
+                    if slashes.is_multiple_of(2) {
+                        if in_quotes && chars.peek() == Some(&'"') {
+                            let _ = chars.next();
+                            cur.push('"');
+                        } else {
+                            in_quotes = !in_quotes;
+                        }
+                    } else {
+                        cur.push('"');
+                    }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', slashes));
+                }
+            } else if c == '"' {
+                let _ = chars.next();
+                if in_quotes && chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            } else {
+                cur.push(c);
+                let _ = chars.next();
+            }
+        }
+        args.push(cur);
+    }
+
+    args
+}
+
 /// Read process `argv` vector.
 #[must_use]
 pub fn pid_cmdline(pid: u32) -> Option<Vec<String>> {
@@ -248,7 +340,17 @@ pub fn pid_cmdline(pid: u32) -> Option<Vec<String>> {
                 .collect(),
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if pid == std::process::id() {
+            let args: Vec<String> = std::env::args().collect();
+            if !args.is_empty() {
+                return Some(args);
+            }
+        }
+        win_enrich::query_cmdline(pid)
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     {
         if pid == std::process::id() {
             let args: Vec<String> = std::env::args().collect();
@@ -321,11 +423,21 @@ pub fn pid_comm(pid: u32) -> Option<String> {
 /// Current working directory of a process.
 #[must_use]
 pub fn pid_cwd(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
         fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if pid == std::process::id() {
+            return std::env::current_dir().ok();
+        }
+        win_enrich::query_cwd(pid)
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     {
         if pid == std::process::id() {
             return std::env::current_dir().ok();
@@ -628,12 +740,23 @@ mod win_enrich {
     type Handle = *mut c_void;
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const MAX_CMDLINE_BUF_BYTES: u32 = 64 * 1024;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -704,6 +827,13 @@ mod win_enrich {
             lp_exit_time: *mut FileTime,
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn ReadProcessMemory(
+            h_process: Handle,
+            lp_base_address: *const c_void,
+            lp_buffer: *mut c_void,
+            n_size: usize,
+            lp_number_of_bytes_read: *mut usize,
         ) -> i32;
     }
 
@@ -833,6 +963,158 @@ mod win_enrich {
             return None;
         }
         u32::try_from(pbi.inherited_from_unique_process_id).ok()
+    }
+
+    pub(super) fn query_cmdline(pid: u32) -> Option<Vec<String>> {
+        if pid == 4 {
+            return query_exe_path(4).map(|p| vec![p.display().to_string()]);
+        }
+        let h = open_limited(pid)?;
+        let mut needed: u32 = 0;
+        // SAFETY: Size probe for `ProcessCommandLineInformation` (60).
+        let _ = unsafe {
+            NtQueryInformationProcess(
+                h.0,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                ptr::null_mut(),
+                0,
+                &raw mut needed,
+            )
+        };
+        if needed > 0 && needed <= MAX_CMDLINE_BUF_BYTES {
+            let mut buf = vec![0u64; (needed as usize + 64).div_ceil(8)];
+            let buf_bytes = u32::try_from(buf.len() * 8).unwrap_or(needed);
+            // SAFETY: `buf` is 8-byte aligned and `buf_bytes` bytes long.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    h.0,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes,
+                    &raw mut needed,
+                )
+            };
+            if status == 0 && (buf.len() * 8) >= std::mem::size_of::<UnicodeString>() {
+                // SAFETY: `buf` begins with `UNICODE_STRING` whose `buffer` points inside `buf`.
+                let us = unsafe { *(buf.as_ptr().cast::<UnicodeString>()) };
+                let char_len = usize::from(us.length) / 2;
+                let buf_start = buf.as_ptr() as usize;
+                let buf_end = buf_start + buf.len() * 8;
+                let str_start = us.buffer as usize;
+                let str_end = str_start.saturating_add(char_len * 2);
+                if char_len > 0
+                    && !us.buffer.is_null()
+                    && str_start >= buf_start
+                    && str_end <= buf_end
+                    && str_start.is_multiple_of(2)
+                {
+                    // SAFETY: `[us.buffer .. us.buffer + char_len]` lies strictly inside `buf` and is 2-byte aligned.
+                    let slice = unsafe { std::slice::from_raw_parts(us.buffer, char_len) };
+                    let raw = String::from_utf16_lossy(slice);
+                    let parsed = super::split_windows_command_line(&raw);
+                    if !parsed.is_empty() {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+        image_from_handle(h.0).map(|p| vec![p.display().to_string()])
+    }
+
+    pub(super) fn query_cwd(pid: u32) -> Option<PathBuf> {
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = pid;
+            return None;
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Reading a remote process's `PEB->ProcessParameters->CurrentDirectory` requires `PROCESS_VM_READ`.
+            // SAFETY: Standard Win32 `OpenProcess`.
+            let raw_h =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+            if raw_h.is_null() {
+                return None;
+            }
+            let h = HandleGuard(raw_h);
+
+            let mut pbi = ProcessBasicInformation::default();
+            let mut ret_len = 0u32;
+            let pbi_size = u32::try_from(std::mem::size_of::<ProcessBasicInformation>()).ok()?;
+            // SAFETY: Queries `PebBaseAddress` for `h.0`.
+            if unsafe {
+                NtQueryInformationProcess(
+                    h.0,
+                    0,
+                    (&raw mut pbi).cast::<c_void>(),
+                    pbi_size,
+                    &raw mut ret_len,
+                )
+            } != 0
+                || pbi.peb_base_address.is_null()
+            {
+                return None;
+            }
+
+            // On 64-bit Windows (x64 & ARM64), `PEB.ProcessParameters` is at offset `0x20`.
+            let mut params_ptr: usize = 0;
+            let mut read_bytes: usize = 0;
+            let peb_params_addr = (pbi.peb_base_address as usize).checked_add(0x20)?;
+            // SAFETY: `ReadProcessMemory` safely returns `0` if remote address is unmapped.
+            if unsafe {
+                ReadProcessMemory(
+                    h.0,
+                    peb_params_addr as *const c_void,
+                    (&raw mut params_ptr).cast::<c_void>(),
+                    std::mem::size_of::<usize>(),
+                    &raw mut read_bytes,
+                )
+            } == 0
+                || params_ptr == 0
+            {
+                return None;
+            }
+
+            // On 64-bit Windows, `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath` (`UNICODE_STRING`)
+            // is at offset `0x38`.
+            let mut dos_path = UnicodeString::default();
+            let dos_path_addr = params_ptr.checked_add(0x38)?;
+            // SAFETY: Reading 16-byte `UnicodeString` header from remote `ProcessParameters`.
+            if unsafe {
+                ReadProcessMemory(
+                    h.0,
+                    dos_path_addr as *const c_void,
+                    (&raw mut dos_path).cast::<c_void>(),
+                    std::mem::size_of::<UnicodeString>(),
+                    &raw mut read_bytes,
+                )
+            } == 0
+                || dos_path.length == 0
+                || dos_path.length > 8192
+                || dos_path.buffer.is_null()
+            {
+                return None;
+            }
+
+            let u16_len = usize::from(dos_path.length) / 2;
+            let mut wide = vec![0u16; u16_len];
+            // SAFETY: Reading `u16_len * 2` bytes from remote `dos_path.buffer` into `wide`.
+            if unsafe {
+                ReadProcessMemory(
+                    h.0,
+                    dos_path.buffer.cast::<c_void>(),
+                    wide.as_mut_ptr().cast::<c_void>(),
+                    u16_len * 2,
+                    &raw mut read_bytes,
+                )
+            } == 0
+                || read_bytes < u16_len * 2
+            {
+                return None;
+            }
+            let cwd_str = OsString::from_wide(&wide);
+            Some(PathBuf::from(cwd_str))
+        }
     }
 
     pub(super) fn query_uid(pid: u32) -> Option<u32> {
@@ -1186,5 +1468,64 @@ mod uid_tests {
     #[test]
     fn a_dead_pid_yields_none() {
         assert!(pid_uid(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn split_windows_command_line_honours_win32_quoting_and_backslash_rules() {
+        assert_eq!(
+            split_windows_command_line(
+                r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -EncodedCommand "SQBFAFgA" -Path "C:\Temp\dir with spaces\\""#
+            ),
+            vec![
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "-NoProfile",
+                "-EncodedCommand",
+                "SQBFAFgA",
+                "-Path",
+                r"C:\Temp\dir with spaces\",
+            ]
+        );
+        assert_eq!(
+            split_windows_command_line(r#"cmd.exe /c "echo \"hello world\"""#),
+            vec!["cmd.exe", "/c", r#"echo "hello world""#]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_remote_process_cmdline_and_cwd_enrichment() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let cpid = child.id();
+
+        let argv = pid_cmdline(cpid).expect("remote Windows child cmdline readable");
+        let cwd = pid_cwd(cpid);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            argv.iter().any(|a| a == "-n") && argv.iter().any(|a| a == "127.0.0.1"),
+            "expected remote ProcessCommandLineInformation argv with -n and 127.0.0.1, got {argv:?}"
+        );
+        let cwd = cwd.expect("remote Windows child PEB CurrentDirectory readable");
+        let norm_cwd = cwd
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let norm_expected = dir
+            .path()
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        assert_eq!(norm_cwd, norm_expected);
     }
 }

@@ -165,9 +165,27 @@ struct UserInfo23 {
     usri23_user_sid: *mut c_void,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const MAX_CMDLINE_BUF_BYTES: u32 = 64 * 1024;
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+    fn NtQueryInformationProcess(
+        process_handle: Handle,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -411,6 +429,59 @@ impl Drop for SnapGuard {
     }
 }
 
+fn query_handle_cmdline(h: Handle) -> Option<String> {
+    let mut needed: u32 = 0;
+    // SAFETY: Size probe for `ProcessCommandLineInformation` (60).
+    let _ = unsafe {
+        NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            ptr::null_mut(),
+            0,
+            &raw mut needed,
+        )
+    };
+    if needed == 0 || needed > MAX_CMDLINE_BUF_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u64; (needed as usize + 64).div_ceil(8)];
+    let buf_bytes = u32::try_from(buf.len() * 8).unwrap_or(needed);
+    // SAFETY: `buf` is 8-byte aligned and `buf_bytes` bytes long.
+    if unsafe {
+        NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf_bytes,
+            &raw mut needed,
+        )
+    } != 0
+        || (buf.len() * 8) < std::mem::size_of::<UnicodeString>()
+    {
+        return None;
+    }
+    // SAFETY: `buf` starts with `UNICODE_STRING` whose `buffer` points inside `buf`.
+    let us = unsafe { *(buf.as_ptr().cast::<UnicodeString>()) };
+    let char_len = usize::from(us.length) / 2;
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + buf.len() * 8;
+    let str_start = us.buffer as usize;
+    let str_end = str_start.saturating_add(char_len * 2);
+    if char_len == 0
+        || us.buffer.is_null()
+        || str_start < buf_start
+        || str_end > buf_end
+        || !str_start.is_multiple_of(2)
+    {
+        return None;
+    }
+    // SAFETY: `[us.buffer .. us.buffer + char_len]` lies strictly inside `buf` and is 2-byte aligned.
+    let slice = unsafe { std::slice::from_raw_parts(us.buffer, char_len) };
+    let s = String::from_utf16_lossy(slice).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn collect_processes(expose_cmdline: bool) -> Vec<WinProcRow> {
     // SAFETY: `CreateToolhelp32Snapshot` returns a snapshot handle or `INVALID_HANDLE_VALUE`.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -449,7 +520,9 @@ pub(crate) fn collect_processes(expose_cmdline: bool) -> Vec<WinProcRow> {
 
         // SAFETY: Best-effort limited query handle; may return null for protected processes.
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !h.is_null() {
+        let handle_cmdline = if h.is_null() {
+            None
+        } else {
             let mut img = [0u16; 1024];
             let mut img_len = u32::try_from(img.len()).unwrap_or(1024);
             // SAFETY: `h` has `PROCESS_QUERY_LIMITED_INFORMATION`.
@@ -489,19 +562,27 @@ pub(crate) fn collect_processes(expose_cmdline: bool) -> Vec<WinProcRow> {
                 rss_bytes = i64::try_from(mem.working_set_size).ok();
                 vsize_bytes = i64::try_from(mem.pagefile_usage).ok();
             }
+            let live_cmdline = if expose_cmdline {
+                query_handle_cmdline(h)
+            } else {
+                None
+            };
             // SAFETY: Closing `h` opened above.
             unsafe {
                 CloseHandle(h);
             }
-        }
+            live_cmdline
+        };
 
-        let cmdline = if expose_cmdline && pid == self_pid {
+        let cmdline = if !expose_cmdline {
+            None
+        } else if let Some(c) = handle_cmdline {
+            Some(c)
+        } else if pid == self_pid {
             let args: Vec<String> = std::env::args().collect();
             (!args.is_empty()).then(|| args.join(" "))
-        } else if expose_cmdline {
-            exe_path.clone()
         } else {
-            None
+            exe_path.clone()
         };
 
         out.push(WinProcRow {

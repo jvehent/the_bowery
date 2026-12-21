@@ -1,0 +1,84 @@
+# The Bowery Windows agent configuration.
+# Default location: C:\ProgramData\Bowery\agent.toml
+# (Protected NTFS DACL is applied automatically on first load.)
+
+[identity]
+path = 'C:\ProgramData\Bowery\identity.key'
+
+[known_neighbors]
+path = 'C:\ProgramData\Bowery\known_neighbors.json'
+revocations_path = 'C:\ProgramData\Bowery\revocations.b64'
+# enrollment = "grant"
+# grant_path = 'C:\ProgramData\Bowery\grant.b64'
+bootstrap_window = "2h"
+max_pinned_peers = 1024
+
+[mesh]
+# UDP gossip endpoint (chitchat). If peering only with a local WSL2 agent on
+# the same host, you can bind 0.0.0.0:9901 and add the Linux peer's IP:9901 to seeds.
+listen_addr = "0.0.0.0:9901"
+# advertise_addr = "192.168.1.50:9901"
+seeds = []
+# cluster_id = "bowery"
+
+[whisper]
+# QUIC peer & operator RPC endpoint.
+bind_addr = "0.0.0.0:9902"
+
+[heartbeat]
+interval = "30s"
+
+[baseline]
+path = 'C:\ProgramData\Bowery\baseline.db'
+
+[eventlog]
+enabled   = true
+path      = 'C:\ProgramData\Bowery\events.db'
+retention = "7d"
+max_rows  = 500000
+
+[operators]
+# Base64 ML-DSA-65 operator public keys (`bowery key info` prints yours).
+pubkeys_b64 = []
+
+[role]
+publish_interval = "60s"
+
+[llm]
+invocation_threshold = 0.7
+queue_capacity       = 32
+request_deadline     = "10s"
+
+[sql]
+# Set to true only if you want `SELECT cmdline FROM processes` populated over SQL.
+expose_cmdline = false
+
+[alerts]
+threshold     = 0.7
+silences_path = 'C:\ProgramData\Bowery\silences.b64'
+
+[yara]
+path = 'C:\ProgramData\Bowery\yara'
+
+[response]
+# Start burn-in in observe-only mode (`mode = "off"`).
+# When ready to audit active response on Windows, use `mode = "dry-run"` with
+# `engine = "process-kill"` (`bpf-lsm` is Linux-only).
+mode   = "off"
+engine = "noop"
+# policy_path    = 'C:\ProgramData\Bowery\response-policy.toml'
+# audit_log_path = 'C:\ProgramData\Bowery\audit.jsonl'
+
+# Example Windows file-integrity watch (`ReadDirectoryChangesW`):
+[[monitor.file_rules]]
+id       = "windows-hosts"
+path     = 'C:\Windows\System32\drivers\etc\hosts'
+ops      = ["modify", "delete", "move"]
+severity = "high"
+
+# [honeytokens]
+# enabled   = true
+# seed_path = 'C:\ProgramData\Bowery\honeytoken.seed'
+# lures_dir = 'C:\ProgramData\Runtime'
+# preset    = "workstation"
+# response  = "poison-and-alert"
