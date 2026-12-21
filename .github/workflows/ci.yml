@@ -20,7 +20,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install toolchain (rustfmt only)
         run: rustup component add rustfmt
       - run: cargo fmt --all -- --check
@@ -29,7 +29,7 @@ jobs:
     name: clippy (linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install toolchain (clippy)
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
@@ -39,7 +39,7 @@ jobs:
     name: test (linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets --locked
       - run: cargo test --workspace --doc --locked
@@ -48,7 +48,7 @@ jobs:
     name: release build (linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --release --locked
 
@@ -56,7 +56,7 @@ jobs:
     name: integration — operator → agent SQL
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
       - name: Build agent + CLI
         run: cargo build --release -p bowery-agent -p bowery-cli --locked
@@ -67,7 +67,7 @@ jobs:
     name: windows (clippy, test, release build)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain (clippy)
         run: |
           rustup update stable --no-self-update
@@ -85,9 +85,11 @@ jobs:
 
   macos:
     name: macos (clippy, test, release build)
-    runs-on: macos-latest
+    # Use standard Intel pool (`macos-26-intel`, 4 vCPU / 14 GB) to avoid
+    # GitHub-hosted `macos-latest` (`arm64`) queue timeouts under peak load.
+    runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain (clippy)
         run: |
           rustup update stable --no-self-update
@@ -112,7 +114,7 @@ jobs:
       TYPST_VERSION: "v0.15.1"
       TYPST_SHA256: "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Ensure DejaVu fonts
         run: |
@@ -144,7 +146,7 @@ jobs:
           test -s manual/book/the-bowery-manual.pdf
 
       - name: Upload printable manual PDF artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: the-bowery-manual-pdf
           path: manual/book/the-bowery-manual.pdf
