@@ -150,7 +150,10 @@ async fn pipeline_skips_exec_with_missing_path() {
     let workdir = TempDir::new().unwrap();
     let nonexistent = workdir.path().join("does-not-exist");
 
-    let source = Box::new(MockEventSource::new(vec![make_exec(99, nonexistent)]));
+    let source = Box::new(MockEventSource::new(vec![make_exec(
+        4_194_295,
+        nonexistent,
+    )]));
 
     let identity = Arc::new(Identity::generate());
     let cfg = build_config(workdir.path(), reserve_udp_port());

@@ -127,11 +127,24 @@ pub fn sha256_for_exec(
 ) -> io::Result<([u8; 32], Option<KernelInode>)> {
     if let Some(p) = exe_path
         && !is_deleted_or_memfd_path(p)
-        && let Ok(file) = fs::File::open(p)
     {
-        let ino = bowery_platform::file_identity_from_handle(&file);
-        if let Ok(sha) = sha256_reader(file) {
-            return Ok((sha, ino));
+        match fs::File::open(p) {
+            Ok(file) => {
+                let ino = bowery_platform::file_identity_from_handle(&file);
+                if let Ok(sha) = sha256_reader(file) {
+                    return Ok((sha, ino));
+                }
+            }
+            Err(e) => {
+                // On non-Linux hosts there is no `/proc/<pid>/exe` magic fd for
+                // an unlinked inode; falling back to `pid_exe_path(pid)` when an
+                // explicit `exe_path` does not exist would hash an unrelated
+                // live process if `pid` was recycled or synthetic.
+                #[cfg(not(target_os = "linux"))]
+                return Err(e);
+                #[cfg(target_os = "linux")]
+                let _ = e;
+            }
         }
     }
 
