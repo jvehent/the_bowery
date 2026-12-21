@@ -92,6 +92,10 @@ mod imp {
 
     impl Rules {
         pub fn compile(source: &str) -> Result<Self, YaraError> {
+            // Strip a leading UTF-8 BOM (`EF BB BF`) emitted by Windows
+            // PowerShell 5.1 `Set-Content -Encoding UTF8` and Notepad; libyara
+            // otherwise rejects byte 0 with `non-ascii character`.
+            let source = source.strip_prefix('\u{feff}').unwrap_or(source);
             // Never panics on a bad rule: libyara returns an error we
             // surface to the operator. (The release profile is
             // panic=abort, so a panic here would take the agent down.)
@@ -316,6 +320,21 @@ mod tests {
         assert_eq!(out.matches[0].rule_name, "canary");
         assert_eq!(out.matches[0].path, hit);
         assert!(out.matches[0].tags.contains(&"test".to_string()));
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn compiles_rule_with_leading_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let hit = dir.path().join("bom.bin");
+        std::fs::write(&hit, b"BoweryAgentEtw").unwrap();
+
+        let src = "\u{feff}rule bom_smoke { strings: $s = \"BoweryAgentEtw\" ascii condition: $s }";
+        let rules = Rules::compile(src).expect("BOM-prefixed rule must compile");
+        let out = rules.scan_path(&hit, ScanLimits::default(), 10);
+        assert_eq!(out.scanned, 1);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].rule_name, "bom_smoke");
     }
 
     #[cfg(feature = "engine")]
