@@ -708,8 +708,7 @@ pub fn block_exec_by_inode_for(path: &str, episode_id: &str) -> Option<Action> {
         if canon_md.dev() != lstat.dev() || canon_md.ino() != lstat.ino() {
             return None;
         }
-        let dev = kernel_dev_from_stat_dev(lstat.dev());
-        let ino = lstat.ino();
+        let (dev, ino) = bowery_platform::file_identity_for_path(&canon)?;
         if is_protected_exec_inode(dev, ino) {
             return None;
         }
