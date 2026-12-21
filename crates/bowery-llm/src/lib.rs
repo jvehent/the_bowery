@@ -90,6 +90,30 @@ pub const fn default_n_gpu_layers() -> u32 {
     if gpu_backend_name().is_some() { 999 } else { 0 }
 }
 
+/// Maximum tokens decoded per prompt batch. Matches `llama.cpp`'s default
+/// `n_ubatch` (`512`) and stays safely under the default `n_batch` (`2048`)
+/// so long prompts never trip `GGML_ASSERT(n_tokens_all <= cparams.n_batch)`.
+#[cfg(any(feature = "llama-cpp", test))]
+pub(crate) const PROMPT_BATCH_SIZE: usize = 512;
+
+/// Partition a prompt of `prompt_len` tokens into non-overlapping
+/// `[start..end]` chunks of at most `batch_size` tokens.
+#[cfg(any(feature = "llama-cpp", test))]
+pub(crate) fn prompt_chunk_ranges(
+    prompt_len: usize,
+    batch_size: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let step = batch_size.max(1);
+    let mut out = Vec::with_capacity(prompt_len.div_ceil(step));
+    let mut start = 0;
+    while start < prompt_len {
+        let end = (start + step).min(prompt_len);
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
 /// Resolve `(n_threads, n_threads_batch)` from an operator request (`0` = auto).
 #[cfg(any(feature = "llama-cpp", test))]
 pub(crate) fn resolve_threads(requested: i32) -> (i32, i32) {
@@ -137,5 +161,18 @@ mod tests {
         assert_eq!(resolve_threads_for_cpus(0, 24), (8, 16));
         let (decode, batch) = resolve_threads(0);
         assert!(decode >= 1 && batch >= decode);
+    }
+
+    #[test]
+    fn prompt_chunk_ranges_cover_full_prompt_without_exceeding_batch() {
+        assert!(prompt_chunk_ranges(0, 512).is_empty());
+        assert_eq!(prompt_chunk_ranges(1, 512), vec![0..1]);
+        assert_eq!(prompt_chunk_ranges(512, 512), vec![0..512]);
+        assert_eq!(prompt_chunk_ranges(513, 512), vec![0..512, 512..513]);
+        let long = prompt_chunk_ranges(2500, PROMPT_BATCH_SIZE);
+        assert_eq!(long.len(), 5);
+        assert_eq!(long.first().unwrap().start, 0);
+        assert_eq!(long.last().unwrap().end, 2500);
+        assert!(long.iter().all(|r| r.len() <= PROMPT_BATCH_SIZE));
     }
 }

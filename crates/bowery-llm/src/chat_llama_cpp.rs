@@ -216,6 +216,7 @@ struct Worker {
     backend: LlamaBackend,
     model: LlamaModel,
     ctx_params: LlamaContextParams,
+    n_ctx: usize,
 }
 
 impl Worker {
@@ -252,6 +253,7 @@ impl Worker {
                 backend,
                 model,
                 ctx_params,
+                n_ctx: n_ctx.get() as usize,
             },
             info,
         ))
@@ -272,21 +274,34 @@ impl Worker {
         }
 
         let prompt_len = tokens.len();
-        let mut batch = LlamaBatch::new(prompt_len.max(512), 1);
-        let last_idx = (prompt_len - 1) as i32;
-        for (i, token) in tokens.into_iter().enumerate() {
-            let i = i as i32;
-            batch
-                .add(token, i, &[0], i == last_idx)
-                .map_err(|e| LlmError::Inference(format!("batch.add prompt: {e}")))?;
+        if prompt_len >= self.n_ctx {
+            return Err(LlmError::Inference(format!(
+                "prompt ({prompt_len} tokens) exceeds context window ({} tokens); \
+                 start a new session or raise --chat-n-ctx",
+                self.n_ctx
+            )));
         }
-        ctx.decode(&mut batch)
-            .map_err(|e| LlmError::Inference(format!("decode prompt: {e}")))?;
+
+        // Feed the prompt in chunks bounded by `PROMPT_BATCH_SIZE` so long
+        // multi-turn prompts stay within `llama.cpp`'s `cparams.n_batch`.
+        let mut batch = LlamaBatch::new(crate::PROMPT_BATCH_SIZE, 1);
+        let last_idx = (prompt_len - 1) as i32;
+        for range in crate::prompt_chunk_ranges(prompt_len, crate::PROMPT_BATCH_SIZE) {
+            batch.clear();
+            for (pos, &token) in (range.start..range.end).zip(&tokens[range.clone()]) {
+                let pos_i32 = pos as i32;
+                batch
+                    .add(token, pos_i32, &[0], pos_i32 == last_idx)
+                    .map_err(|e| LlmError::Inference(format!("batch.add prompt: {e}")))?;
+            }
+            ctx.decode(&mut batch)
+                .map_err(|e| LlmError::Inference(format!("decode prompt: {e}")))?;
+        }
 
         let mut sampler = LlamaSampler::greedy();
         let mut output_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
-        let mut n_cur = batch.n_tokens();
-        let max_total = (prompt_len + max_tokens) as i32;
+        let mut n_cur = prompt_len as i32;
+        let max_total = (prompt_len + max_tokens).min(self.n_ctx) as i32;
 
         while n_cur < max_total {
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
