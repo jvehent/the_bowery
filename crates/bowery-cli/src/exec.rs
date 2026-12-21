@@ -1001,6 +1001,82 @@ impl SqlSink for CollectSink {
     fn finish(&mut self) {}
 }
 
+/// In-memory fan-out sink: wraps [`CollectSink`], prepending an
+/// `_agent_name` column resolved from `~/.bowery/peers.toml` (falling
+/// back to an optional pre-seeded relay label, then the agent's 16-char
+/// fingerprint prefix) while preserving each row's raw
+/// [`CollectedRow::agent_fp`].
+#[derive(Debug, Default)]
+pub struct FanoutCollectSink {
+    inner: CollectSink,
+    agent_names: HashMap<String, String>,
+}
+
+impl FanoutCollectSink {
+    /// Create a fan-out sink seeded with fallback `fp_hex -> name` labels
+    /// (for example, the connected relay when it is absent from its own
+    /// `peers.toml`).
+    #[must_use]
+    pub fn new(fallback_names: HashMap<String, String>) -> Self {
+        Self {
+            inner: CollectSink::default(),
+            agent_names: fallback_names,
+        }
+    }
+
+    /// Extract the accumulated [`CollectSink`] after the stream finishes.
+    #[must_use]
+    pub fn into_sink(self) -> CollectSink {
+        self.inner
+    }
+}
+
+impl SqlSink for FanoutCollectSink {
+    fn set_agent_names(&mut self, names: HashMap<String, String>) {
+        // Manifest entries override fallback labels for matching fps, while
+        // preserving fallbacks for agents absent from `peers.toml`.
+        for (fp, name) in names {
+            self.agent_names.insert(fp.to_ascii_lowercase(), name);
+        }
+    }
+
+    fn header(&mut self, columns: &[String]) {
+        if self.inner.columns.is_empty() && !columns.is_empty() {
+            let mut head = Vec::with_capacity(columns.len() + 1);
+            head.push("_agent_name".to_string());
+            head.extend(columns.iter().map(|c| sanitize_terminal_cell(c)));
+            self.inner.columns = head;
+        }
+    }
+
+    fn row(&mut self, _columns: &[String], agent_fp: &[u8], row: &SqlRow) {
+        let fp_hex = hex_fp(agent_fp);
+        let label = self.agent_names.get(&fp_hex).cloned().unwrap_or_else(|| {
+            if fp_hex.is_empty() {
+                "?".to_string()
+            } else {
+                fp_hex.chars().take(16).collect()
+            }
+        });
+        let mut values = Vec::with_capacity(row.values.len() + 1);
+        values.push(bowery_proto::SqlValue {
+            value: Some(SqlValueKind::Text(sanitize_terminal_cell(&label))),
+        });
+        values.extend(row.values.iter().map(|v| match &v.value {
+            Some(SqlValueKind::Text(s)) => bowery_proto::SqlValue {
+                value: Some(SqlValueKind::Text(sanitize_terminal_multiline(s))),
+            },
+            _ => v.clone(),
+        }));
+        self.inner.rows.push(CollectedRow {
+            agent_fp: agent_fp.to_vec(),
+            values,
+        });
+    }
+
+    fn finish(&mut self) {}
+}
+
 struct TsvSink {
     printed_header: bool,
     fanout: bool,
@@ -2021,5 +2097,55 @@ mod tests {
         assert!(verify_reverse_sql_sender(false, edge, edge, dropbox).is_ok());
         assert!(verify_reverse_sql_sender(false, dropbox, edge, dropbox).is_ok());
         assert!(verify_reverse_sql_sender(false, stranger, edge, dropbox).is_err());
+    }
+
+    #[test]
+    fn fanout_collect_sink_prepends_agent_name_and_preserves_fp() {
+        let fp_peer = [0x11; 32];
+        let fp_relay = [0x22; 32];
+        let fp_unknown = [0x33; 32];
+        let mut fallback = HashMap::new();
+        fallback.insert(hex_fp(&fp_relay), "hawk2".to_string());
+        fallback.insert(hex_fp(&fp_peer), "old-name".to_string());
+
+        let mut sink = FanoutCollectSink::new(fallback);
+        let mut manifest_names = HashMap::new();
+        manifest_names.insert(hex_fp(&fp_peer), "otter1".to_string());
+        sink.set_agent_names(manifest_names);
+
+        let cols = vec!["name".to_string()];
+        sink.header(&cols);
+        sink.header(&["ignored_second_header".to_string()]);
+        for fp in [fp_peer, fp_relay, fp_unknown] {
+            sink.row(
+                &cols,
+                &fp,
+                &SqlRow {
+                    values: vec![bowery_proto::SqlValue {
+                        value: Some(SqlValueKind::Text("firefox.exe".to_string())),
+                    }],
+                },
+            );
+        }
+        sink.finish();
+
+        let collected = sink.into_sink();
+        assert_eq!(collected.columns, vec!["_agent_name", "name"]);
+        assert_eq!(collected.rows.len(), 3);
+        assert_eq!(
+            collected.rows[0].values[0].value,
+            Some(SqlValueKind::Text("otter1".to_string()))
+        );
+        assert_eq!(collected.rows[0].agent_fp, fp_peer);
+        assert_eq!(
+            collected.rows[1].values[0].value,
+            Some(SqlValueKind::Text("hawk2".to_string()))
+        );
+        assert_eq!(collected.rows[1].agent_fp, fp_relay);
+        assert_eq!(
+            collected.rows[2].values[0].value,
+            Some(SqlValueKind::Text("3333333333333333".to_string()))
+        );
+        assert_eq!(collected.rows[2].agent_fp, fp_unknown);
     }
 }

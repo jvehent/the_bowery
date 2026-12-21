@@ -8,10 +8,11 @@
 //! time; new submits while a query is running are rejected with a
 //! "still running" status.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bowery_cli::exec::{self, CollectSink};
+use bowery_cli::exec::{self, CollectSink, FanoutCollectSink};
 use bowery_proto::SqlValueKind;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -31,11 +32,13 @@ pub(crate) enum QueryStatus {
     Running {
         sql: String,
         started: Instant,
+        fanout: bool,
     },
     Rendered {
         sql: String,
         result: CollectSink,
         latency: Duration,
+        fanout: bool,
     },
     Error {
         sql: String,
@@ -79,8 +82,13 @@ impl QueryPane {
         self.idle_scroll = u16::try_from(next.max(0)).unwrap_or(u16::MAX);
     }
 
-    pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect) {
-        let block = Block::default().borders(Borders::ALL).title("Query");
+    pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect, fanout_mode: bool) {
+        let title = if fanout_mode {
+            "Query (FANOUT · f toggle)"
+        } else {
+            "Query (relay · f toggle)"
+        };
+        let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -92,9 +100,14 @@ impl QueryPane {
         // Status line.
         let status_line = match &self.status {
             QueryStatus::Idle => "ready".to_string(),
-            QueryStatus::Running { sql, started } => {
+            QueryStatus::Running {
+                sql,
+                started,
+                fanout,
+            } => {
+                let prefix = if *fanout { "[fanout] " } else { "" };
                 format!(
-                    "running ({:.1}s)  · {}",
+                    "{prefix}running ({:.1}s)  · {}",
                     started.elapsed().as_secs_f64(),
                     truncate(sql, 80)
                 )
@@ -103,12 +116,16 @@ impl QueryPane {
                 sql,
                 result,
                 latency,
-            } => format!(
-                "{} rows in {:.0} ms · {}",
-                result.rows.len(),
-                latency.as_secs_f64() * 1000.0,
-                truncate(sql, 80)
-            ),
+                fanout,
+            } => {
+                let prefix = if *fanout { "[fanout] " } else { "" };
+                format!(
+                    "{prefix}{} rows in {:.0} ms · {}",
+                    result.rows.len(),
+                    latency.as_secs_f64() * 1000.0,
+                    truncate(sql, 80)
+                )
+            }
             QueryStatus::Error { sql, message } => {
                 format!("ERROR — {} · {}", truncate(message, 80), truncate(sql, 60))
             }
@@ -125,7 +142,7 @@ impl QueryPane {
                 chunks[1],
                 result,
                 &mut self.browser,
-                "↑↓ move  ⏎ row detail",
+                "↑↓ move  ⏎ row detail  f toggle fanout",
             ),
             QueryStatus::Error { message, .. } => {
                 f.render_widget(
@@ -194,12 +211,15 @@ impl QueryPane {
     /// Submit the SQL on the input bar. Returns immediately;
     /// completion arrives via the `engine_tx` channel as a
     /// [`crate::app::EngineEvent::QueryDone`] event.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &mut self,
         sql: &str,
         relay: Relay,
         operator_key: std::path::PathBuf,
         timeout: Duration,
+        fanout: bool,
+        relay_label: Option<String>,
         engine_tx: mpsc::Sender<crate::app::EngineEvent>,
     ) {
         if matches!(self.status, QueryStatus::Running { .. }) {
@@ -213,35 +233,61 @@ impl QueryPane {
         self.status = QueryStatus::Running {
             sql: sql.to_string(),
             started,
+            fanout,
         };
         let lock = self.in_flight.clone();
         let sql_for_task = sql.to_string();
         tokio::spawn(async move {
             let _guard = lock.lock().await;
-            let mut sink = CollectSink::default();
-            let outcome = exec::sql(
-                operator_key,
-                relay.addr,
-                relay.fp_hex.clone(),
-                relay.pubkey_b64.clone(),
-                Vec::new(),
-                sql_for_task.clone(),
-                timeout,
-                false,
-                false, // console renders its own view: no stderr trace
-                &mut sink,
-            )
-            .await;
+            let outcome = if fanout {
+                let mut fallback = HashMap::new();
+                if let Some(label) = relay_label.filter(|s| !s.is_empty()) {
+                    fallback.insert(relay.fp_hex.to_ascii_lowercase(), label);
+                }
+                let mut fanout_sink = FanoutCollectSink::new(fallback);
+                let res = exec::sql(
+                    operator_key,
+                    relay.addr,
+                    relay.fp_hex.clone(),
+                    relay.pubkey_b64.clone(),
+                    Vec::new(),
+                    sql_for_task.clone(),
+                    timeout,
+                    true,
+                    false, // console renders its own view: no stderr trace
+                    &mut fanout_sink,
+                )
+                .await;
+                res.map(|()| fanout_sink.into_sink())
+            } else {
+                let mut sink = CollectSink::default();
+                let res = exec::sql(
+                    operator_key,
+                    relay.addr,
+                    relay.fp_hex.clone(),
+                    relay.pubkey_b64.clone(),
+                    Vec::new(),
+                    sql_for_task.clone(),
+                    timeout,
+                    false,
+                    false, // console renders its own view: no stderr trace
+                    &mut sink,
+                )
+                .await;
+                res.map(|()| sink)
+            };
             let event = match outcome {
-                Ok(()) => crate::app::EngineEvent::QueryDone {
+                Ok(sink) => crate::app::EngineEvent::QueryDone {
                     sql: sql_for_task,
                     result: Ok(sink),
                     latency: started.elapsed(),
+                    fanout,
                 },
                 Err(e) => crate::app::EngineEvent::QueryDone {
                     sql: sql_for_task,
                     result: Err(format!("{e:#}")),
                     latency: started.elapsed(),
+                    fanout,
                 },
             };
             let _ = engine_tx.send(event).await;
@@ -254,6 +300,7 @@ impl QueryPane {
         sql: String,
         result: Result<CollectSink, String>,
         latency: Duration,
+        fanout: bool,
     ) {
         self.browser.home();
         self.status = match result {
@@ -261,6 +308,7 @@ impl QueryPane {
                 sql,
                 result,
                 latency,
+                fanout,
             },
             Err(message) => QueryStatus::Error { sql, message },
         };

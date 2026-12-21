@@ -24,7 +24,7 @@ use crate::palette::PaletteCommand;
 use crate::panes::PaneId;
 use crate::panes::alerts::AlertsPane;
 use crate::panes::audit::AuditPane;
-use crate::panes::chat::ChatPane;
+use crate::panes::chat::{ChatContext, ChatPane};
 use crate::panes::doctor::DoctorPane;
 use crate::panes::help::HelpPane;
 use crate::panes::map::MapPane;
@@ -54,6 +54,8 @@ pub(crate) struct AppArgs {
     /// built without `--features llm-llama-cpp` or the operator
     /// didn't pass `--chat-model`.
     pub(crate) chat_backend: std::sync::Arc<dyn bowery_llm::Chat>,
+    /// Start Query/Chat execution in fleet fan-out mode.
+    pub(crate) fanout: bool,
 }
 
 #[derive(Debug)]
@@ -98,6 +100,12 @@ pub(crate) enum EngineEvent {
         sql: String,
         result: Result<CollectSink, String>,
         latency: Duration,
+        fanout: bool,
+    },
+    RelayInfo {
+        fp_hex: String,
+        hostname: Option<String>,
+        os: Option<String>,
     },
     /// A poll cycle over the whole manifest finished: how many rows it
     /// added to the archive, and which agents could not be reached.
@@ -134,6 +142,9 @@ pub(crate) struct App {
     /// console can review silences but not mint them — better than
     /// guessing a cluster and having every agent refuse the result.
     pub(crate) relay: Relay,
+    pub(crate) relay_hostname: Option<String>,
+    pub(crate) relay_os: Option<String>,
+    pub(crate) fanout: bool,
 
     pub(crate) current_pane: PaneId,
     pub(crate) query_pane: QueryPane,
@@ -170,6 +181,9 @@ impl App {
                 fp_hex: args.agent_fp,
                 pubkey_b64: args.agent_pubkey_b64,
             },
+            relay_hostname: None,
+            relay_os: None,
+            fanout: args.fanout,
             current_pane: PaneId::Query,
             query_pane: QueryPane::new(),
             alerts_pane: AlertsPane::new(),
@@ -195,6 +209,9 @@ impl App {
     where
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        self.peers_pane.reload();
+        self.probe_relay_info();
+
         let mut term_events = EventStream::new();
         terminal.draw(|f| self.render(f))?;
 
@@ -248,22 +265,33 @@ impl App {
                 self.current_pane = PaneId::Help;
                 return true;
             }
+            (KeyCode::Char('f'), KeyModifiers::NONE)
+                if pane_mode
+                    && input_empty
+                    && matches!(self.current_pane, PaneId::Query | PaneId::Chat) =>
+            {
+                self.fanout = !self.fanout;
+                let mode = if self.fanout {
+                    "FANOUT (all peers)"
+                } else {
+                    "relay only"
+                };
+                self.status_message = Some(format!("query scope → {mode}"));
+                return true;
+            }
             (KeyCode::Char('x'), KeyModifiers::NONE)
                 if pane_mode && input_empty && self.current_pane == PaneId::Chat =>
             {
-                if let Some(sql) = self.chat_pane.take_draft() {
-                    self.current_pane = PaneId::Query;
-                    self.query_pane.submit(
-                        &sql,
-                        self.relay.clone(),
-                        self.operator_key.clone(),
-                        self.default_timeout,
-                        self.engine_tx.clone(),
-                    );
-                    self.status_message = Some("running draft SQL from chat".into());
-                } else {
-                    self.status_message = Some("no draft SQL to run".into());
-                }
+                self.run_chat_draft(self.fanout);
+                return true;
+            }
+            (KeyCode::Char('X'), m)
+                if pane_mode
+                    && input_empty
+                    && self.current_pane == PaneId::Chat
+                    && (m.is_empty() || m == KeyModifiers::SHIFT) =>
+            {
+                self.run_chat_draft(true);
                 return true;
             }
             (KeyCode::Char(':'), KeyModifiers::NONE) if pane_mode && input_empty => {
@@ -462,11 +490,14 @@ impl App {
         }
         match self.current_pane {
             PaneId::Query => {
+                let label = self.relay_display_name();
                 self.query_pane.submit(
                     trimmed,
                     self.relay.clone(),
                     self.operator_key.clone(),
                     self.default_timeout,
+                    self.fanout,
+                    label,
                     self.engine_tx.clone(),
                 );
             }
@@ -478,7 +509,8 @@ impl App {
                 self.status_message = Some(self.alerts_pane.set_filter(spec));
             }
             PaneId::Chat => {
-                if let Some(msg) = self.chat_pane.submit(trimmed, self.engine_tx.clone()) {
+                let ctx = self.chat_context();
+                if let Some(msg) = self.chat_pane.submit(trimmed, &ctx, self.engine_tx.clone()) {
                     self.status_message = Some(msg);
                 }
             }
@@ -498,21 +530,17 @@ impl App {
             Ok(PaletteCommand::Quit) => {
                 self.should_quit = true;
             }
-            Ok(PaletteCommand::Connect { target, addr }) => {
-                self.relay.fp_hex.clone_from(&target);
-                if let Some(addr_s) = addr {
-                    match addr_s.parse() {
-                        Ok(parsed) => {
-                            self.relay.addr = parsed;
-                            self.status_message = Some(format!("relay → {target} @ {addr_s}"));
-                        }
-                        Err(e) => {
-                            self.status_message = Some(format!("invalid addr {addr_s}: {e}"));
-                        }
-                    }
+            Ok(PaletteCommand::Fanout(mode)) => {
+                self.fanout = mode.unwrap_or(!self.fanout);
+                let label = if self.fanout {
+                    "FANOUT (all peers)"
                 } else {
-                    self.status_message = Some(format!("relay fp → {target} (addr unchanged)"));
-                }
+                    "relay only"
+                };
+                self.status_message = Some(format!("query scope → {label}"));
+            }
+            Ok(PaletteCommand::Connect { target, addr }) => {
+                self.connect_relay(&target, addr);
             }
             Ok(PaletteCommand::PeersReload) => {
                 self.peers_pane.reload();
@@ -557,12 +585,15 @@ impl App {
                              WHERE type IN ('table','view') ORDER BY name"
                         .to_string(),
                 };
+                let label = self.relay_display_name();
                 self.current_pane = PaneId::Query;
                 self.query_pane.submit(
                     &sql,
                     self.relay.clone(),
                     self.operator_key.clone(),
                     self.default_timeout,
+                    false,
+                    label,
                     self.engine_tx.clone(),
                 );
             }
@@ -730,6 +761,7 @@ impl App {
 
     /// Leave the overlay, switch to Query, and run `sql` there.
     fn run_pivot(&mut self, sql: &str) {
+        let label = self.relay_display_name();
         self.input_mode = InputMode::Pane;
         self.current_pane = PaneId::Query;
         self.query_pane.submit(
@@ -737,6 +769,8 @@ impl App {
             self.relay.clone(),
             self.operator_key.clone(),
             self.default_timeout,
+            false,
+            label,
             self.engine_tx.clone(),
         );
         self.status_message = Some(format!("pivot: {}", truncate_status(sql)));
@@ -791,7 +825,18 @@ impl App {
                 sql,
                 result,
                 latency,
-            } => self.query_pane.on_done(sql, result, latency),
+                fanout,
+            } => self.query_pane.on_done(sql, result, latency, fanout),
+            EngineEvent::RelayInfo {
+                fp_hex,
+                hostname,
+                os,
+            } => {
+                if fp_hex.eq_ignore_ascii_case(&self.relay.fp_hex) {
+                    self.relay_hostname = hostname;
+                    self.relay_os = os;
+                }
+            }
             EngineEvent::AlertsArchived { stored, errors } => {
                 self.alerts_pane.on_archived(stored, &errors);
             }
@@ -839,11 +884,157 @@ impl App {
         self.render_input(f, chunks[3]);
     }
 
+    fn run_chat_draft(&mut self, fanout: bool) {
+        if let Some(sql) = self.chat_pane.take_draft() {
+            let label = self.relay_display_name();
+            self.current_pane = PaneId::Query;
+            self.query_pane.submit(
+                &sql,
+                self.relay.clone(),
+                self.operator_key.clone(),
+                self.default_timeout,
+                fanout,
+                label,
+                self.engine_tx.clone(),
+            );
+            self.status_message = Some(if fanout {
+                "running draft SQL from chat (FANOUT)".into()
+            } else {
+                "running draft SQL from chat".into()
+            });
+        } else {
+            self.status_message = Some("no draft SQL to run".into());
+        }
+    }
+
+    fn connect_relay(&mut self, target: &str, addr: Option<String>) {
+        if let Some(peer) = resolve_connect_peer(&self.peers_pane.entries, target).cloned() {
+            let prev_addr = self.relay.addr;
+            let next_addr = match addr {
+                Some(addr_s) => match addr_s.parse() {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        self.status_message = Some(format!("invalid addr {addr_s}: {e}"));
+                        return;
+                    }
+                },
+                None => match peer.addr.as_deref().map(str::parse) {
+                    Some(Ok(parsed)) => parsed,
+                    Some(Err(e)) => {
+                        self.status_message = Some(format!(
+                            "peer {} has invalid addr {:?}: {e}",
+                            peer.name, peer.addr
+                        ));
+                        return;
+                    }
+                    None => prev_addr,
+                },
+            };
+            self.relay.fp_hex = peer.fp;
+            self.relay.pubkey_b64 = peer.pubkey_b64;
+            self.relay.addr = next_addr;
+            self.relay_hostname = None;
+            self.relay_os = None;
+            self.probe_relay_info();
+            self.status_message = Some(format!("relay → {} @ {next_addr}", peer.name));
+        } else {
+            self.relay.fp_hex = target.to_string();
+            self.relay_hostname = None;
+            self.relay_os = None;
+            if let Some(addr_s) = addr {
+                match addr_s.parse() {
+                    Ok(parsed) => {
+                        self.relay.addr = parsed;
+                        self.probe_relay_info();
+                        self.status_message = Some(format!("relay → {target} @ {addr_s}"));
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("invalid addr {addr_s}: {e}"));
+                    }
+                }
+            } else {
+                self.probe_relay_info();
+                self.status_message = Some(format!("relay fp → {target} (addr unchanged)"));
+            }
+        }
+    }
+
+    fn relay_display_name(&self) -> Option<String> {
+        self.peers_pane
+            .entries
+            .iter()
+            .find(|p| p.fp.eq_ignore_ascii_case(&self.relay.fp_hex))
+            .map(|p| p.name.clone())
+            .or_else(|| self.relay_hostname.clone())
+    }
+
+    fn chat_context(&self) -> ChatContext {
+        let fp_short: String = self.relay.fp_hex.chars().take(16).collect();
+        ChatContext {
+            relay_name: self.relay_display_name(),
+            relay_addr: self.relay.addr.to_string(),
+            relay_fp_short: fp_short,
+            relay_hostname: self.relay_hostname.clone(),
+            relay_os: self.relay_os.clone(),
+            fanout: self.fanout,
+            known_peers: self
+                .peers_pane
+                .entries
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+        }
+    }
+
+    fn probe_relay_info(&self) {
+        let relay = self.relay.clone();
+        let key_path = self.operator_key.clone();
+        let tx = self.engine_tx.clone();
+        let fp_hex = relay.fp_hex.clone();
+        tokio::spawn(async move {
+            let mut sink = CollectSink::default();
+            let outcome = bowery_cli::exec::sql(
+                key_path,
+                relay.addr,
+                relay.fp_hex,
+                relay.pubkey_b64,
+                Vec::new(),
+                "SELECT s.hostname, o.pretty_name FROM system_info s CROSS JOIN os_version o LIMIT 1"
+                    .to_string(),
+                Duration::from_secs(5),
+                false,
+                false,
+                &mut sink,
+            )
+            .await;
+            if outcome.is_ok()
+                && let Some(row) = sink.rows.first()
+            {
+                let text_at = |idx: usize| -> Option<String> {
+                    match row.values.get(idx).and_then(|v| v.value.as_ref()) {
+                        Some(bowery_proto::SqlValueKind::Text(s)) if !s.is_empty() => {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                let _ = tx
+                    .send(EngineEvent::RelayInfo {
+                        fp_hex,
+                        hostname: text_at(0),
+                        os: text_at(1),
+                    })
+                    .await;
+            }
+        });
+    }
+
     fn render_status_bar(&self, f: &mut Frame<'_>, area: Rect) {
         let fp_short: String = self.relay.fp_hex.chars().take(16).collect();
+        let relay_label = self.relay_display_name().unwrap_or(fp_short);
+        let scope = if self.fanout { "FANOUT" } else { "relay" };
         let txt = format!(
-            " bowery │ relay={}  ({})  │ {} ",
-            fp_short,
+            " bowery │ relay={relay_label} ({}) │ scope={scope} │ {} ",
             self.relay.addr,
             self.status_message
                 .as_deref()
@@ -1095,14 +1286,14 @@ impl App {
             }
         }
         match self.current_pane {
-            PaneId::Query => self.query_pane.render(f, area),
+            PaneId::Query => self.query_pane.render(f, area, self.fanout),
             PaneId::Alerts => self.alerts_pane.render(f, area),
             PaneId::Audit => self.audit_pane.render(f, area),
             PaneId::Silences => self.silences_pane.render(f, area),
             PaneId::Peers => self.peers_pane.render(f, area),
             PaneId::Doctor => self.doctor_pane.render(f, area),
             PaneId::Map => self.map_pane.render(f, area),
-            PaneId::Chat => self.chat_pane.render(f, area),
+            PaneId::Chat => self.chat_pane.render(f, area, self.fanout),
             PaneId::Help => self.help_pane.render(f, area),
         }
     }
@@ -1171,6 +1362,25 @@ fn save_history(history: &[String]) -> std::io::Result<()> {
     }
     let body = history.join("\n");
     std::fs::write(path, body)
+}
+
+fn resolve_connect_peer<'a>(
+    entries: &'a [bowery_cli::peers::Peer],
+    target: &str,
+) -> Option<&'a bowery_cli::peers::Peer> {
+    if let Some(by_name) = entries.iter().find(|p| p.name.eq_ignore_ascii_case(target)) {
+        return Some(by_name);
+    }
+    let needle = target.to_ascii_lowercase();
+    let mut matches = entries
+        .iter()
+        .filter(|p| p.fp.to_ascii_lowercase().starts_with(&needle));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
 }
 
 fn peers_add(name: &str, fp: &str, pubkey_b64: &str) -> anyhow::Result<()> {
@@ -1398,5 +1608,34 @@ mod pivot_tests {
             "SELECT a FROM b",
             "multi-line SQL must flatten; a newline would break the bar"
         );
+    }
+
+    #[test]
+    fn resolve_connect_peer_matches_name_and_unique_fp_prefix() {
+        use bowery_cli::peers::Peer;
+        let entries = vec![
+            Peer {
+                name: "hawk2".into(),
+                fp: "4d67ab3e1967351d000000000000000000000000000000000000000000000000".into(),
+                pubkey_b64: "pk1".into(),
+                addr: Some("100.117.62.35:9902".into()),
+            },
+            Peer {
+                name: "otter1".into(),
+                fp: "4d67ffff00000000000000000000000000000000000000000000000000000000".into(),
+                pubkey_b64: "pk2".into(),
+                addr: Some("100.105.157.53:9902".into()),
+            },
+        ];
+        assert_eq!(
+            resolve_connect_peer(&entries, "HAWK2").map(|p| p.name.as_str()),
+            Some("hawk2")
+        );
+        assert_eq!(
+            resolve_connect_peer(&entries, "4D67AB").map(|p| p.name.as_str()),
+            Some("hawk2")
+        );
+        assert!(resolve_connect_peer(&entries, "4d67").is_none());
+        assert!(resolve_connect_peer(&entries, "missing").is_none());
     }
 }

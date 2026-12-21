@@ -42,6 +42,9 @@ pub(crate) enum PaletteCommand {
     Schema {
         table: Option<String>,
     },
+    /// `:fanout [on|off]` — toggle or explicitly set fleet fan-out mode
+    /// for the Query and Chat panes.
+    Fanout(Option<bool>),
 }
 
 impl PaletteCommand {
@@ -53,11 +56,17 @@ impl PaletteCommand {
             "connect" => {
                 let target = parts
                     .next()
-                    .ok_or_else(|| "usage: :connect <fp_hex> [<host:port>]".to_string())?
+                    .ok_or_else(|| "usage: :connect <name|fp_hex> [<host:port>]".to_string())?
                     .to_string();
                 let addr = parts.next().map(str::to_string);
                 Ok(Self::Connect { target, addr })
             }
+            "fanout" => match parts.next() {
+                None => Ok(Self::Fanout(None)),
+                Some("on" | "true" | "1") => Ok(Self::Fanout(Some(true))),
+                Some("off" | "false" | "0") => Ok(Self::Fanout(Some(false))),
+                Some(_) => Err("usage: :fanout [on|off]".to_string()),
+            },
             "schema" => Ok(Self::Schema {
                 table: parts.next().map(str::to_string),
             }),
@@ -153,5 +162,22 @@ mod tests {
     fn parse_unknown() {
         let err = PaletteCommand::parse(":xyz").unwrap_err();
         assert!(err.contains("unknown command"));
+    }
+
+    #[test]
+    fn parse_fanout_variants() {
+        assert!(matches!(
+            PaletteCommand::parse(":fanout").unwrap(),
+            PaletteCommand::Fanout(None)
+        ));
+        assert!(matches!(
+            PaletteCommand::parse(":fanout on").unwrap(),
+            PaletteCommand::Fanout(Some(true))
+        ));
+        assert!(matches!(
+            PaletteCommand::parse(":fanout off").unwrap(),
+            PaletteCommand::Fanout(Some(false))
+        ));
+        assert!(PaletteCommand::parse(":fanout maybe").is_err());
     }
 }

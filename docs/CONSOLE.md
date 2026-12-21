@@ -449,12 +449,15 @@ verbs:
 
 | Command | What it does |
 |---|---|
-| `:connect <fp> [<host:port>]` | Switch the current relay |
+| `:connect <name|fp> [<host:port>]` | Switch the current relay (resolves name or unique fp prefix from `peers.toml`) |
+| `:fanout [on|off]` | Toggle or set fleet fan-out mode in Query/Chat (prepends `_agent_name`) |
 | `:peers add <name> <fp> <pubkey_b64>` | Append to `~/.bowery/peers.toml` |
 | `:peers remove <fp>` | Drop a peer from the manifest |
 | `:peers reload` | Re-read the manifest from disk |
 | `:export query <path>` | Dump the Query pane's last result as JSON |
 | `:quit` / `:q` | Exit cleanly |
+
+In the Query and Chat panes, press `f` (with an empty prompt) to toggle fan-out mode (or pass `--fanout` at startup). In the Chat pane, `x` runs the draft SQL with the current scope and `X` always runs it with fleet fan-out across all peers.
 
 Each command updates the status bar with a confirmation or an
 error message.

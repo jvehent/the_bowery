@@ -216,6 +216,8 @@ pub(crate) fn render_sink_detail(
     f.render_widget(block, area);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let show_agent_fp =
+        !row.agent_fp.is_empty() && sink.columns.first().map(String::as_str) == Some("_agent_name");
     for (i, col) in sink.columns.iter().enumerate() {
         let value = row
             .values
@@ -230,6 +232,9 @@ pub(crate) fn render_sink_detail(
             }
         } else {
             lines.push(kv(col, value));
+        }
+        if i == 0 && show_agent_fp {
+            lines.push(kv("agent_fp", hex_lower(&row.agent_fp)));
         }
     }
 

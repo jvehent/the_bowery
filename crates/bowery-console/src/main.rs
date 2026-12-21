@@ -89,6 +89,11 @@ struct Args {
     /// CPU threads for the chat model (`0` = auto-scale to host cores).
     #[arg(long, default_value_t = 0)]
     chat_threads: i32,
+
+    /// Start the Query and Chat panes in fleet fan-out mode (adds
+    /// `_agent_name` and runs SQL across the relay and all peers).
+    #[arg(long, default_value_t = false)]
+    fanout: bool,
 }
 
 fn main() -> Result<()> {
@@ -106,6 +111,7 @@ fn main() -> Result<()> {
     let chat_n_ctx = args.chat_n_ctx;
     let chat_gpu_layers = args.chat_gpu_layers;
     let chat_threads = args.chat_threads;
+    let fanout = args.fanout;
     let timeout = args.timeout;
     let agent_fp = args.agent_fp;
     let agent_pubkey_b64 = args.agent_pubkey_b64;
@@ -133,6 +139,7 @@ fn main() -> Result<()> {
         default_timeout: timeout,
         cluster_id,
         chat_backend,
+        fanout,
     };
 
     // Park stderr in a log file before taking the alternate screen.

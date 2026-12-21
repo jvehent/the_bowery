@@ -37,6 +37,59 @@ use crate::theme;
 /// the conversation itself in the model's context window.
 pub(crate) const SYSTEM_PROMPT: &str = include_str!("chat_system_prompt.txt");
 
+/// Live console context appended to [`SYSTEM_PROMPT`] so the model knows
+/// which host/OS it is querying and whether fan-out is enabled.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChatContext {
+    pub(crate) relay_name: Option<String>,
+    pub(crate) relay_addr: String,
+    pub(crate) relay_fp_short: String,
+    pub(crate) relay_hostname: Option<String>,
+    pub(crate) relay_os: Option<String>,
+    pub(crate) fanout: bool,
+    pub(crate) known_peers: Vec<String>,
+}
+
+/// Build the full system prompt with live `# Current Session` context.
+pub(crate) fn build_system_prompt(ctx: &ChatContext) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(SYSTEM_PROMPT);
+    out.push_str("\n\n# Current Session\n");
+    let relay_label = ctx
+        .relay_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let _ = write!(
+        out,
+        "- Connected relay: {relay_label} ({}, fp={}",
+        ctx.relay_addr, ctx.relay_fp_short
+    );
+    if let Some(host) = ctx.relay_hostname.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(out, ", host={host}");
+    }
+    if let Some(os) = ctx.relay_os.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(out, ", os={os}");
+    }
+    out.push_str(")\n");
+    if ctx.fanout {
+        out.push_str(
+            "- Query scope: FLEET FANOUT — queries run across the relay and all peers and \
+             automatically include `_agent_name`.\n",
+        );
+    } else {
+        out.push_str(
+            "- Query scope: SINGLE RELAY — queries run only on the connected relay. Press `X` \
+             or use `:fanout on` to query all peers, or `:connect <peer>` to switch relay.\n",
+        );
+    }
+    if !ctx.known_peers.is_empty() {
+        let _ = writeln!(out, "- Known peers: {}", ctx.known_peers.join(", "));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Turn {
     User(String),
@@ -85,6 +138,7 @@ impl ChatPane {
     pub(crate) fn submit(
         &mut self,
         line: &str,
+        ctx: &ChatContext,
         engine_tx: mpsc::Sender<EngineEvent>,
     ) -> Option<String> {
         if self.in_flight {
@@ -99,10 +153,10 @@ impl ChatPane {
         self.in_flight = true;
 
         // Snapshot the conversation for the backend. We seed every
-        // call with the system prompt — Gemma's template folds it
-        // into the first user turn (see `bowery_llm::chat`).
+        // call with the system prompt + live relay context — Gemma's
+        // template folds it into the first user turn (see `bowery_llm::chat`).
         let mut messages = Vec::with_capacity(self.turns.len() + 1);
-        messages.push(ChatMessage::system(SYSTEM_PROMPT));
+        messages.push(ChatMessage::system(build_system_prompt(ctx)));
         for turn in &self.turns {
             match turn {
                 Turn::User(s) => messages.push(ChatMessage::user(s.clone())),
@@ -149,13 +203,17 @@ impl ChatPane {
         self.draft_sql.take()
     }
 
-    pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect) {
+    pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect, fanout: bool) {
         let title = if self.in_flight {
             format!("Chat ({} · thinking…)", self.backend.name())
         } else if self.draft_sql.is_some() {
-            format!("Chat ({} · press x to run draft SQL)", self.backend.name())
+            format!(
+                "Chat ({} · press x run · X fanout · f toggle scope)",
+                self.backend.name()
+            )
         } else {
-            format!("Chat ({})", self.backend.name())
+            let scope = if fanout { "FANOUT" } else { "relay" };
+            format!("Chat ({} · {scope} · f toggle scope)", self.backend.name())
         };
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
@@ -172,7 +230,7 @@ impl ChatPane {
 
         f.render_widget(self.render_transcript(), chunks[0]);
         if self.draft_sql.is_some() && chunks.len() > 1 {
-            f.render_widget(self.render_draft(), chunks[1]);
+            f.render_widget(self.render_draft(fanout), chunks[1]);
         }
     }
 
@@ -182,9 +240,10 @@ impl ChatPane {
                 "Ask the bot to find something on the network.\n\
                  Examples:\n  • \"list every sshd process and its parent pid\"\n  \
                  • \"which binaries did we observe in the last hour?\"\n  \
-                 • \"what's in /etc/os-release?\"\n\n\
-                 The model proposes SQL; press `x` to run it against the \
-                 current relay (result lands in the Query pane).",
+                 • \"tell me if firefox is running on hawk2\"\n\n\
+                 The model proposes SQL; press `x` to run it (current scope), \
+                 `X` to run with FANOUT across all peers, `f` to toggle scope, \
+                 or `:connect <peer>` to switch relay.",
             )
             .style(theme::dim())
             .wrap(Wrap { trim: true });
@@ -224,15 +283,20 @@ impl ChatPane {
         Paragraph::new(lines).wrap(Wrap { trim: false })
     }
 
-    fn render_draft(&self) -> Paragraph<'static> {
+    fn render_draft(&self, fanout: bool) -> Paragraph<'static> {
         let sql = self
             .draft_sql
             .as_deref()
             .unwrap_or("(no draft)")
             .to_string();
+        let banner = if fanout {
+            "DRAFT SQL — press x to run (FANOUT: all peers) · f switch to single relay"
+        } else {
+            "DRAFT SQL — press x to run (relay only) · X to run with FANOUT (all peers)"
+        };
         let body = vec![
             Line::from(Span::styled(
-                "DRAFT SQL — press `x` to run against current relay",
+                banner,
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -300,5 +364,41 @@ mod tests {
     async fn pane_with_mock_backend_round_trips() {
         let pane = ChatPane::new(Arc::new(bowery_llm::MockChat));
         assert!(pane.turns.is_empty());
+    }
+
+    #[test]
+    fn system_prompt_includes_multi_os_tables_and_session_context() {
+        for needle in [
+            "windows_services",
+            "registry_autoruns",
+            "scheduled_tasks",
+            "LOWER(name) LIKE",
+        ] {
+            assert!(
+                SYSTEM_PROMPT.contains(needle),
+                "SYSTEM_PROMPT missing {needle}"
+            );
+        }
+        let ctx = ChatContext {
+            relay_name: Some("hawk2".into()),
+            relay_addr: "100.117.62.35:9902".into(),
+            relay_fp_short: "4d67ab3e1967351d".into(),
+            relay_hostname: Some("hawk2".into()),
+            relay_os: Some("Windows 11".into()),
+            fanout: true,
+            known_peers: vec!["otter1".into(), "legolas".into()],
+        };
+        let prompt = build_system_prompt(&ctx);
+        assert!(prompt.contains("# Current Session"));
+        assert!(prompt.contains("hawk2"));
+        assert!(prompt.contains("Windows 11"));
+        assert!(prompt.contains("FLEET FANOUT"));
+        assert!(prompt.contains("otter1, legolas"));
+
+        let single = build_system_prompt(&ChatContext {
+            fanout: false,
+            ..ctx
+        });
+        assert!(single.contains("SINGLE RELAY"));
     }
 }
