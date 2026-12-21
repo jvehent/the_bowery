@@ -413,22 +413,40 @@ mod windows_watcher {
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
         FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
-        FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, ReadDirectoryChangesW,
+        FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
     };
-    use windows_sys::Win32::System::IO::CancelIoEx;
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 
     use super::{FileRuleSpec, MonitorRules, file_name_of};
 
-    fn open_watch_dir(dir: &Path) -> std::io::Result<HANDLE> {
+    const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_SECURITY;
+
+    struct ArmedWatch {
+        dir_handle: usize,
+        event_handle: usize,
+        buf_addr: usize,
+        ov_addr: usize,
+        rules: Vec<FileRuleSpec>,
+    }
+
+    fn open_and_arm_watch_dir(dir: &Path, rules: Vec<FileRuleSpec>) -> std::io::Result<ArmedWatch> {
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_BACKUP_SEMANTICS` opens a directory handle.
+        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`
+        // opens an asynchronous directory watch handle.
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -436,14 +454,65 @@ mod windows_watcher {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                 ptr::null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE || h.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(h)
+        // SAFETY: Creates an unnamed manual-reset event object.
+        let ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if ev.is_null() {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Closing `h` on setup failure.
+            unsafe {
+                CloseHandle(h);
+            }
+            return Err(err);
+        }
+
+        let buf_ptr = Box::into_raw(Box::new([0u64; 1024]));
+        let ov_ptr = Box::into_raw(Box::new(OVERLAPPED {
+            hEvent: ev,
+            ..OVERLAPPED::default()
+        }));
+        // Issue the first `ReadDirectoryChangesW` IRP synchronously BEFORE returning so NTFS
+        // attaches its kernel change notification buffer before `Agent::start` returns.
+        // SAFETY: `buf_ptr` and `ov_ptr` are heap-pinned (`Box::into_raw`) and live until after
+        // `CancelIoEx` + `GetOverlappedResult` completes on the dedicated watcher thread.
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                h,
+                buf_ptr.cast::<c_void>(),
+                8192,
+                0,
+                NOTIFY_FILTER,
+                ptr::null_mut(),
+                ov_ptr,
+                None,
+            )
+        };
+        // SAFETY: Reading thread-local Win32 error immediately after `ReadDirectoryChangesW`.
+        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: No pending IRP exists when `ReadDirectoryChangesW` failed synchronously.
+            unsafe {
+                drop(Box::from_raw(ov_ptr));
+                drop(Box::from_raw(buf_ptr));
+                CloseHandle(ev);
+                CloseHandle(h);
+            }
+            return Err(err);
+        }
+
+        Ok(ArmedWatch {
+            dir_handle: h as usize,
+            event_handle: ev as usize,
+            buf_addr: buf_ptr as usize,
+            ov_addr: ov_ptr as usize,
+            rules,
+        })
     }
 
     fn classify_action(action: u32) -> Option<FileOp> {
@@ -526,15 +595,15 @@ mod windows_watcher {
                 .push(rule.clone());
         }
 
-        let mut opened: Vec<(usize, Vec<FileRuleSpec>)> = Vec::new();
+        let mut opened: Vec<ArmedWatch> = Vec::new();
         for (dir, dir_rules) in by_dir {
-            match open_watch_dir(&dir) {
-                Ok(h) => opened.push((h as usize, dir_rules)),
+            match open_and_arm_watch_dir(&dir, dir_rules) {
+                Ok(armed) => opened.push(armed),
                 Err(e) => {
                     warn!(
                         dir = %dir.display(),
                         error = %e,
-                        "cannot open directory for ReadDirectoryChangesW; rules in this directory are inactive"
+                        "cannot arm directory for ReadDirectoryChangesW; rules in this directory are inactive"
                     );
                 }
             }
@@ -555,13 +624,13 @@ mod windows_watcher {
         let mut handle_addrs = Vec::with_capacity(opened.len());
         let mut done_rxs = Vec::with_capacity(opened.len());
 
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_LAST_WRITE
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_SECURITY;
+        for armed in opened {
+            let h_addr = armed.dir_handle;
+            let ev_addr = armed.event_handle;
+            let buf_addr = armed.buf_addr;
+            let ov_addr = armed.ov_addr;
+            let dir_rules = armed.rules;
 
-        for (h_addr, dir_rules) in opened {
             handle_addrs.push(h_addr);
             let (done_tx, done_rx) = oneshot::channel::<()>();
             done_rxs.push(done_rx);
@@ -572,74 +641,99 @@ mod windows_watcher {
                 .name("bowery-win-filemon".into())
                 .spawn(move || {
                     let h = h_addr as HANDLE;
-                    let mut buf = vec![0u64; 1024]; // 8 KiB aligned buffer
-                    let buf_bytes = u32::try_from(buf.len() * 8).unwrap_or(8192);
-                    loop {
-                        if stop_flag.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    let ev = ev_addr as HANDLE;
+                    let buf_ptr = buf_addr as *mut [u64; 1024];
+                    let ov_ptr = ov_addr as *mut OVERLAPPED;
+                    'watch_loop: loop {
                         let mut returned: u32 = 0;
-                        // SAFETY: Synchronous `ReadDirectoryChangesW` on a dedicated thread;
-                        // unblocked on shutdown via `CancelIoEx(h, null)`.
-                        let ok = unsafe {
-                            ReadDirectoryChangesW(
-                                h,
-                                buf.as_mut_ptr().cast::<c_void>(),
-                                buf_bytes,
-                                0,
-                                filter,
-                                &raw mut returned,
-                                ptr::null_mut(),
-                                None,
-                            )
-                        };
+                        // Wait for the already-armed overlapped `ReadDirectoryChangesW` IRP.
+                        // SAFETY: `h` and `ov_ptr` are valid and live until loop exit.
+                        let ok = unsafe { GetOverlappedResult(h, ov_ptr, &raw mut returned, 1) };
                         if ok == 0 || stop_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        if returned == 0 {
-                            continue;
-                        }
-                        for (action, name) in parse_notify_records(&buf, returned as usize) {
-                            let Some(raw_op) = classify_action(action) else {
-                                continue;
-                            };
-                            for rule in &dir_rules {
-                                let Some(matched_op) = matches_win_rule(rule, &name, raw_op) else {
+                        if returned > 0 {
+                            // SAFETY: The IRP just completed, so the kernel is not writing `buf_ptr`.
+                            let records =
+                                parse_notify_records(unsafe { &*buf_ptr }, returned as usize);
+                            for (action, name) in records {
+                                let Some(raw_op) = classify_action(action) else {
                                     continue;
                                 };
-                                debug!(
-                                    rule = %rule.id,
-                                    path = %rule.path.display(),
-                                    op = ?matched_op,
-                                    "file change matched"
-                                );
-                                let change = Event::FileChange(FileChange {
-                                    path: rule.path.clone(),
-                                    op: matched_op,
-                                    ts: SystemTime::now(),
-                                });
-                                if tx_dir.blocking_send(change).is_err() {
-                                    // SAFETY: Closing directory handle before thread exit.
-                                    unsafe {
-                                        CloseHandle(h);
+                                for rule in &dir_rules {
+                                    let Some(matched_op) = matches_win_rule(rule, &name, raw_op)
+                                    else {
+                                        continue;
+                                    };
+                                    debug!(
+                                        rule = %rule.id,
+                                        path = %rule.path.display(),
+                                        op = ?matched_op,
+                                        "file change matched"
+                                    );
+                                    let change = Event::FileChange(FileChange {
+                                        path: rule.path.clone(),
+                                        op: matched_op,
+                                        ts: SystemTime::now(),
+                                    });
+                                    if tx_dir.blocking_send(change).is_err() {
+                                        break 'watch_loop;
                                     }
-                                    let _ = done_tx.send(());
-                                    return;
                                 }
                             }
                         }
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Reset manual event and re-arm the next overlapped IRP immediately.
+                        // SAFETY: `ev`, `buf_ptr`, and `ov_ptr` are valid and exclusively owned here.
+                        unsafe {
+                            ResetEvent(ev);
+                            *ov_ptr = OVERLAPPED {
+                                hEvent: ev,
+                                ..OVERLAPPED::default()
+                            };
+                            let rearmed = ReadDirectoryChangesW(
+                                h,
+                                buf_ptr.cast::<c_void>(),
+                                8192,
+                                0,
+                                NOTIFY_FILTER,
+                                ptr::null_mut(),
+                                ov_ptr,
+                                None,
+                            );
+                            if rearmed == 0 && GetLastError() != ERROR_IO_PENDING {
+                                break;
+                            }
+                        }
                     }
-                    // SAFETY: No other thread closes `h`; `CancelIoEx` runs before we exit or harmlessly fails.
+                    // Ensure no in-flight IRP still references `buf_ptr` / `ov_ptr` before freeing!
+                    let mut dummy: u32 = 0;
+                    // SAFETY: Cancels any pending IRP on `h`, drains completion, then frees heap buffers and closes handles.
                     unsafe {
+                        CancelIoEx(h, ptr::null());
+                        let _ = GetOverlappedResult(h, ov_ptr, &raw mut dummy, 1);
+                        drop(Box::from_raw(ov_ptr));
+                        drop(Box::from_raw(buf_ptr));
+                        CloseHandle(ev);
                         CloseHandle(h);
                     }
                     let _ = done_tx.send(());
                 });
 
             if spawn_res.is_err() {
-                // SAFETY: Thread failed to start; close handle immediately.
+                let mut dummy: u32 = 0;
+                // SAFETY: Thread failed to start; cancel armed IRP, drain completion, and free resources.
                 unsafe {
-                    CloseHandle(h_addr as HANDLE);
+                    let h = h_addr as HANDLE;
+                    let ov_ptr = ov_addr as *mut OVERLAPPED;
+                    CancelIoEx(h, ptr::null());
+                    let _ = GetOverlappedResult(h, ov_ptr, &raw mut dummy, 1);
+                    drop(Box::from_raw(ov_ptr));
+                    drop(Box::from_raw(buf_addr as *mut [u64; 1024]));
+                    CloseHandle(ev_addr as HANDLE);
+                    CloseHandle(h);
                 }
             }
         }

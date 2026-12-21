@@ -453,18 +453,19 @@ fn collect_windows_protected_inodes() -> HashSet<(u64, u64)> {
 
 #[cfg(unix)]
 fn collect_inodes_for_prefixes(prefixes: &[&str], include_ld: bool) -> HashSet<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-
     let mut set = HashSet::new();
     let mut record_path = |p: &std::path::Path| {
         if let Ok(md) = std::fs::metadata(p)
             && md.is_file()
+            && let Some(id) = bowery_platform::file_identity_for_path(p)
         {
-            set.insert((kernel_dev_from_stat_dev(md.dev()), md.ino()));
+            set.insert(id);
         }
     };
 
-    record_path(std::path::Path::new("/proc/self/exe"));
+    if let Ok(self_exe) = std::env::current_exe() {
+        record_path(&self_exe);
+    }
 
     for &entry in prefixes {
         if entry.ends_with('/') {
@@ -888,9 +889,11 @@ mod tests {
             "symlink must never be resolved into a BLOCKED_INODES entry"
         );
 
-        // Hardlink / direct inode to /proc/self/exe must also be rejected via
+        // Hardlink / direct inode to current_exe must also be rejected via
         // protected_exec_inodes().
-        let self_exe = std::fs::canonicalize("/proc/self/exe").unwrap();
+        let self_exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .unwrap();
         assert!(
             block_exec_by_inode_for(&self_exe.display().to_string(), "ep-self").is_none(),
             "the running binary's own inode must never be blockable"
