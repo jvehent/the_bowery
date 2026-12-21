@@ -56,10 +56,34 @@ pub fn names<'a>(exe_path: &'a str, args: &'a [String]) -> Vec<&'a str> {
     out
 }
 
-/// The last path component.
+/// The last path component (accepting both Unix `/` and Windows `\` separators).
 #[must_use]
 pub fn base_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Lowercased tool names from [`names`], also offering the stem stripped of
+/// Windows executable extensions (`.exe`, `.com`, `.cmd`, `.bat`) so rules
+/// match `C:\Windows\System32\VssAdmin.EXE`, `vssadmin.exe`, and `vssadmin`
+/// uniformly.
+#[must_use]
+pub fn normalized_tool_names(exe_path: &str, args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    for raw in names(exe_path, args) {
+        let lower = raw.to_ascii_lowercase();
+        if !out.contains(&lower) {
+            out.push(lower.clone());
+        }
+        for ext in [".exe", ".com", ".cmd", ".bat"] {
+            if let Some(stem) = lower.strip_suffix(ext)
+                && !stem.is_empty()
+                && !out.contains(&stem.to_string())
+            {
+                out.push(stem.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -113,6 +137,15 @@ mod tests {
     fn a_bare_name_is_its_own_basename() {
         assert_eq!(base_name("iptables"), "iptables");
         assert_eq!(base_name("/usr/sbin/iptables"), "iptables");
+        assert_eq!(
+            base_name(r"C:\Windows\System32\VssAdmin.EXE"),
+            "VssAdmin.EXE"
+        );
         assert_eq!(base_name(""), "");
+        let norm = normalized_tool_names(
+            r"C:\Windows\System32\VssAdmin.EXE",
+            &[r"C:\Windows\System32\VssAdmin.EXE".to_string()],
+        );
+        assert!(norm.contains(&"vssadmin".to_string()), "{norm:?}");
     }
 }

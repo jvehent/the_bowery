@@ -116,7 +116,7 @@ RUSTFLAGS='-C target-cpu=native' \
 
 <!-- BEGIN GENERATED: capabilities — edit crates/bowery-analysis/src/attack.rs, then BOWERY_UPDATE_DOCS=1 cargo test -p bowery-analysis -->
 
-The agent watches 7 kernel probes and scores what they produce against 73 detections, mapped onto 32 ATT&CK techniques — **12 covered well, 19 partially, 1 not at all**.
+The agent watches 7 kernel probes and scores what they produce against 79 detections, mapped onto 38 ATT&CK techniques — **12 covered well, 25 partially, 1 not at all**.
 
 **Initial Access** — 1 partial  
 Valid Accounts
@@ -124,17 +124,17 @@ Valid Accounts
 **Execution** — 2 partial  
 Unix Shell · Malicious File
 
-**Persistence** — 5 good, 3 partial  
-systemd Service · Cron · SSH Authorized Keys · Unix Shell Configuration Modification · Kernel Modules · Event Triggered Execution (udev rules) · Pluggable Authentication Modules · Compromise Host Software Binary
+**Persistence** — 5 good, 6 partial  
+systemd Service · Cron · SSH Authorized Keys · Unix Shell Configuration Modification · Kernel Modules · Event Triggered Execution (udev rules) · Pluggable Authentication Modules · Compromise Host Software Binary · Windows Service · Scheduled Task · Registry Run Keys / Startup Folder
 
 **Privilege Escalation** — 2 good, 1 partial  
 Sudo and Sudo Caching · Setuid and Setgid · Exploitation for Privilege Escalation
 
-**Defense Evasion** — 2 good, 4 partial  
-Clear Linux or Mac System Logs · Dynamic Linker Hijacking · Disable or Modify Tools · Disable or Modify System Firewall · Process Injection · File Deletion
+**Defense Evasion** — 2 good, 5 partial  
+Clear Linux or Mac System Logs · Dynamic Linker Hijacking · Disable or Modify Tools · Disable or Modify System Firewall · Process Injection · File Deletion · System Binary Proxy Execution
 
-**Credential Access** — 3 good  
-/etc/passwd and /etc/shadow · Credentials In Files · Private Keys
+**Credential Access** — 3 good, 1 partial  
+/etc/passwd and /etc/shadow · Credentials In Files · Private Keys · LSASS Memory and Registry Hives
 
 **Discovery** — 3 partial  
 Account Discovery · System Information Discovery · System Network Connections Discovery
@@ -145,8 +145,8 @@ SSH · Application Access Token
 **Command and Control** — 2 partial, 1 uncovered  
 Ingress Tool Transfer · Web Protocols · Protocol Tunneling
 
-**Impact** — 1 partial  
-Data Encrypted for Impact
+**Impact** — 2 partial  
+Data Encrypted for Impact · Inhibit System Recovery
 
 Every entry names what it *misses* as well as what it catches, and there is deliberately no grade above "good": no host sensor covers a technique completely, and a map claiming otherwise invites an operator to stop looking. Per-technique detail is in [`docs/ATTACK-COVERAGE.md`](docs/ATTACK-COVERAGE.md), generated from the same table.
 

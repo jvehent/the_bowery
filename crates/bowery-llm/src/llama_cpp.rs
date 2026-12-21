@@ -61,8 +61,13 @@ pub struct LlamaCppConfig {
 
 impl Default for LlamaCppConfig {
     fn default() -> Self {
+        #[cfg(windows)]
+        let default_model =
+            PathBuf::from(r"C:\ProgramData\Bowery\models\qwen3-0.6b-instruct-q4_k_m.gguf");
+        #[cfg(not(windows))]
+        let default_model = PathBuf::from("/var/lib/bowery/models/qwen3-0.6b-instruct-q4_k_m.gguf");
         Self {
-            model_path: PathBuf::from("/var/lib/bowery/models/qwen3-0.6b-instruct-q4_k_m.gguf"),
+            model_path: default_model,
             n_ctx: 4096,
             n_threads: 0,
             n_gpu_layers: 0,

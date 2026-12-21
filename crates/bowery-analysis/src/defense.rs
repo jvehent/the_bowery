@@ -94,6 +94,18 @@ const SECURITY_SERVICES: &[&str] = &[
     "rsyslog",
     "systemd-journald",
     "sysstat",
+    // Windows host-defense, telemetry, and Bowery services (lowercased):
+    "windefend",
+    "sense",
+    "wdnisdrv",
+    "wdnissvc",
+    "mpssvc",
+    "eventlog",
+    "sysmon",
+    "sysmon64",
+    "wscsvc",
+    "boweryagent",
+    "bowery-agent",
 ];
 
 /// The verbs that take a service away.
@@ -129,11 +141,10 @@ pub fn classify(program: &str, args: &[String]) -> Option<DefenseHit> {
     // argv[0] is the program itself; the operands are what follow.
     let operands: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     // Every name it answers to, because `/usr/sbin/iptables` resolves to
-    // `xtables-nft-multi` and only argv[0] still says which tool that
-    // is. See `crate::invocation`.
-    crate::invocation::names(program, args)
+    // `xtables-nft-multi` and Windows tools carry `C:\...\foo.exe`.
+    crate::invocation::normalized_tool_names(program, args)
         .into_iter()
-        .find_map(|name| classify_named(name, &operands))
+        .find_map(|name| classify_named(&name, &operands))
 }
 
 fn classify_named(name: &str, operands: &[&str]) -> Option<DefenseHit> {
@@ -145,7 +156,11 @@ fn classify_named(name: &str, operands: &[&str]) -> Option<DefenseHit> {
         "nft" => nft(operands),
         "ufw" => ufw(operands),
         "firewall-cmd" => firewall_cmd(operands),
+        "netsh" => netsh(operands),
         "systemctl" | "service" => service_control(name, operands),
+        "sc" => windows_sc(operands),
+        "net" | "net1" => windows_net_stop(operands),
+        "powershell" | "pwsh" => powershell_defense(operands),
         "setenforce" => setenforce(operands),
         "aa-disable" | "aa-teardown" => Some(DefenseHit {
             rule_id: MAC_RULE_ID,
@@ -301,6 +316,125 @@ fn setenforce(operands: &[&str]) -> Option<DefenseHit> {
     })
 }
 
+fn netsh(operands: &[&str]) -> Option<DefenseHit> {
+    // Only wholesale profile disable (`netsh advfirewall set <profile> state off`
+    // or `netsh firewall set opmode disable`), never `advfirewall firewall add rule`.
+    let low: Vec<String> = operands.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let joined = low.join(" ");
+    if low.first().map(String::as_str) == Some("advfirewall")
+        && low.get(1).map(String::as_str) == Some("set")
+        && low.contains(&"state".to_string())
+        && low.contains(&"off".to_string())
+    {
+        let profile = low.get(2).map_or("firewall", String::as_str);
+        return Some(DefenseHit {
+            rule_id: FIREWALL_RULE_ID,
+            why: format!(
+                "Windows Defender Firewall profile `{profile}` was switched off via `netsh advfirewall`"
+            ),
+            severity_pct: 90,
+        });
+    }
+    if joined.contains("firewall set opmode") && joined.contains("disable") {
+        return Some(DefenseHit {
+            rule_id: FIREWALL_RULE_ID,
+            why: "Windows Firewall was disabled wholesale via `netsh firewall set opmode disable`"
+                .to_string(),
+            severity_pct: 90,
+        });
+    }
+    None
+}
+
+fn windows_sc(operands: &[&str]) -> Option<DefenseHit> {
+    // `sc [\\server] <stop|delete|config> <ServiceName> [start= disabled]`
+    let mut args = operands.iter().copied().peekable();
+    if args.peek().is_some_and(|s| s.starts_with(r"\\")) {
+        let _ = args.next();
+    }
+    let verb = args.next()?.to_ascii_lowercase();
+    let svc_raw = args.next()?;
+    let svc_low = unit_stem(svc_raw).to_ascii_lowercase();
+    if !SECURITY_SERVICES.contains(&svc_low.as_str()) {
+        return None;
+    }
+    match verb.as_str() {
+        "stop" | "delete" => Some(DefenseHit {
+            rule_id: SERVICE_RULE_ID,
+            why: format!(
+                "Windows security/telemetry service `{svc_raw}` was targeted with `sc {verb}`"
+            ),
+            severity_pct: 90,
+        }),
+        "config" => {
+            let rest = args.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            (rest.contains("start= disabled") || rest.contains("start=disabled")).then(|| {
+                DefenseHit {
+                    rule_id: SERVICE_RULE_ID,
+                    why: format!(
+                        "Windows security/telemetry service `{svc_raw}` was disabled via `sc config`"
+                    ),
+                    severity_pct: 90,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn windows_net_stop(operands: &[&str]) -> Option<DefenseHit> {
+    let verb = operands.first()?;
+    if !verb.eq_ignore_ascii_case("stop") {
+        return None;
+    }
+    let target = operands.get(1)?;
+    let low = target.trim_matches('"').to_ascii_lowercase();
+    let matched = SECURITY_SERVICES.contains(&low.as_str())
+        || matches!(
+            low.as_str(),
+            "windows defender antivirus service"
+                | "windows event log"
+                | "windows defender firewall"
+                | "the bowery agent"
+        );
+    matched.then(|| DefenseHit {
+        rule_id: SERVICE_RULE_ID,
+        why: format!("Windows security/telemetry service `{target}` was stopped via `net stop`"),
+        severity_pct: 90,
+    })
+}
+
+fn powershell_defense(operands: &[&str]) -> Option<DefenseHit> {
+    let joined = operands.join(" ").to_ascii_lowercase();
+    if joined.contains("set-mppreference")
+        && (joined.contains("-disablerealtimemonitoring")
+            || joined.contains("-disablebehaviormonitoring")
+            || joined.contains("-disableioavprotection")
+            || joined.contains("-disabletamperprotection"))
+        && (joined.contains("$true") || joined.contains(" 1"))
+    {
+        return Some(DefenseHit {
+            rule_id: SERVICE_RULE_ID,
+            why:
+                "Windows Defender real-time/behavior protection was disabled via `Set-MpPreference`"
+                    .to_string(),
+            severity_pct: 90,
+        });
+    }
+    if joined.contains("set-netfirewallprofile")
+        && joined.contains("-enabled")
+        && (joined.contains("false") || joined.contains(" 0"))
+    {
+        return Some(DefenseHit {
+            rule_id: FIREWALL_RULE_ID,
+            why: "Windows Defender Firewall profile was disabled via `Set-NetFirewallProfile`"
+                .to_string(),
+            severity_pct: 90,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +492,77 @@ mod tests {
             Some(FIREWALL_RULE_ID)
         );
         assert_eq!(hit("nft", &["nft", "list", "ruleset"]), None);
+    }
+
+    #[test]
+    fn windows_firewall_and_defender_tampering_fire_while_single_rules_stay_quiet() {
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\netsh.exe",
+                &[
+                    "netsh.exe",
+                    "advfirewall",
+                    "set",
+                    "allprofiles",
+                    "state",
+                    "off"
+                ]
+            )
+            .map(|h| h.rule_id),
+            Some(FIREWALL_RULE_ID)
+        );
+        // Adding one firewall rule is routine installer/admin activity and must NOT fire.
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\netsh.exe",
+                &[
+                    "netsh",
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=Bowery",
+                    "dir=in",
+                    "action=allow"
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\sc.exe",
+                &["sc.exe", "stop", "WinDefend"]
+            )
+            .map(|h| h.rule_id),
+            Some(SERVICE_RULE_ID)
+        );
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\sc.exe",
+                &["sc.exe", "config", "BoweryAgent", "start=", "disabled"]
+            )
+            .map(|h| h.rule_id),
+            Some(SERVICE_RULE_ID)
+        );
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\sc.exe",
+                &["sc.exe", "query", "WinDefend"]
+            ),
+            None
+        );
+        assert_eq!(
+            hit(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                &[
+                    "powershell.exe",
+                    "-Command",
+                    "Set-MpPreference -DisableRealtimeMonitoring $true"
+                ]
+            )
+            .map(|h| h.rule_id),
+            Some(SERVICE_RULE_ID)
+        );
     }
 
     #[test]

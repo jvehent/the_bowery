@@ -276,6 +276,49 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetSidSubAuthorityCount(p_sid: *mut c_void) -> *mut u8;
     fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: u32) -> *mut u32;
+    fn OpenSCManagerW(
+        machine_name: *const u16,
+        database_name: *const u16,
+        desired_access: u32,
+    ) -> Handle;
+    fn CloseServiceHandle(sc_object: Handle) -> i32;
+    fn EnumServicesStatusExW(
+        sc_manager: Handle,
+        info_level: u32,
+        service_type: u32,
+        service_state: u32,
+        services: *mut u8,
+        buf_size: u32,
+        bytes_needed: *mut u32,
+        services_returned: *mut u32,
+        resume_handle: *mut u32,
+        group_name: *const u16,
+    ) -> i32;
+    fn OpenServiceW(sc_manager: Handle, service_name: *const u16, desired_access: u32) -> Handle;
+    fn QueryServiceConfigW(
+        service: Handle,
+        service_config: *mut u8,
+        buf_size: u32,
+        bytes_needed: *mut u32,
+    ) -> i32;
+    fn RegOpenKeyExW(
+        h_key: Handle,
+        sub_key: *const u16,
+        options: u32,
+        sam_desired: u32,
+        phk_result: *mut Handle,
+    ) -> i32;
+    fn RegEnumValueW(
+        h_key: Handle,
+        index: u32,
+        value_name: *mut u16,
+        cch_value_name: *mut u32,
+        reserved: *mut u32,
+        val_type: *mut u32,
+        data: *mut u8,
+        cb_data: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(h_key: Handle) -> i32;
 }
 
 fn wide_slice_to_string(buf: &[u16]) -> String {
@@ -1139,6 +1182,384 @@ pub(crate) fn collect_kernel_modules() -> Vec<WinDriverRow> {
                 name,
                 address: format!("0x{:016x}", base as usize),
             });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// windows_services & registry_autoruns
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct ServiceStatusProcess {
+    service_type: u32,
+    current_state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_specific_exit_code: u32,
+    check_point: u32,
+    wait_hint: u32,
+    process_id: u32,
+    service_flags: u32,
+}
+
+#[repr(C)]
+struct EnumServiceStatusProcessW {
+    service_name: *mut u16,
+    display_name: *mut u16,
+    service_status_process: ServiceStatusProcess,
+}
+
+#[repr(C)]
+struct QueryServiceConfigStructW {
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    binary_path_name: *mut u16,
+    load_order_group: *mut u16,
+    tag_id: u32,
+    dependencies: *mut u16,
+    service_start_name: *mut u16,
+    display_name: *mut u16,
+}
+
+pub(crate) struct WinServiceRow {
+    pub name: String,
+    pub display_name: String,
+    pub state: String,
+    pub start_type: Option<String>,
+    pub service_type: String,
+    pub pid: Option<i64>,
+    pub binary_path: Option<String>,
+    pub account: Option<String>,
+}
+
+fn service_state_str(state: u32) -> &'static str {
+    match state {
+        1 => "stopped",
+        2 => "start_pending",
+        3 => "stop_pending",
+        4 => "running",
+        5 => "continue_pending",
+        6 => "pause_pending",
+        7 => "paused",
+        _ => "unknown",
+    }
+}
+
+fn service_start_type_str(st: u32) -> &'static str {
+    match st {
+        0 => "boot",
+        1 => "system",
+        2 => "auto",
+        3 => "manual",
+        4 => "disabled",
+        _ => "unknown",
+    }
+}
+
+fn service_type_str(ty: u32) -> &'static str {
+    if ty & 0x10 != 0 {
+        "own_process"
+    } else if ty & 0x20 != 0 {
+        "share_process"
+    } else if ty & 0x01 != 0 {
+        "kernel_driver"
+    } else if ty & 0x02 != 0 {
+        "fs_driver"
+    } else {
+        "other"
+    }
+}
+
+fn query_one_service_config(
+    scm: Handle,
+    service_name: *const u16,
+    cfg_buf: &mut [u64],
+) -> (Option<String>, Option<String>, Option<String>) {
+    const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    // SAFETY: `service_name` is a valid NUL-terminated UTF-16 string.
+    let svc = unsafe { OpenServiceW(scm, service_name, SERVICE_QUERY_CONFIG) };
+    if svc.is_null() {
+        return (None, None, None);
+    }
+    let mut start_type = None;
+    let mut binary_path = None;
+    let mut account = None;
+    let mut cfg_needed = 0u32;
+    let cfg_cb = u32::try_from(cfg_buf.len() * 8).unwrap_or(8192);
+    // SAFETY: `cfg_buf` is 8-byte aligned and `cfg_cb` bytes long.
+    if unsafe {
+        QueryServiceConfigW(
+            svc,
+            cfg_buf.as_mut_ptr().cast::<u8>(),
+            cfg_cb,
+            &raw mut cfg_needed,
+        )
+    } != 0
+    {
+        // SAFETY: `QueryServiceConfigW` populated `QueryServiceConfigStructW` at `cfg_buf`.
+        let qsc = unsafe { &*(cfg_buf.as_ptr().cast::<QueryServiceConfigStructW>()) };
+        start_type = Some(service_start_type_str(qsc.start_type).to_string());
+        // SAFETY: String pointers inside `QueryServiceConfigStructW` point into `cfg_buf`.
+        let bin = unsafe { wide_ptr_to_string(qsc.binary_path_name) };
+        if !bin.is_empty() {
+            binary_path = Some(bin);
+        }
+        // SAFETY: `service_start_name` points into `cfg_buf`.
+        let acct = unsafe { wide_ptr_to_string(qsc.service_start_name) };
+        if !acct.is_empty() {
+            account = Some(acct);
+        }
+    }
+    // SAFETY: Closing `svc` opened above.
+    unsafe {
+        CloseServiceHandle(svc);
+    }
+    (start_type, binary_path, account)
+}
+
+pub(crate) fn collect_windows_services() -> Vec<WinServiceRow> {
+    const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+    const SC_ENUM_PROCESS_INFO: u32 = 0;
+    const SERVICE_WIN32: u32 = 0x0000_0030;
+    const SERVICE_STATE_ALL: u32 = 0x0000_0003;
+
+    // SAFETY: Null machine and database names open the local active SCM database.
+    let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ENUMERATE_SERVICE) };
+    if scm.is_null() {
+        return Vec::new();
+    }
+
+    let mut needed = 0u32;
+    let mut returned = 0u32;
+    let mut resume = 0u32;
+    // SAFETY: Probing required byte buffer size for all Win32 services.
+    unsafe {
+        let _ = EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            ptr::null_mut(),
+            0,
+            &raw mut needed,
+            &raw mut returned,
+            &raw mut resume,
+            ptr::null(),
+        );
+    }
+    if needed == 0 {
+        // SAFETY: Closing `scm` opened above.
+        unsafe {
+            CloseServiceHandle(scm);
+        }
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u64; ((needed as usize) + 2048).div_ceil(8)];
+    let cb = u32::try_from(buf.len() * 8).unwrap_or(needed);
+    resume = 0;
+    // SAFETY: `buf` is 8-byte aligned and holds `cb` bytes.
+    let ok = unsafe {
+        EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            buf.as_mut_ptr().cast::<u8>(),
+            cb,
+            &raw mut needed,
+            &raw mut returned,
+            &raw mut resume,
+            ptr::null(),
+        )
+    };
+    if ok == 0 || returned == 0 {
+        // SAFETY: Closing `scm` opened above.
+        unsafe {
+            CloseServiceHandle(scm);
+        }
+        return Vec::new();
+    }
+
+    let entries = buf.as_ptr().cast::<EnumServiceStatusProcessW>();
+    let mut out = Vec::with_capacity(returned as usize);
+    let mut cfg_buf = vec![0u64; 1024]; // 8 KiB reused buffer
+
+    for i in 0..(returned as usize) {
+        // SAFETY: `i < returned` populated by `EnumServicesStatusExW`.
+        let entry = unsafe { &*entries.add(i) };
+        if entry.service_name.is_null() {
+            continue;
+        }
+        // SAFETY: `service_name` and `display_name` are NUL-terminated UTF-16 strings inside `buf`.
+        let name = unsafe { wide_ptr_to_string(entry.service_name) };
+        // SAFETY: `display_name` is inside `buf` (or null).
+        let display_name = unsafe { wide_ptr_to_string(entry.display_name) };
+        let state = service_state_str(entry.service_status_process.current_state).to_string();
+        let service_type = service_type_str(entry.service_status_process.service_type).to_string();
+        let pid = if entry.service_status_process.process_id > 0 {
+            Some(i64::from(entry.service_status_process.process_id))
+        } else {
+            None
+        };
+
+        let (start_type, binary_path, account) =
+            query_one_service_config(scm, entry.service_name, &mut cfg_buf);
+
+        out.push(WinServiceRow {
+            name,
+            display_name,
+            state,
+            start_type,
+            service_type,
+            pid,
+            binary_path,
+            account,
+        });
+    }
+
+    // SAFETY: Closing `scm` opened above.
+    unsafe {
+        CloseServiceHandle(scm);
+    }
+    out
+}
+
+pub(crate) struct WinAutorunRow {
+    pub hive: String,
+    pub key_path: String,
+    pub name: String,
+    pub command: String,
+}
+
+const HKEY_CURRENT_USER: Handle = (-0x7FFF_FFFF_isize) as Handle;
+const HKEY_LOCAL_MACHINE: Handle = (-0x7FFF_FFFE_isize) as Handle;
+
+const AUTORUN_KEYS: &[(&str, Handle, &str, Option<&[&str]>)] = &[
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        None,
+    ),
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        None,
+    ),
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        None,
+    ),
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+        None,
+    ),
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+        None,
+    ),
+    (
+        "HKLM",
+        HKEY_LOCAL_MACHINE,
+        r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        Some(&["Shell", "Userinit"]),
+    ),
+    (
+        "HKCU",
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        None,
+    ),
+    (
+        "HKCU",
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        None,
+    ),
+    (
+        "HKCU",
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+        None,
+    ),
+];
+
+pub(crate) fn collect_registry_autoruns() -> Vec<WinAutorunRow> {
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    let mut out = Vec::new();
+    let mut name_buf = vec![0u16; 1024];
+    let mut data_buf = vec![0u16; 4096];
+
+    for &(hive_label, root, subkey, filter_names) in AUTORUN_KEYS {
+        let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+        let mut hkey: Handle = ptr::null_mut();
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16; `hkey` receives the opened registry key.
+        if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &raw mut hkey) } != 0
+            || hkey.is_null()
+        {
+            continue;
+        }
+
+        for idx in 0..512u32 {
+            let mut cch_name = u32::try_from(name_buf.len()).unwrap_or(1024);
+            let mut cb_data = u32::try_from(data_buf.len() * 2).unwrap_or(8192);
+            let mut val_type = 0u32;
+            // SAFETY: Buffers and sizes match `name_buf` (in `u16` chars) and `data_buf` (in bytes).
+            let status = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &raw mut cch_name,
+                    ptr::null_mut(),
+                    &raw mut val_type,
+                    data_buf.as_mut_ptr().cast::<u8>(),
+                    &raw mut cb_data,
+                )
+            };
+            if status != 0 {
+                break;
+            }
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                continue;
+            }
+            let val_name =
+                String::from_utf16_lossy(&name_buf[..(cch_name as usize).min(name_buf.len())]);
+            if let Some(allowed) = filter_names
+                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&val_name))
+            {
+                continue;
+            }
+            let u16_count = ((cb_data as usize) / 2).min(data_buf.len());
+            let command = wide_slice_to_string(&data_buf[..u16_count]);
+            if command.is_empty() {
+                continue;
+            }
+            out.push(WinAutorunRow {
+                hive: hive_label.to_string(),
+                key_path: subkey.to_string(),
+                name: val_name,
+                command,
+            });
+        }
+
+        // SAFETY: Closing `hkey` opened via `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(hkey);
         }
     }
     out

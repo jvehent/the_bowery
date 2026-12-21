@@ -45,3 +45,4 @@
 - [Security Architecture & Threat Model](reference/security-model.md)
 - [Troubleshooting & Diagnostic Runbooks](reference/troubleshooting.md)
 - [Frequently Asked Questions & Glossary](reference/faq.md)
+- [Windows Agents & Multi-OS Fleets](deployment/windows-and-multi-os.md)

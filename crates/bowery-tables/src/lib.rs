@@ -26,12 +26,15 @@ pub mod mounts;
 pub mod os_version;
 pub mod process_open_sockets;
 pub mod processes;
+pub mod registry_autoruns;
+pub mod scheduled_tasks;
 pub mod system_info;
 pub mod systemd_units;
 pub mod users;
 mod utmp;
 #[cfg(windows)]
 mod win32;
+pub mod windows_services;
 
 use rusqlite::Connection;
 use thiserror::Error;
@@ -95,5 +98,8 @@ pub fn default_tables() -> Vec<Box<dyn BoweryTable>> {
         Box::new(last::LastTable),
         Box::new(systemd_units::SystemdUnitsTable),
         Box::new(crontab::CrontabTable),
+        Box::new(windows_services::WindowsServicesTable),
+        Box::new(registry_autoruns::RegistryAutorunsTable),
+        Box::new(scheduled_tasks::ScheduledTasksTable),
     ]
 }

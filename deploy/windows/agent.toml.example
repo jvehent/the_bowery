@@ -49,6 +49,16 @@ invocation_threshold = 0.7
 queue_capacity       = 32
 request_deadline     = "10s"
 
+# Uncomment to enable local on-device Qwen3 / Gemma 4 alert triage via llama.cpp
+# (fetch models with `bowery.exe model list` / `bowery.exe model fetch <name>`):
+# [llm.llama_cpp]
+# model_path   = 'C:\ProgramData\Bowery\models\qwen3-0.6b-instruct-q4_k_m.gguf'
+# n_ctx        = 4096
+# n_threads    = 0
+# n_gpu_layers = 0
+# max_tokens   = 256
+# temperature  = 0.2
+
 [sql]
 # Set to true only if you want `SELECT cmdline FROM processes` populated over SQL.
 expose_cmdline = false

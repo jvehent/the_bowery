@@ -78,6 +78,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
         run: cargo test --workspace --all-targets --locked
+      - name: YARA engine tests (vendored libyara)
+        run: cargo test -p bowery-yara --features engine --locked
       - name: Doc tests
         run: cargo test --workspace --doc --locked
       - name: Release binaries (agent + operator suite + dropbox)
@@ -100,6 +102,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
         run: cargo test --workspace --all-targets --locked
+      - name: YARA engine tests (vendored libyara)
+        run: cargo test -p bowery-yara --features engine --locked
       - name: Doc tests
         run: cargo test --workspace --doc --locked
       - name: Release binaries (operator suite + dropbox + agent)

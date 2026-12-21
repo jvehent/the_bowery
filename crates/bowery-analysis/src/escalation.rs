@@ -201,6 +201,16 @@ const RECON: &[&str] = &[
     "getent",
     "getcap",
     "sestatus",
+    // Windows host/domain/session discovery tools:
+    "ipconfig",
+    "systeminfo",
+    "tasklist",
+    "nltest",
+    "quser",
+    "qwinsta",
+    "qprocess",
+    "cmdkey",
+    "klist",
 ];
 
 /// A run of reconnaissance from one process.
@@ -251,7 +261,12 @@ impl DiscoveryTracker {
         exe_or_comm: &str,
         now: Instant,
     ) -> Option<DiscoveryBurst> {
-        let name = exe_or_comm.rsplit('/').next().unwrap_or(exe_or_comm);
+        let base = exe_or_comm
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(exe_or_comm);
+        let lower = base.to_ascii_lowercase();
+        let name = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
         if !RECON.contains(&name) {
             return None;
         }

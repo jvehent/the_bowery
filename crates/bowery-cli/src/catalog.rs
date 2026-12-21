@@ -174,6 +174,21 @@ pub const TABLES: &[Table] = &[
         columns: "name, type, description, exec_start, path",
     },
     Table {
+        name: "windows_services",
+        about: "Windows SCM services, startup modes, binary paths, and service accounts",
+        columns: "name, display_name, state, start_type, service_type, pid, binary_path, account",
+    },
+    Table {
+        name: "registry_autoruns",
+        about: "Windows Registry logon/startup persistence (Run, RunOnce, Policies, Winlogon)",
+        columns: "hive, key_path, name, command",
+    },
+    Table {
+        name: "scheduled_tasks",
+        about: "Windows Task Scheduler definitions and the commands each <Exec> action runs",
+        columns: "path, name, author, run_as, command, arguments",
+    },
+    Table {
         name: "users",
         about: "local accounts from /etc/passwd",
         columns: "username, uid, gid, gecos, directory, shell",
@@ -314,9 +329,14 @@ pub const EXAMPLES: &[Example] = &[
     },
     Example {
         question: "What persistence is configured on this host?",
-        sql: "SELECT user, command, path FROM crontab \
+        sql: "SELECT user AS owner, command, path FROM crontab \
               UNION ALL SELECT 'systemd', exec_start, path FROM systemd_units \
-              WHERE exec_start IS NOT NULL AND exec_start <> ''",
+              WHERE exec_start IS NOT NULL AND exec_start <> '' \
+              UNION ALL SELECT COALESCE(account, 'scm'), binary_path, name FROM windows_services \
+              WHERE start_type = 'auto' AND binary_path IS NOT NULL \
+              UNION ALL SELECT hive, command, key_path || '\\' || name FROM registry_autoruns \
+              UNION ALL SELECT COALESCE(run_as, 'task'), command || ' ' || COALESCE(arguments, ''), path \
+              FROM scheduled_tasks",
     },
     Example {
         question: "Which running process is rare on this host? (join live to history)",

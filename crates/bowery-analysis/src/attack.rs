@@ -188,6 +188,41 @@ pub const TECHNIQUES: &[Technique] = &[
               checked — there is no filesystem sweep — and only packaged ones, so a \
               rewritten `/usr/local` binary is `Unpackaged`, not a mismatch",
     },
+    Technique {
+        id: "T1543.003",
+        name: "Create or Modify System Process: Windows Service",
+        tactic: "Persistence",
+        coverage: Coverage::Partial,
+        rules: &["persist.windows_service_cli"],
+        gap: "catches CLI service registration via `sc.exe create` and PowerShell \
+              `New-Service`. An implant calling `CreateServiceW` or writing \
+              `HKLM\\SYSTEM\\CurrentControlSet\\Services` directly in-process execs no \
+              helper, though the resulting service remains queryable in the \
+              `windows_services` SQL table",
+    },
+    Technique {
+        id: "T1053.005",
+        name: "Scheduled Task/Job: Scheduled Task",
+        tactic: "Persistence",
+        coverage: Coverage::Partial,
+        rules: &["persist.windows_scheduled_task"],
+        gap: "catches CLI registration via `schtasks.exe /create`. Tasks registered \
+              through the `ITaskService` COM RPC interface directly in-process emit no \
+              `schtasks.exe` exec, though their XML definitions under \
+              `System32\\Tasks` remain visible in the `scheduled_tasks` SQL table",
+    },
+    Technique {
+        id: "T1547.001",
+        name: "Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder",
+        tactic: "Persistence",
+        coverage: Coverage::Partial,
+        rules: &["persist.windows_registry_run"],
+        gap: "catches `reg.exe add` targeting `Run`, `RunOnce`, `Policies\\Explorer\\Run`, \
+              and `Winlogon`. Direct Win32 `RegSetValueExW` API writes from inside an \
+              implant produce no `reg.exe` exec because the Windows ETW sensor does not \
+              subscribe to high-volume kernel registry traces; live keys remain \
+              queryable via `registry_autoruns`",
+    },
     // -- Privilege Escalation ----------------------------------------------
     Technique {
         id: "T1548.003",
@@ -317,6 +352,18 @@ pub const TECHNIQUES: &[Technique] = &[
               Ordinary non-lure files deleted without ever being executed, or deleted after \
               a process exited, remain invisible",
     },
+    Technique {
+        id: "T1218",
+        name: "System Binary Proxy Execution",
+        tactic: "Defense Evasion",
+        coverage: Coverage::Partial,
+        rules: &["defense_evasion.windows_lolbin_proxy"],
+        gap: "covers high-signal remote/scriptlet proxy invocations of `mshta`, \
+              `rundll32` (`javascript:` / `mshtml`), `regsvr32` (`scrobj.dll` / `/i:http`), \
+              and quiet remote-URL `msiexec`. Local DLL loads via `rundll32 my.dll,Entry` \
+              without scriptlet monikers are deliberately excluded from this rule because \
+              Windows shell extensions invoke `rundll32` constantly",
+    },
     // -- Credential Access -------------------------------------------------
     Technique {
         id: "T1003.008",
@@ -372,6 +419,19 @@ pub const TECHNIQUES: &[Technique] = &[
         gap: "watches `~/.ssh`, `/etc/ssh`, GnuPG keyrings, and `/var/lib/bowery/` \
               (`identity.key` and `*.seed`); private keys stored at custom application \
               paths outside those directories are missed",
+    },
+    Technique {
+        id: "T1003.001",
+        name: "OS Credential Dumping: LSASS Memory and Registry Hives",
+        tactic: "Credential Access",
+        coverage: Coverage::Partial,
+        rules: &["cred.windows_credential_dump"],
+        gap: "catches command-line credential dumpers (`rundll32 comsvcs.dll MiniDump`, \
+              `reg save HKLM\\SAM|SECURITY|SYSTEM`, `ntdsutil ... ifm`, `procdump` / \
+              `sqldumper` targeting `lsass`, and `sekurlsa::` / `lsadump::` arguments). \
+              An in-memory BOF or custom binary calling `OpenProcess(PROCESS_VM_READ)` on \
+              `lsass.exe` directly without diagnostic CLI tools is not visible without a \
+              kernel `ObRegisterCallbacks` driver",
     },
     // -- Discovery ---------------------------------------------------------
     Technique {
@@ -480,6 +540,19 @@ pub const TECHNIQUES: &[Technique] = &[
               filename per directory, or writes no note at all because payment is arranged \
               some other way. The sensor still reports write intent only: no renames, no \
               unlinks, no contents, so there is no entropy check anywhere here",
+    },
+    Technique {
+        id: "T1490",
+        name: "Inhibit System Recovery",
+        tactic: "Impact",
+        coverage: Coverage::Partial,
+        rules: &["impact.shadow_copy_deleted"],
+        gap: "catches CLI Volume Shadow Copy and backup destruction (`vssadmin delete \
+              shadows`, `vssadmin resize shadowstorage`, `wmic shadowcopy delete`, \
+              `wbadmin delete catalog|backup`, and `bcdedit` disabling `recoveryenabled`). \
+              Ransomware invoking COM `IVssBackupComponents::DeleteSnapshots` directly in \
+              process memory without spawning `vssadmin.exe` or `wmic.exe` is not caught \
+              by this exec rule",
     },
 ];
 

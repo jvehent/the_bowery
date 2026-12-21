@@ -403,6 +403,73 @@ pub const HUNTS: &[Hunt] = &[
             LIMIT,
         ],
     },
+    Hunt {
+        id: "persist-win-services",
+        name: "Windows SCM services and binary paths",
+        about: "Installed Win32 services with startup mode, account, and binary_path. \
+                Filter on non-System32 paths or user-writable folders to spot implanted \
+                service persistence on Windows hosts.",
+        group: "persistence",
+        table: "windows_services",
+        sql: "SELECT name, state, start_type, account, substr(binary_path, 1, 140) AS binary_path \
+              FROM windows_services \
+              WHERE COALESCE(binary_path, '') LIKE '%{needle}%' LIMIT {limit}",
+        params: &[
+            Param {
+                key: "needle",
+                label: "binary_path contains",
+                default: "",
+                kind: ParamKind::Text,
+                hint: "blank lists everything; try Users, Temp, ProgramData, or powershell",
+            },
+            LIMIT,
+        ],
+    },
+    Hunt {
+        id: "persist-win-autoruns",
+        name: "Windows Registry Run / Winlogon autoruns",
+        about: "Logon persistence across HKLM and HKCU Run, RunOnce, Policies, and \
+                Winlogon Shell/Userinit values. Empty on Linux/macOS nodes so safe for \
+                mixed-OS --fanout sweeps.",
+        group: "persistence",
+        table: "registry_autoruns",
+        sql: "SELECT hive, key_path, name, substr(command, 1, 140) AS command \
+              FROM registry_autoruns \
+              WHERE command LIKE '%{needle}%' LIMIT {limit}",
+        params: &[
+            Param {
+                key: "needle",
+                label: "command contains",
+                default: "",
+                kind: ParamKind::Text,
+                hint: "blank lists everything; try AppData, powershell, rundll32, or mshta",
+            },
+            LIMIT,
+        ],
+    },
+    Hunt {
+        id: "persist-win-tasks",
+        name: "Windows Task Scheduler Exec actions",
+        about: "Scheduled task XML definitions under System32\\Tasks with the principal \
+                each task runs as and its Command + Arguments.",
+        group: "persistence",
+        table: "scheduled_tasks",
+        sql: "SELECT path, run_as, substr(command, 1, 100) AS command, \
+              substr(COALESCE(arguments, ''), 1, 120) AS arguments \
+              FROM scheduled_tasks \
+              WHERE (command LIKE '%{needle}%' OR COALESCE(arguments, '') LIKE '%{needle}%') \
+              LIMIT {limit}",
+        params: &[
+            Param {
+                key: "needle",
+                label: "command/args contains",
+                default: "",
+                kind: ParamKind::Text,
+                hint: "blank lists everything; try powershell, cmd, regsvr32, or AppData",
+            },
+            LIMIT,
+        ],
+    },
     // -- Network ------------------------------------------------------
     Hunt {
         id: "net-listening",

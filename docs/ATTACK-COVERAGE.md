@@ -17,7 +17,7 @@ that something fires?*
 - **partial** — one narrow variant fires; the common forms do not.
 - **none** — nothing fires. Listed anyway; the gaps are the useful half.
 
-Today: **12 good, 19 partial, 1 uncovered** across 32 techniques.
+Today: **12 good, 25 partial, 1 uncovered** across 38 techniques.
 
 ## Initial Access
 
@@ -133,6 +133,39 @@ metadata is left alone. Only binaries that execute are checked — there is no
 filesystem sweep — and only packaged ones, so a rewritten `/usr/local` binary is
 `Unpackaged`, not a mismatch.
 
+### T1543.003 — Create or Modify System Process: Windows Service
+
+**Coverage: partial**
+
+Rules: `persist.windows_service_cli`
+
+Gap: catches CLI service registration via `sc.exe create` and PowerShell
+`New-Service`. An implant calling `CreateServiceW` or writing
+`HKLM\SYSTEM\CurrentControlSet\Services` directly in-process execs no helper, though
+the resulting service remains queryable in the `windows_services` SQL table.
+
+### T1053.005 — Scheduled Task/Job: Scheduled Task
+
+**Coverage: partial**
+
+Rules: `persist.windows_scheduled_task`
+
+Gap: catches CLI registration via `schtasks.exe /create`. Tasks registered through
+the `ITaskService` COM RPC interface directly in-process emit no `schtasks.exe`
+exec, though their XML definitions under `System32\Tasks` remain visible in the
+`scheduled_tasks` SQL table.
+
+### T1547.001 — Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder
+
+**Coverage: partial**
+
+Rules: `persist.windows_registry_run`
+
+Gap: catches `reg.exe add` targeting `Run`, `RunOnce`, `Policies\Explorer\Run`, and
+`Winlogon`. Direct Win32 `RegSetValueExW` API writes from inside an implant produce
+no `reg.exe` exec because the Windows ETW sensor does not subscribe to high-volume
+kernel registry traces; live keys remain queryable via `registry_autoruns`.
+
 ## Privilege Escalation
 
 ### T1548.003 — Abuse Elevation Control Mechanism: Sudo and Sudo Caching
@@ -243,6 +276,18 @@ honeytoken lures (which immediately self-heal to the next epoch). Ordinary non-l
 files deleted without ever being executed, or deleted after a process exited, remain
 invisible.
 
+### T1218 — System Binary Proxy Execution
+
+**Coverage: partial**
+
+Rules: `defense_evasion.windows_lolbin_proxy`
+
+Gap: covers high-signal remote/scriptlet proxy invocations of `mshta`, `rundll32`
+(`javascript:` / `mshtml`), `regsvr32` (`scrobj.dll` / `/i:http`), and quiet
+remote-URL `msiexec`. Local DLL loads via `rundll32 my.dll,Entry` without scriptlet
+monikers are deliberately excluded from this rule because Windows shell extensions
+invoke `rundll32` constantly.
+
 ## Credential Access
 
 ### T1003.008 — OS Credential Dumping: /etc/passwd and /etc/shadow
@@ -276,6 +321,18 @@ Rules: `cred.read_ssh_private_key`, `cred.read_ssh_host_key`, `cred.read_gnupg`,
 Gap: watches `~/.ssh`, `/etc/ssh`, GnuPG keyrings, and `/var/lib/bowery/`
 (`identity.key` and `*.seed`); private keys stored at custom application paths
 outside those directories are missed.
+
+### T1003.001 — OS Credential Dumping: LSASS Memory and Registry Hives
+
+**Coverage: partial**
+
+Rules: `cred.windows_credential_dump`
+
+Gap: catches command-line credential dumpers (`rundll32 comsvcs.dll MiniDump`, `reg
+save HKLM\SAM|SECURITY|SYSTEM`, `ntdsutil ... ifm`, `procdump` / `sqldumper`
+targeting `lsass`, and `sekurlsa::` / `lsadump::` arguments). An in-memory BOF or
+custom binary calling `OpenProcess(PROCESS_VM_READ)` on `lsass.exe` directly without
+diagnostic CLI tools is not visible without a kernel `ObRegisterCallbacks` driver.
 
 ## Discovery
 
@@ -381,6 +438,18 @@ is evaded by a family that varies the note's filename per directory, or writes n
 note at all because payment is arranged some other way. The sensor still reports
 write intent only: no renames, no unlinks, no contents, so there is no entropy check
 anywhere here.
+
+### T1490 — Inhibit System Recovery
+
+**Coverage: partial**
+
+Rules: `impact.shadow_copy_deleted`
+
+Gap: catches CLI Volume Shadow Copy and backup destruction (`vssadmin delete
+shadows`, `vssadmin resize shadowstorage`, `wmic shadowcopy delete`, `wbadmin delete
+catalog|backup`, and `bcdedit` disabling `recoveryenabled`). Ransomware invoking COM
+`IVssBackupComponents::DeleteSnapshots` directly in process memory without spawning
+`vssadmin.exe` or `wmic.exe` is not caught by this exec rule.
 
 ## Rules that are not table entries
 
