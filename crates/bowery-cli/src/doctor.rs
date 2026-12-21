@@ -7,8 +7,11 @@
 //! See [DESIGN.md](../../DESIGN.md) §4.1 for why each requirement matters.
 
 use std::fmt::Write as _;
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use serde::Serialize;
@@ -61,8 +64,9 @@ pub enum Verdict {
     NotReady,
 }
 
-/// Run every check and produce a verdict.
+/// Run every check applicable to the host OS and produce a verdict.
 pub fn run() -> Report {
+    #[cfg(target_os = "linux")]
     let checks = vec![
         check_kernel_version(),
         check_btf(),
@@ -72,6 +76,9 @@ pub fn run() -> Report {
         check_kernel_config(),
         check_sql_smoke(),
     ];
+    #[cfg(not(target_os = "linux"))]
+    let checks = vec![check_non_linux_platform(), check_sql_smoke()];
+
     let any_fail = checks.iter().any(|c| c.status == Status::Fail);
     let verdict = if any_fail {
         Verdict::NotReady
@@ -79,6 +86,32 @@ pub fn run() -> Report {
         Verdict::Ready
     };
     Report { checks, verdict }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_non_linux_platform() -> Check {
+    #[cfg(windows)]
+    let detail = format!(
+        "Windows ({}) — operator suite & ETW userspace agent supported; Linux eBPF/KRSI checks N/A",
+        std::env::consts::ARCH
+    );
+    #[cfg(target_os = "macos")]
+    let detail = format!(
+        "macOS ({}) — operator suite supported; Linux eBPF/KRSI checks N/A",
+        std::env::consts::ARCH
+    );
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let detail = format!(
+        "{}/{} — operator suite supported; Linux eBPF/KRSI checks N/A",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    Check {
+        name: "host platform",
+        status: Status::Pass,
+        detail,
+        fix: None,
+    }
 }
 
 /// Phase-9 slice 8: confirm the native SQL surface is wirable —
@@ -133,6 +166,7 @@ fn check_sql_smoke() -> Check {
 // Individual checks
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 fn check_kernel_version() -> Check {
     let raw = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
@@ -175,6 +209,7 @@ pub fn parse_kernel_version(s: &str) -> (u32, u32) {
     (major, minor)
 }
 
+#[cfg(target_os = "linux")]
 fn check_btf() -> Check {
     let path = Path::new("/sys/kernel/btf/vmlinux");
     match fs::metadata(path) {
@@ -197,6 +232,7 @@ fn check_btf() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_active_lsms() -> Check {
     let path = "/sys/kernel/security/lsm";
     let raw = match fs::read_to_string(path) {
@@ -236,6 +272,7 @@ fn check_active_lsms() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_bpffs() -> Check {
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     let bpf_line = mounts
@@ -264,6 +301,7 @@ fn check_bpffs() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_lsm_cmdline() -> Check {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let lsm_arg = cmdline
@@ -301,6 +339,7 @@ fn check_lsm_cmdline() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_kernel_config() -> Check {
     let raw = read_kernel_config();
     let Some(raw) = raw else {
@@ -354,6 +393,7 @@ fn check_kernel_config() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_kernel_config() -> Option<String> {
     if let Ok(out) = Command::new("zcat").arg("/proc/config.gz").output()
         && out.status.success()

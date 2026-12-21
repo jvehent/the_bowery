@@ -27,6 +27,7 @@ bowery-analysis = { workspace = true }
 bowery-cli = { workspace = true }
 bowery-crypto = { workspace = true }
 bowery-llm = { workspace = true }
+bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 
 anyhow = { workspace = true }
@@ -34,8 +35,6 @@ clap = { workspace = true }
 crossterm = { workspace = true }
 futures = { workspace = true }
 humantime = { workspace = true }
-# Used only to park stderr in a log file while the TUI owns the screen.
-libc = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

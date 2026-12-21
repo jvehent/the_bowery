@@ -15,6 +15,7 @@ members = [
     "crates/bowery-honeytokens",
     "crates/bowery-llm",
     "crates/bowery-mesh",
+    "crates/bowery-platform",
     "crates/bowery-prove",
     "crates/bowery-proto",
     "crates/bowery-response",
@@ -52,6 +53,7 @@ bowery-events = { path = "crates/bowery-events", version = "0.2.0" }
 bowery-honeytokens = { path = "crates/bowery-honeytokens", version = "0.2.0" }
 bowery-llm = { path = "crates/bowery-llm", version = "0.2.0" }
 bowery-mesh = { path = "crates/bowery-mesh", version = "0.2.0" }
+bowery-platform = { path = "crates/bowery-platform", version = "0.2.0" }
 bowery-proto = { path = "crates/bowery-proto", version = "0.2.0" }
 bowery-response = { path = "crates/bowery-response", version = "0.2.0" }
 bowery-sql = { path = "crates/bowery-sql", version = "0.2.0" }

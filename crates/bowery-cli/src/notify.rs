@@ -238,20 +238,23 @@ impl NotifyConfig {
     /// discovering it after a credential is abused.
     pub fn password(&self) -> Result<String> {
         let path = expand_tilde(&self.email.password_file);
-        let meta = fs::metadata(&path)
+        let _meta = fs::metadata(&path)
             .with_context(|| format!("reading SMTP password file {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = meta.permissions().mode() & 0o077;
-            if mode != 0 {
-                bail!(
-                    "SMTP password file {} is group/world accessible (mode {:o}); \
-                     run: chmod 600 {}",
-                    path.display(),
-                    meta.permissions().mode() & 0o777,
-                    path.display()
-                );
+        if let Err(err) = bowery_platform::verify_private_file(&path, false) {
+            match err {
+                bowery_platform::PrivateFileError::InsecurePermissions { mode, detail } => {
+                    bail!(
+                        "SMTP password file {} is group/world accessible (mode {:o}; {detail}); \
+                         run: chmod 600 {}",
+                        path.display(),
+                        mode,
+                        path.display()
+                    );
+                }
+                other => {
+                    return Err(anyhow::Error::new(other.into_io_error()))
+                        .with_context(|| format!("verifying SMTP password file {}", path.display()));
+                }
             }
         }
         let raw = fs::read_to_string(&path)
@@ -268,10 +271,7 @@ impl NotifyConfig {
 /// `~/.bowery/...` in a config file (and in a `--flag` default).
 #[must_use]
 pub fn expand_tilde(p: &Path) -> PathBuf {
-    let Ok(rest) = p.strip_prefix("~") else {
-        return p.to_path_buf();
-    };
-    std::env::var("HOME").map_or_else(|_| p.to_path_buf(), |home| PathBuf::from(home).join(rest))
+    bowery_platform::expand_tilde(p)
 }
 
 // ---------------------------------------------------------------------------

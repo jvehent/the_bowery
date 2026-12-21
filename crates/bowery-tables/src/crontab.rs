@@ -21,10 +21,13 @@
 //! schedule in the `minute` column with the rest set to NULL,
 //! so operators can `WHERE minute LIKE '@%'` to find them.
 
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+#[cfg(unix)]
+use rusqlite::params;
 
 use crate::{BoweryTable, TableError};
 
@@ -52,40 +55,48 @@ impl BoweryTable for CrontabTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        let mut rows = Vec::new();
-        if let Ok(contents) = fs::read_to_string("/etc/crontab") {
-            rows.extend(parse_system_crontab(&contents, "/etc/crontab"));
+        #[cfg(not(unix))]
+        {
+            let _ = (parse_system_crontab, looks_like_crontab);
+            return Ok(());
         }
-        if let Ok(entries) = fs::read_dir("/etc/cron.d") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !looks_like_crontab(&path) {
-                    continue;
-                }
-                if let Ok(contents) = fs::read_to_string(&path) {
-                    let path_str = path.to_str().unwrap_or("/etc/cron.d");
-                    rows.extend(parse_system_crontab(&contents, path_str));
+        #[cfg(unix)]
+        {
+            let mut rows = Vec::new();
+            if let Ok(contents) = fs::read_to_string("/etc/crontab") {
+                rows.extend(parse_system_crontab(&contents, "/etc/crontab"));
+            }
+            if let Ok(entries) = fs::read_dir("/etc/cron.d") {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !looks_like_crontab(&path) {
+                        continue;
+                    }
+                    if let Ok(contents) = fs::read_to_string(&path) {
+                        let path_str = path.to_str().unwrap_or("/etc/cron.d");
+                        rows.extend(parse_system_crontab(&contents, path_str));
+                    }
                 }
             }
+            let mut stmt = conn.prepare(
+                "INSERT INTO crontab (minute, hour, day_of_month, month, day_of_week,
+                                      user, command, path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for r in rows {
+                stmt.execute(params![
+                    r.minute,
+                    r.hour,
+                    r.day_of_month,
+                    r.month,
+                    r.day_of_week,
+                    r.user,
+                    r.command,
+                    r.path,
+                ])?;
+            }
+            Ok(())
         }
-        let mut stmt = conn.prepare(
-            "INSERT INTO crontab (minute, hour, day_of_month, month, day_of_week,
-                                  user, command, path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        for r in rows {
-            stmt.execute(params![
-                r.minute,
-                r.hour,
-                r.day_of_month,
-                r.month,
-                r.day_of_week,
-                r.user,
-                r.command,
-                r.path,
-            ])?;
-        }
-        Ok(())
     }
 }
 

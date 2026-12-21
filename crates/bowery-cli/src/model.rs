@@ -87,11 +87,12 @@ pub fn list() {
     }
 }
 
-/// Default cache directory: `~/.bowery/models/`.
+/// Default cache directory: `~/.bowery/models/` (or `%USERPROFILE%\.bowery\models\` on Windows).
 pub fn default_out_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow!("$HOME is not set; pass --out to choose an explicit directory"))?;
-    Ok(PathBuf::from(home).join(".bowery").join("models"))
+    let dir = bowery_platform::bowery_user_dir().ok_or_else(|| {
+        anyhow!("home directory ($HOME / %USERPROFILE%) is not set; pass --out to choose an explicit directory")
+    })?;
+    Ok(dir.join("models"))
 }
 
 pub fn fetch(name: &str, out_dir: &Path, force: bool) -> Result<()> {
@@ -216,18 +217,32 @@ fn which(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
+    #[cfg(windows)]
+    let candidates: [String; 2] = [bin.to_string(), format!("{bin}.exe")];
+    #[cfg(not(windows))]
+    let candidates: [String; 1] = [bin.to_string()];
+
     std::env::split_paths(&paths).any(|dir| {
-        let p = dir.join(bin);
-        if !p.is_file() {
-            return false;
-        }
-        match std::fs::metadata(&p) {
-            Ok(m) => {
-                use std::os::unix::fs::PermissionsExt;
-                m.permissions().mode() & 0o111 != 0
+        candidates.iter().any(|name| {
+            let p = dir.join(name);
+            if !p.is_file() {
+                return false;
             }
-            Err(_) => false,
-        }
+            #[cfg(unix)]
+            {
+                match std::fs::metadata(&p) {
+                    Ok(m) => {
+                        use std::os::unix::fs::PermissionsExt;
+                        m.permissions().mode() & 0o111 != 0
+                    }
+                    Err(_) => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
     })
 }
 

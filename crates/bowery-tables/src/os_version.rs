@@ -9,10 +9,13 @@
 //! Always one row. Missing keys arrive as `NULL` so operators can
 //! distinguish "key absent in this distro" from "empty value".
 
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use rusqlite::{Connection, params};
+#[cfg(target_os = "linux")]
 use tracing::warn;
 
 use crate::{BoweryTable, TableError};
@@ -30,6 +33,7 @@ const SCHEMA: &str = r"
     );
 ";
 
+#[cfg(target_os = "linux")]
 const OS_RELEASE_PATHS: &[&str] = &["/etc/os-release", "/usr/lib/os-release"];
 
 #[derive(Debug)]
@@ -74,6 +78,7 @@ struct OsRelease {
 /// Parse the first os-release file we find. Returns `None` if neither
 /// path is readable; never panics on malformed input — unrecognised
 /// keys are dropped, malformed lines logged at warn level.
+#[cfg(target_os = "linux")]
 fn read_os_release() -> Option<OsRelease> {
     for candidate in OS_RELEASE_PATHS {
         if Path::new(candidate).is_file() {
@@ -84,6 +89,35 @@ fn read_os_release() -> Option<OsRelease> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+fn read_os_release() -> Option<OsRelease> {
+    let _ = parse_os_release;
+    let w = crate::win32::collect_os_version();
+    Some(OsRelease {
+        id: Some(w.id),
+        name: Some(w.name),
+        version: Some(w.version),
+        version_id: Some(w.version_id),
+        codename: None,
+        build_id: Some(w.build_id),
+        pretty_name: Some(w.pretty_name),
+    })
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn read_os_release() -> Option<OsRelease> {
+    let _ = parse_os_release;
+    Some(OsRelease {
+        id: Some(std::env::consts::OS.to_string()),
+        name: Some(std::env::consts::OS.to_string()),
+        version: None,
+        version_id: None,
+        codename: None,
+        build_id: None,
+        pretty_name: Some(format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
+    })
 }
 
 /// Shell-style key=value parser. Handles double- and single-quoted

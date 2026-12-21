@@ -441,7 +441,7 @@ dependencies = [
 name = "bowery-baseline"
 version = "0.2.0"
 dependencies = [
- "libc",
+ "bowery-platform",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
@@ -462,6 +462,7 @@ dependencies = [
  "bowery-buildinfo",
  "bowery-crypto",
  "bowery-honeytokens",
+ "bowery-platform",
  "bowery-proto",
  "bowery-response",
  "bowery-sql",
@@ -494,12 +495,12 @@ dependencies = [
  "bowery-cli",
  "bowery-crypto",
  "bowery-llm",
+ "bowery-platform",
  "bowery-proto",
  "clap",
  "crossterm",
  "futures",
  "humantime",
- "libc",
  "ratatui",
  "serde",
  "serde_json",
@@ -514,6 +515,7 @@ name = "bowery-crypto"
 version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
+ "bowery-platform",
  "fips203",
  "fips204",
  "hex",
@@ -536,6 +538,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "bowery-crypto",
+ "bowery-platform",
  "bowery-proto",
  "bowery-whisper",
  "clap",
@@ -572,7 +575,7 @@ name = "bowery-eventlog"
 version = "0.2.0"
 dependencies = [
  "bowery-events",
- "libc",
+ "bowery-platform",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",
@@ -598,8 +601,8 @@ dependencies = [
  "aho-corasick",
  "base64 0.23.1",
  "bowery-crypto",
+ "bowery-platform",
  "hex",
- "libc",
  "proptest",
  "rand 0.8.8",
  "serde",
@@ -643,6 +646,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bowery-platform"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "bowery-proto"
 version = "0.2.0"
 dependencies = [
@@ -664,6 +675,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "bowery-crypto",
+ "bowery-platform",
  "hex",
  "libc",
  "proptest",
@@ -708,6 +720,7 @@ dependencies = [
  "axum",
  "bowery-buildinfo",
  "bowery-cli",
+ "bowery-platform",
  "bowery-proto",
  "clap",
  "humantime",
@@ -724,6 +737,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bowery-crypto",
+ "bowery-platform",
  "bowery-proto",
  "hex",
  "proptest",

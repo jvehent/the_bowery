@@ -7,6 +7,7 @@ description = "Browser operator workspace for The Bowery — the console's panes
 
 [dependencies]
 bowery-cli = { workspace = true }
+bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 
 anyhow = { workspace = true }

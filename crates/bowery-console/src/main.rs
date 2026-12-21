@@ -164,35 +164,15 @@ fn main() -> Result<()> {
 /// console needs it, and it's two libc calls (`isatty`, `dup2`) that
 /// have no safe equivalent in std. Scoped to this function rather than
 /// exempting the whole crate.
-#[allow(unsafe_code)]
 fn redirect_stderr_to_log() -> Option<PathBuf> {
-    use std::os::fd::AsRawFd as _;
-
-    // SAFETY: isatty just interrogates a file descriptor.
-    if unsafe { libc::isatty(libc::STDERR_FILENO) } != 1 {
-        return None;
-    }
-    let dir = PathBuf::from(std::env::var_os("HOME")?).join(".bowery");
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = bowery_platform::bowery_user_dir()?;
     let path = dir.join("console.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .ok()?;
-    // SAFETY: both descriptors are valid; dup2 duplicates `file` onto fd
-    // 2, so dropping `file` afterwards leaves stderr pointing at the log.
-    if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
-        return None;
-    }
-    Some(path)
+    bowery_platform::redirect_tty_stderr_to_file(&path)
 }
 
 fn default_chat_model_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".bowery")
-            .join("models")
+    bowery_platform::bowery_user_dir().map(|dir| {
+        dir.join("models")
             .join("gemma-4-e2b-it-q4_k_m.gguf")
     })
 }
@@ -340,11 +320,5 @@ async fn build_chat_backend(
 /// path — we expand here so users see the same behavior they'd
 /// get from a shell.
 fn expand_tilde(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(format!("{home}/{rest}"));
-    }
-    path.to_path_buf()
+    bowery_platform::expand_tilde(path)
 }

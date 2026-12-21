@@ -63,43 +63,22 @@ impl Manifest {
     }
 
     /// Atomically save to `path`. Creates parent directories as
-    /// needed. Operator-controlled file; we write 0600.
+    /// needed. Operator-controlled file; we write 0600 / private NTFS DACL.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
         let bytes = toml::to_string_pretty(self).context("serialising peer manifest")?;
-        let tmp = path.with_extension("toml.tmp");
-        {
-            use std::io::Write;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .with_context(|| format!("opening {}", tmp.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perm = f.metadata()?.permissions();
-                perm.set_mode(0o600);
-                f.set_permissions(perm)?;
-            }
-            f.write_all(bytes.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} → {}", tmp.display(), path.display()))?;
+        bowery_platform::write_private_atomic(path, bytes.as_bytes())
+            .with_context(|| format!("writing peer manifest {}", path.display()))?;
         Ok(())
     }
 }
 
-/// Default location: `$HOME/.bowery/peers.toml`. Returns an
-/// error when `$HOME` isn't set; callers can override with an
-/// explicit path.
+/// Default location: `~/.bowery/peers.toml` (or `%USERPROFILE%\.bowery\peers.toml`
+/// on Windows). Returns an error when no home directory is available; callers
+/// can override with an explicit path.
 pub fn default_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("$HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".bowery").join("peers.toml"))
+    let dir = bowery_platform::bowery_user_dir()
+        .ok_or_else(|| anyhow!("home directory ($HOME / %USERPROFILE%) is not set"))?;
+    Ok(dir.join("peers.toml"))
 }
 
 /// `bowery peers add` — append (or replace) a peer entry.

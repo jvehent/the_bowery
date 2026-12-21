@@ -17,8 +17,8 @@
 //! credential replay (`honeytoken.fleet_replay`).
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use bowery_crypto::Fingerprint;
@@ -259,67 +259,45 @@ fn ensure_private_parent(path: &Path) -> Result<(), HoneytokenError> {
     if parent.as_os_str().is_empty() || parent.exists() {
         return Ok(());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(parent)
-            .map_err(|source| HoneytokenError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(parent).map_err(|source| HoneytokenError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    Ok(())
+    bowery_platform::ensure_private_dir(parent).map_err(|source| HoneytokenError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })
 }
 
 fn read_private_seed_file(path: &Path) -> Result<[u8; 32], HoneytokenError> {
-    let sym_meta = fs::symlink_metadata(path).map_err(|source| HoneytokenError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(HoneytokenError::InsecureSeedFile {
-            path: path.to_path_buf(),
-            reason: "seed path is a symlink".into(),
-        });
-    }
-    if !sym_meta.is_file() {
-        return Err(HoneytokenError::InsecureSeedFile {
-            path: path.to_path_buf(),
-            reason: "seed path is not a regular file".into(),
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = sym_meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(HoneytokenError::InsecureSeedFile {
+    if let Err(err) = bowery_platform::verify_private_file(path, false) {
+        return Err(match err {
+            bowery_platform::PrivateFileError::Io(source) => HoneytokenError::Io {
                 path: path.to_path_buf(),
-                reason: format!("permissions {mode:04o} allow group/world access; require 0600"),
-            });
-        }
+                source,
+            },
+            bowery_platform::PrivateFileError::SymlinkOrReparse => {
+                HoneytokenError::InsecureSeedFile {
+                    path: path.to_path_buf(),
+                    reason: "seed path is a symlink or reparse point".into(),
+                }
+            }
+            bowery_platform::PrivateFileError::NotRegularFile => {
+                HoneytokenError::InsecureSeedFile {
+                    path: path.to_path_buf(),
+                    reason: "seed path is not a regular file".into(),
+                }
+            }
+            bowery_platform::PrivateFileError::InsecurePermissions { detail, .. } => {
+                HoneytokenError::InsecureSeedFile {
+                    path: path.to_path_buf(),
+                    reason: detail,
+                }
+            }
+        });
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path).map_err(|source| HoneytokenError::Io {
-        path: path.to_path_buf(),
-        source,
+    let mut file = bowery_platform::open_nofollow_read(path).map_err(|source| {
+        HoneytokenError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     let mut raw = Zeroizing::new(String::new());
     file.read_to_string(&mut raw)
@@ -341,33 +319,18 @@ fn write_private_seed_file(path: &Path, seed: &[u8; 32]) -> Result<(), Honeytoke
     OsRng.fill_bytes(&mut nonce);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}", hex::encode(nonce)));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|source| HoneytokenError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
     let mut encoded = Zeroizing::new(hex::encode(seed));
     encoded.push('\n');
-    if let Err(source) = file
-        .write_all(encoded.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(source) = bowery_platform::write_private_new(&tmp_path, encoded.as_bytes()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(HoneytokenError::Io {
             path: tmp_path,
             source,
         });
     }
-    drop(file);
 
     if let Ok(sym) = fs::symlink_metadata(path)
-        && sym.file_type().is_symlink()
+        && bowery_platform::is_symlink_or_reparse(&sym)
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(HoneytokenError::InsecureSeedFile {

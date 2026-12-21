@@ -828,17 +828,25 @@ impl ProvenanceCache {
 /// which is not evidence of anything.
 #[must_use]
 pub fn setid_bits(path: &Path) -> Option<(bool, bool)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let md = std::fs::metadata(path).ok()?;
-    let mode = md.mode();
-    // Only root-owned set-id matters here. A setuid binary owned by an
-    // unprivileged user grants that user's own authority, which is not
-    // an escalation.
-    let root_owned = md.uid() == 0;
-    Some((
-        root_owned && mode & 0o4000 != 0,
-        root_owned && mode & 0o2000 != 0,
-    ))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let md = std::fs::metadata(path).ok()?;
+        let mode = md.mode();
+        // Only root-owned set-id matters here. A setuid binary owned by an
+        // unprivileged user grants that user's own authority, which is not
+        // an escalation.
+        let root_owned = md.uid() == 0;
+        Some((
+            root_owned && mode & 0o4000 != 0,
+            root_owned && mode & 0o2000 != 0,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Every rule id this module can return.

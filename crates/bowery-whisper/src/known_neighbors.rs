@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
@@ -113,13 +112,16 @@ impl KnownNeighbors {
             });
         }
 
-        let metadata = fs::metadata(&path).map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != FILE_MODE {
-            return Err(Error::InsecurePermissions { path, mode });
+        if let Err(err) = bowery_platform::verify_private_file(&path, true) {
+            return Err(match err {
+                bowery_platform::PrivateFileError::InsecurePermissions { mode, .. } => {
+                    Error::InsecurePermissions { path, mode }
+                }
+                other => Error::Io {
+                    path,
+                    source: other.into_io_error(),
+                },
+            });
         }
 
         let contents = fs::read_to_string(&path).map_err(|source| Error::Io {
@@ -379,37 +381,14 @@ fn format_rfc3339(ts: SystemTime) -> Result<String> {
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    let mut name = p
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(".tmp");
-    p.set_file_name(name);
-    p
+    bowery_platform::tmp_path_for(path)
 }
 
-fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(bytes).map_err(|source| Error::Io {
+fn write_with_mode(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
+    bowery_platform::write_private_new(path, bytes).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    file.sync_all().map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -556,7 +535,17 @@ mod tests {
         store
             .try_pin(&Identity::generate().verifying_key())
             .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let sid = bowery_platform::win32::current_user_sid_string().unwrap();
+            let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FR;;;WD)");
+            bowery_platform::win32::apply_sddl_dacl(&path, &sddl).unwrap();
+        }
         let err = KnownNeighbors::open(&path, Duration::from_mins(1)).unwrap_err();
         assert!(matches!(err, Error::InsecurePermissions { .. }));
     }
@@ -573,9 +562,11 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         // Swap fingerprint to a different (valid hex) value.
         json["peers"][0]["fingerprint"] = serde_json::Value::String("00".repeat(32));
-        fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
-        // Permission bits got reset by `fs::write`; restore.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        bowery_platform::write_private_atomic(
+            &path,
+            serde_json::to_string(&json).unwrap().as_bytes(),
+        )
+        .unwrap();
         let err = KnownNeighbors::open(&path, Duration::from_mins(1)).unwrap_err();
         assert!(matches!(err, Error::Malformed(_)));
     }

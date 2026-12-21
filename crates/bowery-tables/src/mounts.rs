@@ -18,6 +18,7 @@
 //! included on purpose — operators triaging a host want to see
 //! `tmpfs`, `proc`, `cgroup2`, etc. just as much as block devices.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
 use rusqlite::{Connection, params};
@@ -46,11 +47,7 @@ impl BoweryTable for MountsTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        let contents = fs::read_to_string("/proc/self/mountinfo").map_err(|e| TableError::Io {
-            table: NAME,
-            source: e,
-        })?;
-        let rows = parse_mountinfo(&contents);
+        let rows = collect_mounts();
         let mut stmt = conn.prepare(
             "INSERT INTO mounts (mount_id, parent_id, device, fs_type, mount_point, mount_options)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -67,6 +64,43 @@ impl BoweryTable for MountsTable {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_mounts() -> Vec<MountRow> {
+    let Ok(contents) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    parse_mountinfo(&contents)
+}
+
+#[cfg(windows)]
+fn collect_mounts() -> Vec<MountRow> {
+    let _ = parse_mountinfo;
+    crate::win32::collect_mounts()
+        .into_iter()
+        .map(|m| MountRow {
+            mount_id: Some(m.mount_id),
+            parent_id: Some(0),
+            device: Some(m.device),
+            fs_type: m.fs_type,
+            mount_point: Some(m.mount_point),
+            mount_options: Some("rw".into()),
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect_mounts() -> Vec<MountRow> {
+    let _ = parse_mountinfo;
+    vec![MountRow {
+        mount_id: Some(1),
+        parent_id: Some(0),
+        device: Some("root".into()),
+        fs_type: None,
+        mount_point: Some("/".into()),
+        mount_options: Some("rw".into()),
+    }]
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -198,15 +232,19 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM mounts", [], |row| row.get(0))
             .unwrap();
-        assert!(count >= 1, "host must have at least one mount");
-        // Root or /proc must be present on any Linux host.
-        let common: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM mounts WHERE mount_point IN ('/', '/proc')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(common >= 1, "expected '/' or '/proc' mount");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(count >= 1, "host must have at least one mount");
+            // Root or /proc must be present on any Linux host.
+            let common: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM mounts WHERE mount_point IN ('/', '/proc')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(common >= 1, "expected '/' or '/proc' mount");
+        }
+        let _ = count;
     }
 }

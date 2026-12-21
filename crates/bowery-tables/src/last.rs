@@ -13,9 +13,12 @@
 //! at the bottom. Operators wanting "most recent first" should
 //! `ORDER BY time_unix DESC`.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+#[cfg(target_os = "linux")]
+use rusqlite::params;
 
 use crate::utmp::parse;
 use crate::{BoweryTable, TableError};
@@ -42,39 +45,47 @@ impl BoweryTable for LastTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        let Ok(bytes) = fs::read("/var/log/wtmp") else {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = parse;
             return Ok(());
-        };
-        let mut stmt = conn.prepare(
-            "INSERT INTO last (user, tty, host, pid, type, time_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for rec in parse(&bytes) {
-            let host = if rec.host.is_empty() {
-                None
-            } else {
-                Some(rec.host)
-            };
-            let user = if rec.user.is_empty() {
-                None
-            } else {
-                Some(rec.user)
-            };
-            let tty = if rec.line.is_empty() {
-                None
-            } else {
-                Some(rec.line)
-            };
-            stmt.execute(params![
-                user,
-                tty,
-                host,
-                i64::from(rec.pid),
-                i64::from(rec.ut_type),
-                rec.time_unix,
-            ])?;
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(bytes) = fs::read("/var/log/wtmp") else {
+                return Ok(());
+            };
+            let mut stmt = conn.prepare(
+                "INSERT INTO last (user, tty, host, pid, type, time_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for rec in parse(&bytes) {
+                let host = if rec.host.is_empty() {
+                    None
+                } else {
+                    Some(rec.host)
+                };
+                let user = if rec.user.is_empty() {
+                    None
+                } else {
+                    Some(rec.user)
+                };
+                let tty = if rec.line.is_empty() {
+                    None
+                } else {
+                    Some(rec.line)
+                };
+                stmt.execute(params![
+                    user,
+                    tty,
+                    host,
+                    i64::from(rec.pid),
+                    i64::from(rec.ut_type),
+                    rec.time_unix,
+                ])?;
+            }
+            Ok(())
+        }
     }
 }
 

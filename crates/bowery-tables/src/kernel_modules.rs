@@ -19,6 +19,7 @@
 //! pointer) — surfaced as TEXT because `SQLite`'s INTEGER is `i64` and
 //! kernel addresses are `u64` (and operators usually want hex anyway).
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
 use rusqlite::{Connection, params};
@@ -47,21 +48,7 @@ impl BoweryTable for KernelModulesTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        // /proc/modules is unreadable in some sandboxed environments
-        // (e.g. unprivileged containers). Treat that as "no rows"
-        // rather than failing the whole query.
-        let contents = match fs::read_to_string("/proc/modules") {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(TableError::Io {
-                    table: NAME,
-                    source: e,
-                });
-            }
-        };
-        let rows = parse_modules(&contents);
+        let rows = collect_kernel_modules()?;
         let mut stmt = conn.prepare(
             "INSERT INTO kernel_modules (name, size, used_by_count, used_by, status, address)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -78,6 +65,44 @@ impl BoweryTable for KernelModulesTable {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
+    let contents = match fs::read_to_string("/proc/modules") {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(TableError::Io {
+                table: NAME,
+                source: e,
+            });
+        }
+    };
+    Ok(parse_modules(&contents))
+}
+
+#[cfg(windows)]
+fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
+    let _ = parse_modules;
+    Ok(crate::win32::collect_kernel_modules()
+        .into_iter()
+        .map(|d| ModuleRow {
+            name: Some(d.name),
+            size: None,
+            used_by_count: None,
+            used_by: None,
+            status: Some("Live".into()),
+            address: Some(d.address),
+        })
+        .collect())
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
+    let _ = parse_modules;
+    Ok(Vec::new())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

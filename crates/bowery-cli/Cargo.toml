@@ -22,6 +22,7 @@ path = "src/main.rs"
 bowery-analysis = { workspace = true }
 bowery-crypto = { workspace = true }
 bowery-honeytokens = { workspace = true }
+bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 bowery-response = { workspace = true }
 bowery-sql = { workspace = true }

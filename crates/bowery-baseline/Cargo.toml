@@ -11,7 +11,7 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
-libc = { workspace = true }
+bowery-platform = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

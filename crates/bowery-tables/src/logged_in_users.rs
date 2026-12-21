@@ -6,9 +6,12 @@
 //! since operators querying "who is logged in right now" want
 //! human sessions, not bookkeeping markers.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+#[cfg(target_os = "linux")]
+use rusqlite::params;
 
 use crate::utmp::{USER_PROCESS, parse};
 use crate::{BoweryTable, TableError};
@@ -34,33 +37,39 @@ impl BoweryTable for LoggedInUsersTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        // utmp may be missing on minimal containers / systemd
-        // user instances. Surface zero rows rather than failing.
-        let Ok(bytes) = fs::read("/var/run/utmp") else {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (parse, USER_PROCESS);
             return Ok(());
-        };
-        let mut stmt = conn.prepare(
-            "INSERT INTO logged_in_users (user, tty, host, pid, login_time)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for rec in parse(&bytes) {
-            if rec.ut_type != USER_PROCESS {
-                continue;
-            }
-            let host = if rec.host.is_empty() {
-                None
-            } else {
-                Some(rec.host)
-            };
-            stmt.execute(params![
-                rec.user,
-                rec.line,
-                host,
-                i64::from(rec.pid),
-                rec.time_unix,
-            ])?;
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(bytes) = fs::read("/var/run/utmp") else {
+                return Ok(());
+            };
+            let mut stmt = conn.prepare(
+                "INSERT INTO logged_in_users (user, tty, host, pid, login_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for rec in parse(&bytes) {
+                if rec.ut_type != USER_PROCESS {
+                    continue;
+                }
+                let host = if rec.host.is_empty() {
+                    None
+                } else {
+                    Some(rec.host)
+                };
+                stmt.execute(params![
+                    rec.user,
+                    rec.line,
+                    host,
+                    i64::from(rec.pid),
+                    rec.time_unix,
+                ])?;
+            }
+            Ok(())
+        }
     }
 }
 

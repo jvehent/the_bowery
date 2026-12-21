@@ -19,8 +19,8 @@
 //! UID matches the target). We swallow per-pid errors as "skip
 //! this pid" — same best-effort policy as the `processes` table.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
-
 use rusqlite::{Connection, params};
 
 use crate::{BoweryTable, TableError};
@@ -91,6 +91,7 @@ struct SocketRow {
     inode: i64,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct SockMeta {
     family: i64,
@@ -102,6 +103,7 @@ struct SockMeta {
     state: String,
 }
 
+#[cfg(target_os = "linux")]
 fn collect() -> Vec<SocketRow> {
     let table = build_inode_table();
     let Ok(iter) = procfs::process::all_processes() else {
@@ -147,10 +149,35 @@ fn collect() -> Vec<SocketRow> {
     out
 }
 
+#[cfg(windows)]
+fn collect() -> Vec<SocketRow> {
+    crate::win32::collect_sockets()
+        .into_iter()
+        .map(|s| SocketRow {
+            pid: s.pid,
+            fd: 0,
+            family: Some(s.family),
+            protocol: Some(s.protocol),
+            local_address: Some(s.local_address),
+            local_port: Some(s.local_port),
+            remote_address: Some(s.remote_address),
+            remote_port: Some(s.remote_port),
+            state: Some(s.state),
+            inode: s.inode,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect() -> Vec<SocketRow> {
+    Vec::new()
+}
+
 /// Read the four /proc/net/{tcp,tcp6,udp,udp6} tables once and
 /// build an inode → metadata index. Doing this once per table
 /// registration (rather than per-pid) keeps the cost bounded:
 /// O(sockets) once, then O(1) per fd lookup.
+#[cfg(target_os = "linux")]
 fn build_inode_table() -> HashMap<u64, SockMeta> {
     let mut out: HashMap<u64, SockMeta> = HashMap::new();
     if let Ok(entries) = procfs::net::tcp() {
@@ -176,6 +203,7 @@ fn build_inode_table() -> HashMap<u64, SockMeta> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn tcp_meta(protocol: &'static str, family: i64, e: &procfs::net::TcpNetEntry) -> SockMeta {
     SockMeta {
         family,
@@ -188,6 +216,7 @@ fn tcp_meta(protocol: &'static str, family: i64, e: &procfs::net::TcpNetEntry) -
     }
 }
 
+#[cfg(target_os = "linux")]
 fn udp_meta(protocol: &'static str, family: i64, e: &procfs::net::UdpNetEntry) -> SockMeta {
     SockMeta {
         family,

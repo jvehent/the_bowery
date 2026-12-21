@@ -12,6 +12,7 @@ readme.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+bowery-platform = { workspace = true }
 fips203 = { workspace = true }
 fips204 = { workspace = true }
 hex = { workspace = true }

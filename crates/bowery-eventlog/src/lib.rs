@@ -1570,52 +1570,24 @@ mod correlation_tests {
     }
 }
 
-#[cfg(unix)]
 fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    bowery_platform::ensure_private_dir(path)
 }
 
-#[cfg(not(unix))]
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
-}
-
-#[cfg(unix)]
 fn ensure_private_db_file(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    bowery_platform::touch_private_file(path)
 }
 
-#[cfg(not(unix))]
-fn ensure_private_db_file(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn tighten_sqlite_sidecars(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_os_string();
         p.push(suffix);
         let candidate = PathBuf::from(p);
         if let Ok(md) = std::fs::symlink_metadata(&candidate)
+            && !bowery_platform::is_symlink_or_reparse(&md)
             && md.is_file()
         {
-            let _ = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600));
+            let _ = bowery_platform::set_private_file_permissions(&candidate);
         }
     }
 }
-
-#[cfg(not(unix))]
-fn tighten_sqlite_sidecars(_path: &Path) {}

@@ -21,7 +21,6 @@
 use std::fmt;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,7 +38,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroize;
 
-use crate::{Error, KEY_FILE_MODE, Result, tmp_path_for, write_with_mode};
+use crate::{Error, KEY_FILE_MODE, Result, tmp_path_for, verify_key_permissions, write_with_mode};
 
 /// Wire format version prefix for post-quantum ML-KEM-768 [`SealedBox`] frames.
 /// Version 1 (legacy classical X25519) is rejected to prevent quantum downgrade.
@@ -319,17 +318,7 @@ impl SealKey {
     /// consistency and refusing legacy classical key files.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != KEY_FILE_MODE {
-            return Err(Error::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
+        verify_key_permissions(path)?;
 
         let mut contents = fs::read_to_string(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
@@ -582,8 +571,13 @@ private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         let key = SealKey::generate();
         key.save(&path).unwrap();
 
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, KEY_FILE_MODE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, KEY_FILE_MODE);
+        }
+        verify_key_permissions(&path).unwrap();
 
         let loaded = SealKey::load(&path).unwrap();
         assert_eq!(key.public_key(), loaded.public_key());
@@ -591,7 +585,17 @@ private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         let msg = key.public_key().seal(b"ctx", b"hello").unwrap();
         assert_eq!(loaded.open(b"ctx", &msg).unwrap(), b"hello");
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let sid = bowery_platform::win32::current_user_sid_string().unwrap();
+            let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FR;;;WD)");
+            bowery_platform::win32::apply_sddl_dacl(&path, &sddl).unwrap();
+        }
         assert!(matches!(
             SealKey::load(&path),
             Err(Error::InsecurePermissions { .. })

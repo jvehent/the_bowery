@@ -11,6 +11,7 @@
 //! `/etc/shadow` which root-owned and not parsed here). Lines
 //! starting with `+` or `-` (NIS) are ignored.
 
+#[cfg(unix)]
 use std::fs;
 
 use rusqlite::{Connection, params};
@@ -39,13 +40,7 @@ impl BoweryTable for UsersTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        // If /etc/passwd is missing (extremely unusual) or
-        // unreadable to the agent, surface zero rows rather
-        // than failing every query.
-        let Ok(contents) = fs::read_to_string("/etc/passwd") else {
-            return Ok(());
-        };
-        let rows = parse_passwd(&contents);
+        let rows = collect_users();
         let mut stmt = conn.prepare(
             "INSERT INTO users (username, uid, gid, gecos, directory, shell)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -62,6 +57,30 @@ impl BoweryTable for UsersTable {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn collect_users() -> Vec<UserRow> {
+    let Ok(contents) = fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    parse_passwd(&contents)
+}
+
+#[cfg(windows)]
+fn collect_users() -> Vec<UserRow> {
+    let _ = parse_passwd;
+    crate::win32::collect_users()
+        .into_iter()
+        .map(|u| UserRow {
+            username: Some(u.username),
+            uid: Some(u.uid),
+            gid: Some(u.gid),
+            gecos: Some(u.gecos),
+            directory: Some(u.directory),
+            shell: Some(u.shell),
+        })
+        .collect()
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -125,14 +144,17 @@ nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
     fn registers_with_real_passwd() {
         let conn = Connection::open_in_memory().unwrap();
         UsersTable.register(&conn).unwrap();
-        // Every Linux host has at least 'root'.
+        #[cfg(unix)]
+        let expected_admin = "root";
+        #[cfg(windows)]
+        let expected_admin = "SYSTEM";
         let root: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM users WHERE username = 'root' AND uid = 0",
-                [],
+                "SELECT COUNT(*) FROM users WHERE username = ?1 AND uid = 0",
+                [expected_admin],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(root, 1, "root must always be present");
+        assert_eq!(root, 1, "uid 0 superuser ({expected_admin}) must always be present");
     }
 }

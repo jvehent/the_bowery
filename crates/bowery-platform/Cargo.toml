@@ -1,0 +1,20 @@
+[package]
+name = "bowery-platform"
+description = "Cross-OS filesystem security (Unix 0600/O_NOFOLLOW + Windows NTFS DACL/reparse guards), file identity, paths, and console helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

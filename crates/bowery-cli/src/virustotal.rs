@@ -223,17 +223,21 @@ pub fn now_unix_s() -> u64 {
 /// box can read is not a secret, and failing at setup beats discovering
 /// it after the key is abused.
 pub fn read_api_key(path: &Path) -> Result<String> {
-    let meta = std::fs::metadata(path)
+    let _meta = std::fs::metadata(path)
         .with_context(|| format!("reading VirusTotal key file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o077 != 0 {
-            bail!(
-                "VirusTotal key file {} is group/world accessible; run: chmod 600 {}",
-                path.display(),
-                path.display()
-            );
+    if let Err(err) = bowery_platform::verify_private_file(path, false) {
+        match err {
+            bowery_platform::PrivateFileError::InsecurePermissions { detail, .. } => {
+                bail!(
+                    "VirusTotal key file {} is group/world accessible ({detail}); run: chmod 600 {}",
+                    path.display(),
+                    path.display()
+                );
+            }
+            other => {
+                return Err(anyhow::Error::new(other.into_io_error()))
+                    .with_context(|| format!("verifying VirusTotal key file {}", path.display()));
+            }
         }
     }
     let key = std::fs::read_to_string(path)?.trim().to_string();
@@ -315,9 +319,9 @@ impl VtClient {
 /// Where the cache lives by default.
 #[must_use]
 pub fn default_cache_path() -> PathBuf {
-    std::env::var("HOME").map_or_else(
-        |_| PathBuf::from(".bowery-vt-cache.json"),
-        |h| PathBuf::from(h).join(".bowery").join("vt-cache.json"),
+    bowery_platform::bowery_user_dir().map_or_else(
+        || PathBuf::from(".bowery-vt-cache.json"),
+        |dir| dir.join("vt-cache.json"),
     )
 }
 

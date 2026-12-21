@@ -266,6 +266,7 @@ pub fn from_id(id: &str, episode_id: &str, pid: Option<u32>, comm: Option<&str>)
 
 /// Core host daemons and supervisors whose *running instances* must not
 /// be `SIGKILL`ed and whose binaries must never be blocked.
+#[cfg(unix)]
 const PROTECTED_DAEMON_PREFIXES: &[&str] = &[
     "/usr/sbin/sshd",
     "/usr/lib/openssh/",
@@ -349,20 +350,46 @@ const PROTECTED_EXEC_PREFIXES: &[&str] = &[
 /// treat traversal attempts as disallowed.
 fn normalise_lexical_abs_path(path: &str) -> Option<String> {
     let p = std::path::Path::new(path);
-    if !p.is_absolute() {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut prefix_str: Option<String> = None;
+    let mut saw_root = false;
+    let mut parts: Vec<String> = Vec::new();
     for comp in p.components() {
         match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(s) => parts.push(s.to_str()?),
-            Component::ParentDir | Component::Prefix(_) => return None,
+            Component::Prefix(pref) => {
+                use std::path::Prefix;
+                match pref.kind() {
+                    Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                        prefix_str = Some(format!("{}:", char::from(d).to_ascii_lowercase()));
+                    }
+                    _ => return None,
+                }
+            }
+            Component::RootDir => saw_root = true,
+            Component::CurDir => {}
+            Component::Normal(s) => {
+                let seg = s.to_str()?;
+                // Reject NTFS Alternate Data Streams (`file.exe:stream`) on Windows.
+                if prefix_str.is_some() && seg.contains(':') {
+                    return None;
+                }
+                parts.push(if prefix_str.is_some() {
+                    seg.to_ascii_lowercase()
+                } else {
+                    seg.to_string()
+                });
+            }
+            Component::ParentDir => return None,
         }
     }
-    let mut out = String::from("/");
+    if !saw_root {
+        return None;
+    }
+    let mut out = match prefix_str {
+        Some(pref) => format!("/{pref}/"),
+        None => String::from("/"),
+    };
     out.push_str(&parts.join("/"));
-    if path.ends_with('/') && out.len() > 1 {
+    if (path.ends_with('/') || path.ends_with('\\')) && out.len() > 1 && !out.ends_with('/') {
         out.push('/');
     }
     Some(out)
@@ -388,6 +415,39 @@ fn is_dynamic_linker_path(normalised: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("ld-linux") || name.starts_with("ld-musl"))
+}
+
+#[cfg(windows)]
+const PROTECTED_WINDOWS_DAEMON_NAMES: &[&str] = &[
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsm.exe",
+    "svchost.exe",
+    "ntoskrnl.exe",
+];
+
+#[cfg(windows)]
+fn collect_windows_protected_inodes() -> HashSet<(u64, u64)> {
+    let mut set = HashSet::new();
+    if let Ok(self_exe) = std::env::current_exe()
+        && let Some(id) = bowery_platform::file_identity_for_path(&self_exe)
+    {
+        set.insert(id);
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let sys32 = sys_root.join("System32");
+    for &name in PROTECTED_WINDOWS_DAEMON_NAMES {
+        if let Some(id) = bowery_platform::file_identity_for_path(&sys32.join(name)) {
+            set.insert(id);
+        }
+    }
+    set
 }
 
 #[cfg(unix)]
@@ -460,16 +520,41 @@ fn protected_daemon_inodes() -> &'static HashSet<(u64, u64)> {
     INODES.get_or_init(|| collect_inodes_for_prefixes(PROTECTED_DAEMON_PREFIXES, false))
 }
 
+#[cfg(windows)]
+fn protected_exec_inodes() -> &'static HashSet<(u64, u64)> {
+    static INODES: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    INODES.get_or_init(|| {
+        let mut set = collect_windows_protected_inodes();
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        for shell in ["cmd.exe", "explorer.exe"] {
+            if let Some(id) =
+                bowery_platform::file_identity_for_path(&sys_root.join("System32").join(shell))
+            {
+                set.insert(id);
+            }
+        }
+        set
+    })
+}
+
+#[cfg(windows)]
+fn protected_daemon_inodes() -> &'static HashSet<(u64, u64)> {
+    static INODES: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    INODES.get_or_init(collect_windows_protected_inodes)
+}
+
 /// True iff `(kernel_dev, ino)` belongs to a protected critical binary,
 /// shell, dynamic linker, or the agent itself (must never be added to
 /// `BLOCKED_INODES`).
 #[must_use]
 pub fn is_protected_exec_inode(kernel_dev: u64, ino: u64) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         protected_exec_inodes().contains(&(kernel_dev, ino))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (kernel_dev, ino);
         false
@@ -484,11 +569,11 @@ pub fn is_protected_exec_inode(kernel_dev: u64, ino: u64) -> bool {
 /// host-wide.
 #[must_use]
 pub fn is_protected_daemon_inode(kernel_dev: u64, ino: u64) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         protected_daemon_inodes().contains(&(kernel_dev, ino))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (kernel_dev, ino);
         false
@@ -528,9 +613,36 @@ pub fn is_protected_exec_path(path: &str) -> bool {
         return true;
     };
     is_dynamic_linker_path(&normalised)
+        || is_windows_protected_exec_path(&normalised)
         || PROTECTED_EXEC_PREFIXES
             .iter()
             .any(|rule| matches_prefix_rule(&normalised, rule))
+}
+
+fn is_windows_protected_exec_path(normalised: &str) -> bool {
+    const WIN_PROTECTED_BASENAMES: &[&str] = &[
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsm.exe",
+        "svchost.exe",
+        "ntoskrnl.exe",
+        "cmd.exe",
+        "explorer.exe",
+        "bowery-agent.exe",
+        "bowery.exe",
+    ];
+    if let Some(rest) = normalised
+        .strip_prefix("/")
+        .and_then(|s| s.get(2..))
+        .and_then(|s| s.strip_prefix("/windows/system32/"))
+    {
+        return WIN_PROTECTED_BASENAMES.contains(&rest);
+    }
+    false
 }
 
 /// Build a [`Action::BlockExecByInode`] from an already-captured
@@ -605,7 +717,30 @@ pub fn block_exec_by_inode_for(path: &str, episode_id: &str) -> Option<Action> {
             episode_id: episode_id.to_string(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let p = std::path::Path::new(path);
+        let lstat = std::fs::symlink_metadata(p).ok()?;
+        if bowery_platform::is_symlink_or_reparse(&lstat) || !lstat.is_file() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(p).ok()?;
+        if is_protected_exec_path(&canon.to_string_lossy()) {
+            return None;
+        }
+        let (dev, ino) = bowery_platform::file_identity_for_path(p)?;
+        let (cdev, cino) = bowery_platform::file_identity_for_path(&canon)?;
+        if (dev, ino) != (cdev, cino) || is_protected_exec_inode(dev, ino) {
+            return None;
+        }
+        Some(Action::BlockExecByInode {
+            dev,
+            ino,
+            path: path.to_string(),
+            episode_id: episode_id.to_string(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, episode_id);
         None

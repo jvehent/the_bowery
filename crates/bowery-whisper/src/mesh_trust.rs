@@ -32,7 +32,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 
 use base64::prelude::Engine as _;
 use std::path::{Path, PathBuf};
@@ -44,8 +43,6 @@ use bowery_proto::{GrantRole, MembershipGrant, Revocation};
 use thiserror::Error;
 
 use crate::known_neighbors::{Error as KnError, Result as KnResult};
-
-const FILE_MODE: u32 = 0o600;
 
 /// Why a grant was refused. Every variant is a distinct attack the check
 /// defeats, so they are reported separately rather than collapsed into a
@@ -352,15 +349,12 @@ impl RevocationStore {
         }
         // Append rather than rewrite: the file is a log of signed
         // artifacts, and appending can't corrupt the ones already there.
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(FILE_MODE)
-            .open(&self.path)
-            .map_err(|source| KnError::Io {
+        let mut f = bowery_platform::open_private_append(&self.path).map_err(|source| {
+            KnError::Io {
                 path: self.path.clone(),
                 source,
-            })?;
+            }
+        })?;
         writeln!(f, "{line}").map_err(|source| KnError::Io {
             path: self.path.clone(),
             source,
@@ -653,8 +647,6 @@ mod tests {
 
     #[test]
     fn signed_revocations_round_trip_through_a_file_and_are_reverified() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("revocations.b64");
         let operator = Identity::generate();
@@ -666,11 +658,16 @@ mod tests {
             let store = RevocationStore::load_signed(&path, "prod", &resolve).unwrap();
             store.insert(target.fingerprint(), &rev).unwrap();
         }
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, FILE_MODE,
-            "trust files must not be group/world readable"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "trust files must not be group/world readable"
+            );
+        }
+        bowery_platform::verify_private_file(&path, true).unwrap();
 
         let reopened = RevocationStore::load_signed(&path, "prod", &resolve).unwrap();
         assert!(

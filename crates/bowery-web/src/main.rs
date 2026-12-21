@@ -102,8 +102,9 @@ fn expand_home(p: PathBuf) -> Result<PathBuf> {
     let Ok(rest) = p.strip_prefix("~") else {
         return Ok(p);
     };
-    let home = std::env::var_os("HOME").context("HOME is not set; pass an absolute path")?;
-    Ok(PathBuf::from(home).join(rest))
+    let home = bowery_platform::user_home_dir()
+        .context("home directory ($HOME / %USERPROFILE%) is not set; pass an absolute path")?;
+    Ok(home.join(rest))
 }
 
 #[tokio::main]
@@ -201,16 +202,16 @@ mod tests {
 
     #[test]
     fn a_tilde_path_expands_and_an_absolute_one_is_untouched() {
-        // Reads $HOME rather than setting it: `set_var` is unsafe in
-        // this edition, and the workspace denies unsafe outright.
-        let home = std::env::var("HOME").expect("HOME is set in every environment we run in");
+        let home = bowery_platform::user_home_dir()
+            .expect("home directory ($HOME / %USERPROFILE%) is set in every environment we run in");
         assert_eq!(
             expand_home(PathBuf::from("~/.bowery/operator.key")).unwrap(),
-            PathBuf::from(&home).join(".bowery/operator.key")
+            home.join(".bowery/operator.key")
         );
+        let abs = std::env::temp_dir().join("bowery-abs-key");
         assert_eq!(
-            expand_home(PathBuf::from("/etc/bowery/key")).unwrap(),
-            PathBuf::from("/etc/bowery/key"),
+            expand_home(abs.clone()).unwrap(),
+            abs,
             "an absolute path must be left alone"
         );
     }

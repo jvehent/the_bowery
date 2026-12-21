@@ -477,14 +477,11 @@ mod tests {
     async fn file_funcs_are_callable() {
         // Phase-9 final-7: scalar file functions are reachable
         // through the same SELECT-only authorizer.
+        let self_exe = std::env::current_exe().unwrap();
+        let path_sql = self_exe.display().to_string().replace('\'', "''");
+        let q = format!("SELECT bowery_file_exists('{path_sql}'), bowery_file_size('{path_sql}')");
         let sql = Sql::new();
-        let rows = sql
-            .query(
-                "SELECT bowery_file_exists('/etc/passwd'), bowery_file_size('/etc/passwd')",
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
+        let rows = sql.query(&q, Duration::from_secs(2)).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows[0].columns[0].1, Value::Integer(1)));
         assert!(matches!(rows[0].columns[1].1, Value::Integer(n) if n > 0));

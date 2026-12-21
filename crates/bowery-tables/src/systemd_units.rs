@@ -27,7 +27,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+#[cfg(target_os = "linux")]
+use rusqlite::params;
 
 use crate::{BoweryTable, TableError};
 
@@ -59,24 +61,33 @@ impl BoweryTable for SystemdUnitsTable {
 
     fn register(&self, conn: &Connection) -> Result<(), TableError> {
         conn.execute_batch(SCHEMA)?;
-        let rows = collect();
-        let mut stmt = conn.prepare(
-            "INSERT INTO systemd_units (name, type, description, exec_start, path)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for r in rows {
-            stmt.execute(params![
-                r.name,
-                r.unit_type,
-                r.description,
-                r.exec_start,
-                r.path
-            ])?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = collect;
+            return Ok(());
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let rows = collect();
+            let mut stmt = conn.prepare(
+                "INSERT INTO systemd_units (name, type, description, exec_start, path)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for r in rows {
+                stmt.execute(params![
+                    r.name,
+                    r.unit_type,
+                    r.description,
+                    r.exec_start,
+                    r.path
+                ])?;
+            }
+            Ok(())
+        }
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 struct UnitRow {
     name: String,

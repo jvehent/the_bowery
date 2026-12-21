@@ -56,9 +56,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 ///
 /// If the home directory cannot be determined.
 pub fn default_path() -> Result<PathBuf> {
-    let home =
-        std::env::var_os("HOME").context("HOME is not set; pass an explicit archive path")?;
-    Ok(PathBuf::from(home).join(".bowery").join("alerts.db"))
+    let dir = bowery_platform::bowery_user_dir()
+        .context("home directory ($HOME / %USERPROFILE%) is not set; pass an explicit archive path")?;
+    Ok(dir.join("alerts.db"))
 }
 
 /// Collapses to the newest row per (agent, episode).

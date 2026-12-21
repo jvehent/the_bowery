@@ -8,7 +8,6 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -409,17 +408,7 @@ impl Identity {
     /// on-disk public key / fingerprint does not match the seed.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != KEY_FILE_MODE {
-            return Err(Error::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
+        verify_key_permissions(path)?;
 
         let mut contents = fs::read_to_string(path).map_err(|source| Error::Io {
             path: path.to_path_buf(),
@@ -526,38 +515,29 @@ impl IdentityFile {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    let mut name = p
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(".tmp");
-    p.set_file_name(name);
-    p
+    bowery_platform::tmp_path_for(path)
 }
 
-pub(crate) fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|source| Error::Io {
+pub(crate) fn verify_key_permissions(path: &Path) -> Result<()> {
+    bowery_platform::verify_private_file(path, true).map_err(|err| match err {
+        bowery_platform::PrivateFileError::InsecurePermissions { mode, .. } => {
+            Error::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            }
+        }
+        other => Error::Io {
             path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(bytes).map_err(|source| Error::Io {
+            source: other.into_io_error(),
+        },
+    })
+}
+
+pub(crate) fn write_with_mode(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
+    bowery_platform::write_private_new(path, bytes).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    file.sync_all().map_err(|source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -625,8 +605,13 @@ mod tests {
         let original = Identity::generate();
         original.save(&path).unwrap();
 
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, KEY_FILE_MODE, "key file must be mode 0600");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, KEY_FILE_MODE, "key file must be mode 0600");
+        }
+        verify_key_permissions(&path).unwrap();
 
         let loaded = Identity::load(&path).unwrap();
         assert_eq!(original.fingerprint(), loaded.fingerprint());
@@ -670,7 +655,17 @@ private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         let path = dir.path().join("identity.key");
         Identity::generate().save(&path).unwrap();
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let sid = bowery_platform::win32::current_user_sid_string().unwrap();
+            let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FR;;;WD)");
+            bowery_platform::win32::apply_sddl_dacl(&path, &sddl).unwrap();
+        }
         let err = Identity::load(&path).unwrap_err();
         assert!(matches!(err, Error::InsecurePermissions { .. }));
     }
@@ -699,7 +694,7 @@ private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             "fingerprint = \"",
             "fingerprint = \"00000000000000000000000000000000000000000000000000000000000000",
         );
-        fs::write(&path, tampered).unwrap();
+        bowery_platform::write_private_atomic(&path, tampered.as_bytes()).unwrap();
 
         let err = Identity::load(&path).unwrap_err();
         assert!(matches!(err, Error::Malformed(_)));

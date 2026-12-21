@@ -10,8 +10,6 @@ use bowery_crypto::VerifyingKey;
 use bowery_whisper::StaticResolver;
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_IDENTITY_PATH: &str = "/var/lib/bowery-dropbox/identity.key";
-const DEFAULT_REVOCATIONS_PATH: &str = "/var/lib/bowery-dropbox/revocations.b64";
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:443";
 const DEFAULT_CLUSTER_ID: &str = "bowery";
 const DEFAULT_PER_SENDER_MAX_ITEMS: usize = 2048;
@@ -120,11 +118,11 @@ fn decode_vk(encoded: &str, field: &str) -> Result<VerifyingKey> {
 }
 
 fn default_identity_path() -> PathBuf {
-    PathBuf::from(DEFAULT_IDENTITY_PATH)
+    PathBuf::from(bowery_platform::default_dropbox_state_dir()).join("identity.key")
 }
 
 fn default_revocations_path() -> PathBuf {
-    PathBuf::from(DEFAULT_REVOCATIONS_PATH)
+    PathBuf::from(bowery_platform::default_dropbox_state_dir()).join("revocations.b64")
 }
 
 fn default_bind_addr() -> SocketAddr {

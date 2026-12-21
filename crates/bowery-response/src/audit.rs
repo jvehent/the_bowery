@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use bowery_crypto::{Fingerprint, Identity, SIGNATURE_LEN, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -322,41 +322,27 @@ impl JsonlFileSink {
             })?;
         }
 
-        #[cfg(unix)]
-        if let Ok(md) = tokio::fs::symlink_metadata(&path).await
-            && md.file_type().is_symlink()
+        if let Ok(md) = std::fs::symlink_metadata(&path)
+            && bowery_platform::is_symlink_or_reparse(&md)
         {
             return Err(AuditError::Io {
                 path,
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "refusing to open audit log through symlink",
+                    "refusing to open audit log through symlink or reparse point",
                 ),
             });
         }
 
         let chain = recover_chain_state(&path).await?;
 
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = opts.open(&path).await.map_err(|source| AuditError::Io {
-            path: path.clone(),
-            source,
+        let std_file = bowery_platform::open_private_append(&path).map_err(|source| {
+            AuditError::Io {
+                path: path.clone(),
+                source,
+            }
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .await
-                .map_err(|source| AuditError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
+        let file = File::from_std(std_file);
         Ok(Self {
             path,
             state: Mutex::new(JsonlState { file, chain }),
@@ -425,18 +411,8 @@ async fn recover_chain_state(path: &Path) -> Result<ChainState, AuditError> {
     Ok(state)
 }
 
-#[cfg(unix)]
 fn create_private_audit_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_audit_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
+    bowery_platform::ensure_private_dir(path)
 }
 
 /// Append `line` and `fdatasync`, rolling the file length back to

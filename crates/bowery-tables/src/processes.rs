@@ -110,6 +110,7 @@ struct ProcRow {
     vsize_bytes: Option<i64>,
 }
 
+#[cfg(target_os = "linux")]
 fn collect(expose_cmdline: bool) -> Vec<ProcRow> {
     let Ok(iter) = procfs::process::all_processes() else {
         return Vec::new();
@@ -130,6 +131,50 @@ fn collect(expose_cmdline: bool) -> Vec<ProcRow> {
     out
 }
 
+#[cfg(windows)]
+fn collect(expose_cmdline: bool) -> Vec<ProcRow> {
+    crate::win32::collect_processes(expose_cmdline)
+        .into_iter()
+        .map(|r| ProcRow {
+            pid: r.pid,
+            ppid: r.ppid,
+            uid: None,
+            gid: None,
+            name: r.name,
+            cmdline: r.cmdline,
+            exe_path: r.exe_path,
+            start_time_unix: r.start_time_unix,
+            state: r.state,
+            threads: r.threads,
+            rss_bytes: r.rss_bytes,
+            vsize_bytes: r.vsize_bytes,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect(expose_cmdline: bool) -> Vec<ProcRow> {
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string));
+    let cmdline = expose_cmdline.then(|| std::env::args().collect::<Vec<_>>().join(" "));
+    vec![ProcRow {
+        pid: i64::from(std::process::id()),
+        ppid: Some(1),
+        name: exe_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_string),
+        cmdline,
+        exe_path,
+        state: Some("R".into()),
+        threads: Some(1),
+        ..Default::default()
+    }]
+}
+
+#[cfg(target_os = "linux")]
 fn build_row(
     proc: &procfs::process::Process,
     boot_time: Option<u64>,
@@ -176,6 +221,7 @@ fn build_row(
 
 /// `stat.starttime` is "clock ticks since boot". Convert to unix
 /// seconds using the kernel's boot wall-clock anchor.
+#[cfg(target_os = "linux")]
 fn compute_start_time_unix(starttime: u64, boot_time: Option<u64>, ticks: u64) -> Option<i64> {
     let boot = boot_time?;
     if ticks == 0 {
@@ -197,19 +243,24 @@ mod tests {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM processes", [], |row| row.get(0))
             .unwrap();
-        assert!(count > 0, "must observe at least the test process");
-        // The current pid must be present.
-        let my_pid = i64::from(std::process::id());
-        let found: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM processes WHERE pid = ?1",
-                params![my_pid],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(found, 1, "self pid must appear in processes");
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            assert!(count > 0, "must observe at least the test process");
+            // The current pid must be present.
+            let my_pid = i64::from(std::process::id());
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM processes WHERE pid = ?1",
+                    params![my_pid],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "self pid must appear in processes");
+        }
+        let _ = count;
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn self_row_has_expected_shape() {
         let conn = Connection::open_in_memory().unwrap();

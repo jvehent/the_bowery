@@ -37,7 +37,6 @@
 //! rather than a partial-content hash; operators wanting partial
 //! hashes can chunk client-side.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -66,31 +65,31 @@ pub fn register_file_functions(conn: &Connection) -> Result<(), TableError> {
 
     conn.create_scalar_function("bowery_file_size", 1, flags, |ctx| {
         let path: String = ctx.get(0)?;
-        Ok(metadata(&path).and_then(|m| i64::try_from(m.size()).ok()))
+        Ok(metadata(&path).and_then(|m| i64::try_from(m.len()).ok()))
     })
     .map_err(TableError::Sqlite)?;
 
     conn.create_scalar_function("bowery_file_mode", 1, flags, |ctx| {
         let path: String = ctx.get(0)?;
-        Ok(metadata(&path).map(|m| i64::from(m.mode())))
+        Ok(metadata(&path).and_then(|m| file_mode(&m)))
     })
     .map_err(TableError::Sqlite)?;
 
     conn.create_scalar_function("bowery_file_mtime_unix", 1, flags, |ctx| {
         let path: String = ctx.get(0)?;
-        Ok(metadata(&path).map(|m| m.mtime()))
+        Ok(metadata(&path).and_then(|m| file_mtime_unix(&m)))
     })
     .map_err(TableError::Sqlite)?;
 
     conn.create_scalar_function("bowery_file_owner_uid", 1, flags, |ctx| {
         let path: String = ctx.get(0)?;
-        Ok(metadata(&path).map(|m| i64::from(m.uid())))
+        Ok(metadata(&path).and_then(|m| file_uid(&m)))
     })
     .map_err(TableError::Sqlite)?;
 
     conn.create_scalar_function("bowery_file_owner_gid", 1, flags, |ctx| {
         let path: String = ctx.get(0)?;
-        Ok(metadata(&path).map(|m| i64::from(m.gid())))
+        Ok(metadata(&path).and_then(|m| file_gid(&m)))
     })
     .map_err(TableError::Sqlite)?;
 
@@ -107,6 +106,62 @@ fn metadata(path: &str) -> Option<std::fs::Metadata> {
     std::fs::metadata(path).ok()
 }
 
+fn file_mode(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(i64::from(meta.mode()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn file_mtime_unix(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(meta.mtime())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::UNIX_EPOCH;
+        let modified = meta.modified().ok()?;
+        match modified.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok(),
+            Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+        }
+    }
+}
+
+fn file_uid(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(i64::from(meta.uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn file_gid(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(i64::from(meta.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 /// SHA-256 of `path`'s contents as a 64-char lowercase hex
 /// string. Returns `None` on stat failure, on non-regular files
 /// (avoid hashing pipes / devices / sockets), on read failure,
@@ -118,7 +173,7 @@ fn sha256_hex(path: &str) -> Option<String> {
     if !meta.is_file() {
         return None;
     }
-    if meta.size() > MAX_HASH_BYTES {
+    if meta.len() > MAX_HASH_BYTES {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
@@ -152,12 +207,18 @@ mod tests {
 
     #[test]
     fn exists_resolves_for_a_known_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("bowery-exists-{}", std::process::id()));
+        std::fs::write(&path, b"probe").unwrap();
         let conn = fresh_conn();
         let exists: i64 = conn
-            .query_row("SELECT bowery_file_exists('/etc/passwd')", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT bowery_file_exists(?1)",
+                [path.to_str().unwrap()],
+                |row| row.get(0),
+            )
             .unwrap();
+        std::fs::remove_file(&path).ok();
         assert_eq!(exists, 1);
         let missing: i64 = conn
             .query_row(
@@ -171,12 +232,18 @@ mod tests {
 
     #[test]
     fn size_returns_positive_for_known_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("bowery-size-{}", std::process::id()));
+        std::fs::write(&path, b"probe-bytes").unwrap();
         let conn = fresh_conn();
         let size: Option<i64> = conn
-            .query_row("SELECT bowery_file_size('/etc/passwd')", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT bowery_file_size(?1)",
+                [path.to_str().unwrap()],
+                |row| row.get(0),
+            )
             .unwrap();
+        std::fs::remove_file(&path).ok();
         assert!(size.unwrap() > 0);
     }
 
@@ -205,11 +272,14 @@ mod tests {
 
     #[test]
     fn sha256_returns_null_for_directory() {
+        let dir = std::env::temp_dir();
         let conn = fresh_conn();
         let hash: Option<String> = conn
-            .query_row("SELECT bowery_file_sha256_hex('/etc')", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT bowery_file_sha256_hex(?1)",
+                [dir.to_str().unwrap()],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(hash.is_none(), "directories should not be hashed");
     }

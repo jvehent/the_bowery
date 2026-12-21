@@ -12,6 +12,7 @@ readme.workspace = true
 
 [dependencies]
 bowery-crypto = { workspace = true }
+bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 
 base64 = { workspace = true }

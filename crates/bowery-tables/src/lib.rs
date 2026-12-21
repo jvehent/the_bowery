@@ -30,6 +30,8 @@ pub mod system_info;
 pub mod systemd_units;
 pub mod users;
 mod utmp;
+#[cfg(windows)]
+mod win32;
 
 use rusqlite::Connection;
 use thiserror::Error;

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Build and run `x86_64-pc-windows-msvc` targets from WSL2 against the host
+# Visual Studio BuildTools + Windows 10/11 SDK, executing `.exe` test binaries
+# directly on a real Windows NTFS temp directory with closed stdin so Windows
+# Defender / 9P (`\\wsl.localhost`) and console stdin never stall execution.
+set -euo pipefail
+
+if [[ "${BOWERY_WSL_WIN_RUNNER_MODE:-0}" == "1" ]]; then
+    exe="$1"
+    shift
+    stage_dir="/mnt/c/Temp/bowery-xtest/bin"
+    tmp_dir="/mnt/c/Temp/bowery-xtest/tmp"
+    mkdir -p "$stage_dir" "$tmp_dir"
+    staged="${stage_dir}/$(basename "$exe")"
+    cp -f "$exe" "$staged"
+    # Export Windows-side TEMP/TMP via WSLENV so `tempfile::tempdir()` inside
+    # the Windows test process lands on real NTFS (`C:\Temp\bowery-xtest\tmp`)
+    # where DACLs, reparse points, and FileIds work natively.
+    export TEMP='C:\Temp\bowery-xtest\tmp'
+    export TMP='C:\Temp\bowery-xtest\tmp'
+    export WSLENV="TEMP:TMP${WSLENV:+:$WSLENV}"
+    exec "$staged" "$@" </dev/null
+fi
+
+MSVC_DIR=$(ls -d "/mnt/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Tools/MSVC/* 2>/dev/null | tail -n 1)
+SDK_ROOT="/mnt/c/Program Files (x86)/Windows Kits/10"
+SDK_VER=$(ls -1 "${SDK_ROOT}/Lib" | grep -E '^10\.' | sort -V | tail -n 1)
+
+if [[ -z "${MSVC_DIR}" || -z "${SDK_VER}" ]]; then
+    echo "error: Visual Studio BuildTools or Windows 10 SDK not found under /mnt/c/Program Files (x86)" >&2
+    exit 1
+fi
+
+SYSROOT_BIN="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+RUST_LLD="${SYSROOT_BIN}/rust-lld"
+
+XWIN_LINK_DIR="/tmp/bowery-xwin-sdk"
+mkdir -p "$XWIN_LINK_DIR"
+ln -sfn "$MSVC_DIR" "${XWIN_LINK_DIR}/msvc"
+ln -sfn "$SDK_ROOT" "${XWIN_LINK_DIR}/sdk"
+
+# Wrapper clang script for cc-rs (`ring`, `rusqlite` bundled SQLite) targeting MSVC ABI.
+CLANG_WRAP="${XWIN_LINK_DIR}/clang-cl-msvc.sh"
+cat > "$CLANG_WRAP" <<EOF
+#!/usr/bin/env bash
+exec clang --target=x86_64-pc-windows-msvc \\
+    -Wno-unused-command-line-argument \\
+    -fms-extensions -fms-compatibility -fms-compatibility-version=19.40 \\
+    -isystem "${XWIN_LINK_DIR}/msvc/include" \\
+    -isystem "${XWIN_LINK_DIR}/sdk/Include/${SDK_VER}/ucrt" \\
+    -isystem "${XWIN_LINK_DIR}/sdk/Include/${SDK_VER}/shared" \\
+    -isystem "${XWIN_LINK_DIR}/sdk/Include/${SDK_VER}/um" \\
+    "\$@"
+EOF
+chmod +x "$CLANG_WRAP"
+
+SELF_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+RUNNER_WRAP="${XWIN_LINK_DIR}/runner.sh"
+cat > "$RUNNER_WRAP" <<EOF
+#!/usr/bin/env bash
+BOWERY_WSL_WIN_RUNNER_MODE=1 exec "$SELF_SCRIPT" "\$@"
+EOF
+chmod +x "$RUNNER_WRAP"
+
+LLVM_AR_BIN=$(command -v llvm-ar || command -v llvm-ar-21 || command -v ar)
+ln -sfn "$LLVM_AR_BIN" "${XWIN_LINK_DIR}/llvm-ar"
+
+export CC_x86_64_pc_windows_msvc="$CLANG_WRAP"
+export AR_x86_64_pc_windows_msvc="${XWIN_LINK_DIR}/llvm-ar"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$RUST_LLD"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$RUNNER_WRAP"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-L native=${XWIN_LINK_DIR}/msvc/lib/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/ucrt/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/um/x64"
+
+cmd="$1"
+shift
+exec cargo "$cmd" --target x86_64-pc-windows-msvc "$@"

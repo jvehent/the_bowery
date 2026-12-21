@@ -65,6 +65,7 @@ struct ListenRow {
     inode: i64,
 }
 
+#[cfg(target_os = "linux")]
 fn collect() -> Vec<ListenRow> {
     let mut out = Vec::new();
     if let Ok(entries) = procfs::net::tcp() {
@@ -94,6 +95,28 @@ fn collect() -> Vec<ListenRow> {
     out
 }
 
+#[cfg(windows)]
+fn collect() -> Vec<ListenRow> {
+    crate::win32::collect_sockets()
+        .into_iter()
+        .filter(|s| s.is_listening)
+        .map(|s| ListenRow {
+            protocol: s.protocol,
+            family: s.family,
+            address: s.local_address,
+            port: s.local_port,
+            uid: 0,
+            inode: s.inode,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect() -> Vec<ListenRow> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
 fn push_tcp(
     out: &mut Vec<ListenRow>,
     protocol: &'static str,
@@ -110,6 +133,7 @@ fn push_tcp(
     });
 }
 
+#[cfg(target_os = "linux")]
 fn push_udp(
     out: &mut Vec<ListenRow>,
     protocol: &'static str,

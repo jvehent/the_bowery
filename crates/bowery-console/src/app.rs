@@ -1145,12 +1145,7 @@ impl Drop for App {
 }
 
 fn history_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".bowery")
-            .join("console-history"),
-    )
+    bowery_platform::bowery_user_dir().map(|dir| dir.join("console-history"))
 }
 
 fn load_history_into_input() -> InputState {

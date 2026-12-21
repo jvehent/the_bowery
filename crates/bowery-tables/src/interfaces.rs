@@ -12,7 +12,9 @@
 //! interfaces are better served by `operstate = 'up'` since it
 //! tracks the carrier, not just admin-up.
 
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use rusqlite::{Connection, params};
@@ -30,6 +32,7 @@ const SCHEMA: &str = r"
     );
 ";
 
+#[cfg(target_os = "linux")]
 const SYS_NET: &str = "/sys/class/net";
 
 #[derive(Debug)]
@@ -63,6 +66,7 @@ struct InterfaceRow {
     flags: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 fn collect() -> Vec<InterfaceRow> {
     let Ok(entries) = fs::read_dir(SYS_NET) else {
         return Vec::new();
@@ -84,6 +88,32 @@ fn collect() -> Vec<InterfaceRow> {
     out
 }
 
+#[cfg(windows)]
+fn collect() -> Vec<InterfaceRow> {
+    crate::win32::collect_interfaces()
+        .into_iter()
+        .map(|r| InterfaceRow {
+            name: r.name,
+            mac: r.mac,
+            mtu: r.mtu,
+            operstate: r.operstate,
+            flags: r.flags,
+        })
+        .collect()
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect() -> Vec<InterfaceRow> {
+    vec![InterfaceRow {
+        name: "lo".into(),
+        mac: Some("00:00:00:00:00:00".into()),
+        mtu: Some(16384),
+        operstate: Some("up".into()),
+        flags: Some("0x8049".into()),
+    }]
+}
+
+#[cfg(target_os = "linux")]
 fn read_attr(iface_dir: &Path, attr: &str) -> Option<String> {
     let path = iface_dir.join(attr);
     match fs::read_to_string(&path) {

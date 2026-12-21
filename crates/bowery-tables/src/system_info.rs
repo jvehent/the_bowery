@@ -79,6 +79,7 @@ struct SysInfo {
     kernel_version: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 fn collect() -> SysInfo {
     let mut out = SysInfo {
         hostname: read_trimmed("/proc/sys/kernel/hostname"),
@@ -99,6 +100,49 @@ fn collect() -> SysInfo {
         out.physical_memory_bytes = parse_meminfo_total_bytes(&contents);
     }
     out
+}
+
+#[cfg(windows)]
+fn collect() -> SysInfo {
+    let _ = (read_trimmed, parse_cpuinfo, parse_meminfo_total_bytes);
+    let w = crate::win32::collect_system_info();
+    SysInfo {
+        hostname: w.hostname,
+        cpu_brand: w.cpu_brand,
+        cpu_logical_cores: w.cpu_logical_cores,
+        physical_memory_bytes: w.physical_memory_bytes,
+        kernel_version: w.kernel_version,
+        ..Default::default()
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn collect() -> SysInfo {
+    let _ = (read_trimmed, parse_cpuinfo, parse_meminfo_total_bytes);
+    let hostname = std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some("localhost".into()));
+    let kernel_version = std::process::Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(std::env::consts::OS.into()));
+    let cpu_logical_cores = std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| i64::try_from(n.get()).ok());
+    SysInfo {
+        hostname,
+        cpu_logical_cores,
+        kernel_version,
+        ..Default::default()
+    }
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
