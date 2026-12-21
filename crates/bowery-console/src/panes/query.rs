@@ -16,7 +16,7 @@ use bowery_cli::exec::{self, CollectSink, FanoutCollectSink};
 use bowery_proto::SqlValueKind;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use tokio::sync::Mutex;
 
 use crate::browse::Browser;
@@ -88,7 +88,7 @@ impl QueryPane {
         } else {
             "Query (relay · f toggle)"
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -142,7 +142,7 @@ impl QueryPane {
                 chunks[1],
                 result,
                 &mut self.browser,
-                "↑↓ move  ⏎ row detail  f toggle fanout",
+                "↑↓ move  ⏎ row detail  y copy SQL  f toggle fanout",
             ),
             QueryStatus::Error { message, .. } => {
                 f.render_widget(
@@ -183,6 +183,16 @@ impl QueryPane {
 
     pub(crate) fn browser_mut(&mut self) -> &mut Browser {
         &mut self.browser
+    }
+
+    /// Most recent SQL text submitted on this pane (for clipboard copy).
+    pub(crate) fn last_sql(&self) -> Option<&str> {
+        match &self.status {
+            QueryStatus::Idle => None,
+            QueryStatus::Running { sql, .. }
+            | QueryStatus::Rendered { sql, .. }
+            | QueryStatus::Error { sql, .. } => Some(sql.as_str()),
+        }
     }
 
     /// The selected row's `(column, value)` pairs, for the detail

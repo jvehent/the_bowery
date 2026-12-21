@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::browse::Scroll;
 use crate::theme;
@@ -47,9 +47,7 @@ impl HelpPane {
     }
 
     pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Help (↑↓/PgUp/PgDn scroll · Home jumps to top)");
+        let block = crate::panes::pane_block("Help (↑↓/PgUp/PgDn scroll · Home jumps to top)");
         let inner = block.inner(area);
         f.render_widget(block, area);
 

@@ -41,6 +41,34 @@ impl InputState {
         self.history_cursor = None;
     }
 
+    /// Normalize pasted text for the single-line prompt: flatten newlines
+    /// and tabs into single spaces, drop other control characters, and
+    /// insert at the cursor without auto-submitting.
+    pub(crate) fn insert_paste(&mut self, text: &str) -> bool {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut last_was_space = false;
+        for ch in text.chars() {
+            if matches!(ch, '\r' | '\n' | '\t' | ' ') {
+                if !last_was_space {
+                    cleaned.push(' ');
+                    last_was_space = true;
+                }
+            } else if !ch.is_control() {
+                cleaned.push(ch);
+                last_was_space = false;
+            }
+        }
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return false;
+        }
+        let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+        self.buffer.insert_str(cursor, cleaned);
+        self.cursor = cursor + cleaned.len();
+        self.history_cursor = None;
+        true
+    }
+
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> InputAction {
         match (key.code, key.modifiers) {
             (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -54,10 +82,27 @@ impl InputState {
                 InputAction::Submit(line)
             }
             (KeyCode::Esc, _) => InputAction::Cancel,
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                if self.buffer.is_empty() {
+                    InputAction::Passthrough
+                } else {
+                    self.clear();
+                    InputAction::Edited
+                }
+            }
+            (KeyCode::Char('a'), KeyModifiers::CONTROL) | (KeyCode::Home, _) => {
+                self.cursor = 0;
+                InputAction::Edited
+            }
+            (KeyCode::Char('e'), KeyModifiers::CONTROL) | (KeyCode::End, _) => {
+                self.cursor = self.buffer.len();
+                InputAction::Edited
+            }
             (KeyCode::Backspace, _) => {
-                if self.cursor > 0 {
-                    let prev = self.cursor - 1;
-                    self.buffer.remove(prev);
+                let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+                if cursor > 0 {
+                    let prev = prev_char_boundary(&self.buffer, cursor);
+                    self.buffer.drain(prev..cursor);
                     self.cursor = prev;
                     InputAction::Edited
                 } else {
@@ -65,42 +110,39 @@ impl InputState {
                 }
             }
             (KeyCode::Delete, _) => {
-                if self.cursor < self.buffer.len() {
-                    self.buffer.remove(self.cursor);
+                let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+                if cursor < self.buffer.len() {
+                    let next = next_char_boundary(&self.buffer, cursor);
+                    self.buffer.drain(cursor..next);
                     InputAction::Edited
                 } else {
                     InputAction::Passthrough
                 }
             }
             (KeyCode::Left, _) => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
+                let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+                if cursor > 0 {
+                    self.cursor = prev_char_boundary(&self.buffer, cursor);
                     InputAction::Edited
                 } else {
                     InputAction::Passthrough
                 }
             }
             (KeyCode::Right, _) => {
-                if self.cursor < self.buffer.len() {
-                    self.cursor += 1;
+                let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+                if cursor < self.buffer.len() {
+                    self.cursor = next_char_boundary(&self.buffer, cursor);
                     InputAction::Edited
                 } else {
                     InputAction::Passthrough
                 }
             }
-            (KeyCode::Home, _) => {
-                self.cursor = 0;
-                InputAction::Edited
-            }
-            (KeyCode::End, _) => {
-                self.cursor = self.buffer.len();
-                InputAction::Edited
-            }
             (KeyCode::Up, _) => self.history_step(1),
             (KeyCode::Down, _) => self.history_step(-1),
             (KeyCode::Char(c), m) if !m.contains(KeyModifiers::CONTROL) => {
-                self.buffer.insert(self.cursor, c);
-                self.cursor += c.len_utf8();
+                let cursor = clamp_char_boundary(&self.buffer, self.cursor);
+                self.buffer.insert(cursor, c);
+                self.cursor = cursor + c.len_utf8();
                 InputAction::Edited
             }
             _ => InputAction::Passthrough,
@@ -127,5 +169,57 @@ impl InputState {
             self.cursor = 0;
         }
         InputAction::Edited
+    }
+}
+
+fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    s[..idx].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    s[idx..]
+        .char_indices()
+        .nth(1)
+        .map_or(s.len(), |(offset, _)| idx + offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_paste_flattens_multiline_sql_and_strips_controls() {
+        let mut input = InputState::new();
+        assert!(input.insert_paste("SELECT a\r\n  FROM b\n\tWHERE c = 1;\x07\n"));
+        assert_eq!(input.buffer, "SELECT a FROM b WHERE c = 1;");
+        assert_eq!(input.cursor, input.buffer.len());
+        assert!(!input.insert_paste("\n\r\t\x1b"));
+    }
+
+    #[test]
+    fn utf8_cursor_navigation_and_deletion_are_safe() {
+        let mut input = InputState::new();
+        assert!(input.insert_paste("a—b…c"));
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(input.buffer, "a—…c");
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(input.buffer, "a—c");
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(input.cursor, 0);
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(input.cursor, input.buffer.len());
+        let _ = input.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(input.buffer.is_empty());
+        assert_eq!(input.cursor, 0);
     }
 }

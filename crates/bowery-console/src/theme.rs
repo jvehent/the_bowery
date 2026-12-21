@@ -66,3 +66,15 @@ pub(crate) fn header_row() -> Style {
         .bg(Color::Gray)
         .add_modifier(Modifier::BOLD)
 }
+
+/// Subtle horizontal divider between stacked borderless sections.
+pub(crate) fn divider() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+/// Section title rendered on top of a borderless pane's horizontal rule.
+pub(crate) fn pane_section_title() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}

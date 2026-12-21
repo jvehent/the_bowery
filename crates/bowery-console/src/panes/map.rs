@@ -23,7 +23,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use tokio::sync::mpsc;
 
 use crate::app::{EngineEvent, Relay};
@@ -122,7 +122,7 @@ impl MapPane {
             (None, None) if self.loading => "Map (loading…)".to_string(),
             _ => "Map".to_string(),
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 

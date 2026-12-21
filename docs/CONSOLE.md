@@ -462,6 +462,13 @@ verbs:
 
 In the Query and Chat panes, press `f` (with an empty prompt) to toggle fan-out mode (or pass `--fanout` at startup). In the Chat pane, `x` runs the draft SQL with the current scope and `X` always runs it with fleet fan-out across all peers.
 
+### Copy / paste
+
+- **Borderless selection:** Panes use a single top horizontal rule with no left, right, or bottom borders so terminal drag-selection never captures `│` characters or trailing padding spaces.
+- **Bracketed multi-line paste:** Pasting multi-line SQL flattens newlines/tabs into single spaces and drops control characters without auto-submitting.
+- **Prompt editing:** `Ctrl-A` start, `Ctrl-E` end, `Ctrl-U` clear line. Long lines scroll horizontally with the cursor.
+- **One-key copy (OSC 52):** Press `y` (empty prompt) in Chat to copy the draft SQL, in Query to copy the last SQL, or inside Query/Peers/Alerts detail overlays to copy the selected record.
+
 Each command updates the status bar with a confirmation or an
 error message.
 

@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use tokio::sync::mpsc;
 
 use crate::app::{EngineEvent, Relay};
@@ -109,7 +109,7 @@ impl DoctorPane {
     }
 
     pub(crate) fn render(&mut self, f: &mut Frame<'_>, area: Rect) {
-        let block = Block::default().borders(Borders::ALL).title("Doctor");
+        let block = crate::panes::pane_block("Doctor");
         let inner = block.inner(area);
         f.render_widget(block, area);
 

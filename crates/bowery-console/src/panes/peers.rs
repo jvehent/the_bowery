@@ -9,7 +9,7 @@ use bowery_cli::peers::{Manifest, Peer};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
+use ratatui::widgets::{Cell, Paragraph, Row as TableRow, Table, TableState};
 
 use crate::browse::Browser;
 use crate::panes::kv;
@@ -57,7 +57,7 @@ impl PeersPane {
             Some(p) => format!("Peers ({} entries · {})", self.entries.len(), p.display()),
             None => "Peers (not loaded)".to_string(),
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -127,9 +127,7 @@ impl PeersPane {
         let Some(peer) = self.selected_peer().cloned() else {
             return;
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Peer detail — Esc back");
+        let block = crate::panes::pane_block("Peer detail — Esc back");
         let inner = block.inner(area);
         f.render_widget(block, area);
 

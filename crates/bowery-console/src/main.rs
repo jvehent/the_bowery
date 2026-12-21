@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -153,7 +154,7 @@ fn main() -> Result<()> {
 
     enable_raw_mode().context("enable raw mode")?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).context("enter alt screen")?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste).context("enter alt screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("construct terminal")?;
 
@@ -164,7 +165,7 @@ fn main() -> Result<()> {
 
     disable_raw_mode().ok();
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen).ok();
+    execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen).ok();
 
     // Tell the operator where the noise went, but only if something
     // actually wrote there — otherwise it's just clutter on every exit.

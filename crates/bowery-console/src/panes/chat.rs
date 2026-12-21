@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use tokio::sync::mpsc;
 
 use crate::app::EngineEvent;
@@ -208,21 +208,21 @@ impl ChatPane {
             format!("Chat ({} · thinking…)", self.backend.name())
         } else if self.draft_sql.is_some() {
             format!(
-                "Chat ({} · press x run · X fanout · f toggle scope)",
+                "Chat ({} · x run · X fanout · y copy · f toggle scope)",
                 self.backend.name()
             )
         } else {
             let scope = if fanout { "FANOUT" } else { "relay" };
             format!("Chat ({} · {scope} · f toggle scope)", self.backend.name())
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
         let chunks = if self.draft_sql.is_some() {
             Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(0), Constraint::Length(7)])
+                .constraints([Constraint::Min(0), Constraint::Length(8)])
                 .split(inner)
         } else {
             std::rc::Rc::from(vec![inner].into_boxed_slice())
@@ -290,20 +290,16 @@ impl ChatPane {
             .unwrap_or("(no draft)")
             .to_string();
         let banner = if fanout {
-            "DRAFT SQL — press x to run (FANOUT: all peers) · f switch to single relay"
+            "DRAFT SQL — x run (FANOUT) · y copy · f toggle scope"
         } else {
-            "DRAFT SQL — press x to run (relay only) · X to run with FANOUT (all peers)"
+            "DRAFT SQL — x run (relay) · X fanout · y copy"
         };
-        let body = vec![
-            Line::from(Span::styled(
-                banner,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(sql, Style::default().fg(Color::Green))),
-        ];
-        Paragraph::new(body).wrap(Wrap { trim: false })
+        Paragraph::new(Line::from(Span::styled(
+            sql,
+            Style::default().fg(Color::Green),
+        )))
+        .block(crate::panes::pane_block(banner))
+        .wrap(Wrap { trim: false })
     }
 }
 

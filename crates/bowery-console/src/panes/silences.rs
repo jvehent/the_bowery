@@ -18,7 +18,7 @@ use std::time::Duration;
 use bowery_cli::exec::{self, CollectSink};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use tokio::sync::mpsc;
 
 use crate::app::{EngineEvent, Relay};
@@ -123,7 +123,7 @@ impl SilencesPane {
             (None, Some(s)) => format!("Silences ({} in force · r refreshes)", s.rows.len()),
             (None, None) => "Silences (loading…)".to_string(),
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
 

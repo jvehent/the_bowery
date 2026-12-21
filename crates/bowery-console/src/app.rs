@@ -219,10 +219,14 @@ impl App {
             tokio::select! {
                 ev = term_events.next() => {
                     let Some(ev) = ev else { break };
-                    if let Ok(Event::Key(k)) = ev
-                        && k.kind == KeyEventKind::Press
-                    {
-                        self.handle_key(k);
+                    match ev {
+                        Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                            self.handle_key(k);
+                        }
+                        Ok(Event::Paste(text)) => {
+                            self.handle_paste(&text);
+                        }
+                        _ => {}
                     }
                 }
                 eng = self.engine_rx.recv() => {
@@ -270,19 +274,21 @@ impl App {
                     && input_empty
                     && matches!(self.current_pane, PaneId::Query | PaneId::Chat) =>
             {
-                self.fanout = !self.fanout;
-                let mode = if self.fanout {
-                    "FANOUT (all peers)"
-                } else {
-                    "relay only"
-                };
-                self.status_message = Some(format!("query scope → {mode}"));
+                self.toggle_fanout();
                 return true;
             }
             (KeyCode::Char('x'), KeyModifiers::NONE)
                 if pane_mode && input_empty && self.current_pane == PaneId::Chat =>
             {
                 self.run_chat_draft(self.fanout);
+                return true;
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE)
+                if pane_mode
+                    && input_empty
+                    && matches!(self.current_pane, PaneId::Chat | PaneId::Query) =>
+            {
+                self.yank_active_pane();
                 return true;
             }
             (KeyCode::Char('X'), m)
@@ -695,10 +701,86 @@ impl App {
     ///
     /// This is the investigative core of the redesign — a detail view
     /// that can only be read is a dead end.
+    fn handle_paste(&mut self, text: &str) {
+        if matches!(self.input_mode, InputMode::Pane | InputMode::Palette)
+            && self.input.insert_paste(text)
+        {
+            self.status_message = Some("pasted".into());
+        }
+    }
+
+    fn yank_active_pane(&mut self) {
+        let (label, content) = match self.current_pane {
+            PaneId::Chat => (
+                "draft SQL",
+                self.chat_pane.draft_sql.as_deref().map(str::to_string),
+            ),
+            PaneId::Query => ("SQL", self.query_pane.last_sql().map(str::to_string)),
+            _ => return,
+        };
+        let Some(text) = content else {
+            self.status_message = Some(format!("no {label} to copy"));
+            return;
+        };
+        self.yank_text(label, &text);
+    }
+
+    fn yank_detail(&mut self) -> bool {
+        let Some((label, text)) = (match self.current_pane {
+            PaneId::Query => self.query_pane.selected_row().map(|pairs| {
+                let body = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("row", body)
+            }),
+            PaneId::Peers => self.peers_pane.selected_peer().map(|p| {
+                let addr = p.addr.as_deref().unwrap_or("-");
+                (
+                    "peer",
+                    format!(
+                        "name: {}\nfingerprint: {}\npubkey_b64: {}\naddr: {addr}",
+                        p.name, p.fp, p.pubkey_b64
+                    ),
+                )
+            }),
+            PaneId::Alerts => self.alerts_pane.selected_alert().map(|a| {
+                (
+                    "alert",
+                    format!(
+                        "episode: {}\nrule: {}\nsuspicion: {:.2}\nexe_path: {}\nexe_sha256: {}\nrationale: {}",
+                        a.episode_id,
+                        a.rule_id,
+                        a.suspicion,
+                        a.exe_path,
+                        a.exe_sha256_hex,
+                        a.rationale
+                    ),
+                )
+            }),
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.yank_text(label, &text);
+        true
+    }
+
+    fn yank_text(&mut self, label: &str, text: &str) {
+        self.status_message = Some(match copy_to_clipboard_osc52(text) {
+            Ok(()) => format!("copied {label} to clipboard"),
+            Err(e) => format!("clipboard copy failed: {e}"),
+        });
+    }
+
     fn handle_detail_key(&mut self, key: KeyEvent) -> bool {
         let KeyCode::Char(c) = key.code else {
             return false;
         };
+        if c == 'y' && self.yank_detail() {
+            return true;
+        }
         let Some(sql) = self.pivot_sql(c) else {
             return false;
         };
@@ -874,7 +956,7 @@ impl App {
                 Constraint::Length(1), // status bar
                 Constraint::Length(1), // tabs
                 Constraint::Min(0),    // pane
-                Constraint::Length(3), // input
+                Constraint::Length(2), // input (top rule + prompt row)
             ])
             .split(area);
 
@@ -882,6 +964,16 @@ impl App {
         self.render_tabs(f, chunks[1]);
         self.render_pane(f, chunks[2]);
         self.render_input(f, chunks[3]);
+    }
+
+    fn toggle_fanout(&mut self) {
+        self.fanout = !self.fanout;
+        let mode = if self.fanout {
+            "FANOUT (all peers)"
+        } else {
+            "relay only"
+        };
+        self.status_message = Some(format!("query scope → {mode}"));
     }
 
     fn run_chat_draft(&mut self, fanout: bool) {
@@ -1187,14 +1279,13 @@ impl App {
     /// only key that proceeds.
     fn render_silence_overlay(&mut self, f: &mut Frame<'_>, area: Rect) {
         use ratatui::text::{Line, Span};
-        use ratatui::widgets::{Block, Borders, Paragraph};
+        use ratatui::widgets::Paragraph;
 
         let Some(d) = self.silence_draft.as_ref() else {
             return;
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Silence this finding — y confirms, any other key cancels");
+        let block =
+            crate::panes::pane_block("Silence this finding — y confirms, any other key cancels");
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -1305,22 +1396,32 @@ impl App {
             InputMode::Detail => "detail (Esc back) > ".to_string(),
             InputMode::Silence => "silence? ".to_string(),
         };
-        let block = Block::default().borders(Borders::ALL);
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(theme::divider());
         let inner = block.inner(area);
         f.render_widget(block, area);
+
+        let prompt_chars = prompt.chars().count();
+        let avail = (inner.width as usize).saturating_sub(prompt_chars).max(1);
+        let safe_cursor = self.input.cursor.min(self.input.buffer.len());
+        let cursor_prefix = if self.input.buffer.is_char_boundary(safe_cursor) {
+            &self.input.buffer[..safe_cursor]
+        } else {
+            ""
+        };
+        let cursor_chars = cursor_prefix.chars().count();
+        let scroll = cursor_chars.saturating_sub(avail.saturating_sub(1));
+        let visible: String = self.input.buffer.chars().skip(scroll).take(avail).collect();
         let line = Line::from(vec![
-            Span::styled(prompt.clone(), theme::input_prompt()),
-            Span::raw(self.input.buffer.clone()),
+            Span::styled(prompt, theme::input_prompt()),
+            Span::raw(visible),
         ]);
         f.render_widget(Paragraph::new(line), inner);
-        // Best-effort cursor placement: prompt width + buffer prefix
-        // up to the cursor offset, both measured by character count
-        // (UTF-8 input fits within terminal cells well enough for
-        // operator-style ASCII SQL).
-        let prompt_chars = u16::try_from(prompt.chars().count()).unwrap_or(u16::MAX);
-        let cursor_chars = u16::try_from(self.input.buffer[..self.input.cursor].chars().count())
-            .unwrap_or(u16::MAX);
-        let x = inner.x + prompt_chars + cursor_chars;
+
+        let rel_cursor = cursor_chars.saturating_sub(scroll);
+        let x_off = u16::try_from(prompt_chars + rel_cursor).unwrap_or(u16::MAX);
+        let x = inner.x.saturating_add(x_off);
         let y = inner.y;
         f.set_cursor_position((x.min(inner.x + inner.width.saturating_sub(1)), y));
     }
@@ -1362,6 +1463,18 @@ fn save_history(history: &[String]) -> std::io::Result<()> {
     }
     let body = history.join("\n");
     std::fs::write(path, body)
+}
+
+/// Copy `text` to the host clipboard via OSC 52 (`\x1b]52;c;<b64>\x07`).
+/// Supported natively by Windows Terminal, iTerm2, Kitty, Alacritty, and
+/// SSH sessions without external clipboard dependencies.
+fn copy_to_clipboard_osc52(text: &str) -> std::io::Result<()> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1b]52;c;{b64}\x07")?;
+    out.flush()
 }
 
 fn resolve_connect_peer<'a>(

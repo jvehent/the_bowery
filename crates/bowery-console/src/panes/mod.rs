@@ -101,6 +101,21 @@ pub(crate) fn split_hint(
     (parts[0], parts[1])
 }
 
+/// Copy/paste-friendly pane container: a single top horizontal rule
+/// with a styled title and no left, right, or bottom borders so
+/// mouse drag-selection never captures `│` characters or right-edge
+/// padding spaces.
+pub(crate) fn pane_block(
+    title: impl Into<ratatui::text::Line<'static>>,
+) -> ratatui::widgets::Block<'static> {
+    use ratatui::widgets::{Block, Borders};
+    Block::default()
+        .borders(Borders::TOP)
+        .border_style(crate::theme::divider())
+        .title(title)
+        .title_style(crate::theme::pane_section_title())
+}
+
 /// One `label: value` line in a detail overlay.
 pub(crate) fn kv(label: &str, value: impl Into<String>) -> ratatui::text::Line<'static> {
     use ratatui::text::{Line, Span};
@@ -195,7 +210,7 @@ pub(crate) fn render_sink_detail(
     hint: &str,
 ) {
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+    use ratatui::widgets::{Paragraph, Wrap};
 
     // Sync here too: the overlay must not depend on the list having been
     // rendered first, and a refresh can shrink the set while it's open.
@@ -207,7 +222,7 @@ pub(crate) fn render_sink_detail(
         return;
     };
 
-    let block = Block::default().borders(Borders::ALL).title(format!(
+    let block = pane_block(format!(
         "{title} — row {} of {} — Esc back",
         idx + 1,
         sink.rows.len()
@@ -321,6 +336,12 @@ mod tests {
         assert!(out.contains(&"f".repeat(64)), "64-char value must be whole");
         assert!(out.contains("tail"), "later columns must still render");
         assert!(out.contains("pivots: x"), "hint line missing");
+        for ch in ['│', '┌', '┐', '└', '┘'] {
+            assert!(
+                !out.contains(ch),
+                "borderless detail must not render {ch}: {out}"
+            );
+        }
     }
 
     #[test]

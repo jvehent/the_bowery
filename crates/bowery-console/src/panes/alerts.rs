@@ -34,7 +34,7 @@ use bowery_proto::Alert;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
+use ratatui::widgets::{Cell, Paragraph, Row as TableRow, Table, TableState};
 use time::OffsetDateTime;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -248,7 +248,7 @@ impl AlertsPane {
                 truncate(&self.filter_text, 40)
             )
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = crate::panes::pane_block(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.browser.set_len(self.alerts.len());
@@ -375,9 +375,7 @@ impl AlertsPane {
         let Some(alert) = self.selected_alert() else {
             return;
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Alert detail — Esc back");
+        let block = crate::panes::pane_block("Alert detail — Esc back");
         let inner = block.inner(area);
         f.render_widget(block, area);
 
