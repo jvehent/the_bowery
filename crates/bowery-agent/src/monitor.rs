@@ -403,7 +403,7 @@ mod windows_watcher {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

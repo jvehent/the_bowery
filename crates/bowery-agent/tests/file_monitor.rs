@@ -545,9 +545,15 @@ fn dpkg_db_with_conffile(dir: &Path, pkg: &str, conffile: &Path) {
 /// Install `index` on a started agent, after its own startup load lands.
 #[cfg(unix)]
 async fn install_index(agent: &Agent, index: bowery_analysis::provenance::PackageIndex) {
-    let settle = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !agent.packages().is_ready() && tokio::time::Instant::now() < settle {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let has_host_pkg_db =
+        Path::new("/var/lib/dpkg/info").is_dir() || Path::new("/var/lib/rpm").is_dir();
+    if has_host_pkg_db {
+        let settle = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !agent.packages().is_ready() && tokio::time::Instant::now() < settle {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     agent.packages().install(index);
 }

@@ -432,14 +432,22 @@ async fn a_binary_already_in_the_baseline_still_gets_described() {
 /// if the rule still fires without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exec_in_place_setid_helper_explains_a_root_transition() {
-    // A real packaged setuid-root helper on this host. Without one the
-    // exemption cannot be exercised, and passing would mean nothing.
+    // A real packaged setuid-root helper on this host. Without both a host
+    // package database and an intact setuid helper, the exemption cannot be
+    // exercised and passing would mean nothing.
+    let sys_pkg = bowery_analysis::provenance::PackageIndex::load_system();
+    if !sys_pkg.is_available() {
+        eprintln!("no host package database here; skipping");
+        return;
+    }
     let helper = ["/usr/bin/pkexec", "/usr/bin/sudo", "/bin/su", "/usr/bin/su"]
         .iter()
         .map(PathBuf::from)
         .find(|p| {
             p.is_file()
                 && bowery_analysis::provenance::setid_bits(p).is_some_and(|(setuid, _)| setuid)
+                && sys_pkg.classify(p, bowery_analysis::provenance::file_md5(p))
+                    == bowery_analysis::provenance::Provenance::PackagedIntact
         });
     let Some(helper) = helper else {
         eprintln!("no packaged setuid-root helper here; skipping");
