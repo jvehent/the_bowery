@@ -10,6 +10,7 @@ members = [
     "crates/bowery-web",
     "crates/bowery-crypto",
     "crates/bowery-ebpf-loader",
+    "crates/bowery-etw-loader",
     "crates/bowery-events",
     "crates/bowery-eventlog",
     "crates/bowery-honeytokens",
@@ -49,6 +50,7 @@ bowery-dropbox = { path = "crates/bowery-dropbox", version = "0.2.0" }
 bowery-eventlog = { path = "crates/bowery-eventlog", version = "0.2.0" }
 bowery-crypto = { path = "crates/bowery-crypto", version = "0.2.0" }
 bowery-ebpf-loader = { path = "crates/bowery-ebpf-loader", version = "0.2.0" }
+bowery-etw-loader = { path = "crates/bowery-etw-loader", version = "0.2.0" }
 bowery-events = { path = "crates/bowery-events", version = "0.2.0" }
 bowery-honeytokens = { path = "crates/bowery-honeytokens", version = "0.2.0" }
 bowery-llm = { path = "crates/bowery-llm", version = "0.2.0" }

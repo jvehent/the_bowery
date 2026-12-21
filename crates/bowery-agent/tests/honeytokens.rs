@@ -9,9 +9,8 @@
 
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -26,7 +25,6 @@ use bowery_agent::config::{
 };
 use bowery_agent::{Agent, AgentEvent};
 use bowery_crypto::Identity;
-use bowery_events::enrich;
 use bowery_events::source::{EventGate, MockEventSource, NoopEventSource};
 use bowery_events::{Event, FileOpen, ProcessExec};
 use bowery_honeytokens::{
@@ -45,6 +43,29 @@ use tokio::net::TcpStream;
 fn reserve_udp_loopback() -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
     sock.local_addr().expect("local_addr")
+}
+
+fn spawn_sleeper_child() -> Child {
+    #[cfg(unix)]
+    {
+        Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep")
+    }
+    #[cfg(windows)]
+    {
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping sleeper")
+    }
 }
 
 fn build_ht_config(
@@ -157,13 +178,7 @@ async fn default_poison_and_alert_fires_on_file_read_without_killing_and_rotates
     let seed_path = dir.path().join("honeytoken.seed");
 
     // Spawn a real child process to verify default `poison-and-alert` NEVER kills it.
-    let mut reader_child = Command::new("/bin/sleep")
-        .arg("30")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn sleep");
+    let mut reader_child = spawn_sleeper_child();
     let reader_pid = reader_child.id();
 
     let dotenv_path = lures_dir.join(".00-deploy.env");
@@ -252,13 +267,7 @@ async fn poison_and_kill_and_deny_and_kill_terminate_offending_process_and_sign_
         let lure_path = lures_dir.join("aws_creds");
         let audit_path = dir.path().join("audit.jsonl");
 
-        let mut victim = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn victim");
+        let mut victim = spawn_sleeper_child();
         let victim_pid = victim.id();
 
         let ht_cfg = HoneytokensConfig {
@@ -300,14 +309,11 @@ async fn poison_and_kill_and_deny_and_kill_terminate_offending_process_and_sign_
             .expect("start agent");
         let mut rx = agent.subscribe();
 
-        // If `DenyAndKill`, also verify `(kernel_dev, ino)` resolution matches the on-disk file!
-        let md = fs::metadata(&lure_path).expect("lure exists");
-        let kdev = enrich::kernel_dev_from_stat_dev(md.dev());
+        // Also verify `(kernel_dev, ino)` / `(VolumeSerial, FileIndex)` resolution matches the on-disk file!
+        let (kdev, ino) =
+            bowery_platform::file_identity_for_path(&lure_path).expect("lure file identity");
         assert_eq!(
-            agent
-                .honeytokens()
-                .unwrap()
-                .resolve_inode_path(kdev, md.ino()),
+            agent.honeytokens().unwrap().resolve_inode_path(kdev, ino),
             Some(lure_path.clone())
         );
 

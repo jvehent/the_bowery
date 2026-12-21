@@ -453,28 +453,41 @@ impl Agent {
                 ResponseEngineKind::Noop => Box::new(NoopEngine::new(policy)),
                 ResponseEngineKind::ProcessKill => Box::new(ProcessKillEngine::new(policy)),
                 ResponseEngineKind::BpfLsm => {
-                    // Find the BPF object via the same search path as the
-                    // event source — env var, /usr/local/lib/bowery/, the
-                    // in-tree dev build dir. Operators turning on
-                    // `engine = bpf-lsm` are explicit about wanting it,
-                    // so a missing BPF object or insufficient
-                    // capabilities is a startup error rather than a
-                    // silent fall-back to noop.
-                    let obj_path = bowery_ebpf_loader::BpfEventSource::from_default_locations()
-                        .map_err(|e| {
-                            AgentError::Config(format!(
-                                "[response] engine = bpf-lsm but the BPF object isn't loadable: {e}"
-                            ))
-                        })?
-                        .obj_path()
-                        .to_path_buf();
-                    let blocker = bowery_ebpf_loader::BpfBlocker::load(&obj_path).map_err(|e| {
-                        AgentError::Config(format!(
-                            "loading BPF blocker from {}: {e}",
-                            obj_path.display()
-                        ))
-                    })?;
-                    Box::new(crate::response_bpf::BpfLsmEngine::new(policy, blocker))
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Find the BPF object via the same search path as the
+                        // event source — env var, /usr/local/lib/bowery/, the
+                        // in-tree dev build dir. Operators turning on
+                        // `engine = bpf-lsm` are explicit about wanting it,
+                        // so a missing BPF object or insufficient
+                        // capabilities is a startup error rather than a
+                        // silent fall-back to noop.
+                        let obj_path = bowery_ebpf_loader::BpfEventSource::from_default_locations()
+                            .map_err(|e| {
+                                AgentError::Config(format!(
+                                    "[response] engine = bpf-lsm but the BPF object isn't loadable: {e}"
+                                ))
+                            })?
+                            .obj_path()
+                            .to_path_buf();
+                        let blocker =
+                            bowery_ebpf_loader::BpfBlocker::load(&obj_path).map_err(|e| {
+                                AgentError::Config(format!(
+                                    "loading BPF blocker from {}: {e}",
+                                    obj_path.display()
+                                ))
+                            })?;
+                        Box::new(crate::response_bpf::BpfLsmEngine::new(policy, blocker))
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = policy;
+                        return Err(AgentError::Config(
+                            "[response] engine = bpf-lsm requires Linux BPF-LSM (KRSI); \
+                             use engine = \"process-kill\" on Windows and macOS"
+                                .to_string(),
+                        ));
+                    }
                 }
             })
         };

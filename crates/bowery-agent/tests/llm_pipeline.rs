@@ -105,10 +105,6 @@ fn make_exec(pid: u32, args: Vec<&str>, exe_path: std::path::PathBuf) -> Event {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn high_suspicion_exec_routes_to_llm_and_emits_verdict() {
     let workdir = TempDir::new().unwrap();
-    assert!(
-        workdir.path().starts_with("/tmp/"),
-        "this test relies on TMPDIR=/tmp"
-    );
     let suspicious_bin = workdir.path().join("payload");
     std::fs::write(&suspicious_bin, b"suspicious").unwrap();
 
@@ -186,12 +182,16 @@ async fn high_suspicion_exec_routes_to_llm_and_emits_verdict() {
 async fn low_suspicion_exec_skips_llm() {
     // Use a small system binary outside /tmp so neither the writable-path
     // rule nor the SHA-256 hashing path becomes the test's bottleneck.
-    let normal_bin = ["/bin/true", "/usr/bin/true", "/bin/false"]
-        .iter()
-        .map(std::path::PathBuf::from)
-        .find(|p| p.exists())
-        .expect("no /bin/true on this host; can't run the low-suspicion test");
-    assert!(!normal_bin.starts_with("/tmp/"));
+    let normal_bin = [
+        "/bin/true",
+        "/usr/bin/true",
+        "/bin/false",
+        r"C:\Windows\System32\whoami.exe",
+    ]
+    .iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.exists())
+    .expect("no small system binary on this host; can't run the low-suspicion test");
 
     let workdir = TempDir::new().unwrap();
     let identity = Arc::new(Identity::generate());

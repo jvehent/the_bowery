@@ -336,12 +336,11 @@ impl JsonlFileSink {
 
         let chain = recover_chain_state(&path).await?;
 
-        let std_file = bowery_platform::open_private_append(&path).map_err(|source| {
-            AuditError::Io {
+        let std_file =
+            bowery_platform::open_private_append(&path).map_err(|source| AuditError::Io {
                 path: path.clone(),
                 source,
-            }
-        })?;
+            })?;
         let file = File::from_std(std_file);
         Ok(Self {
             path,

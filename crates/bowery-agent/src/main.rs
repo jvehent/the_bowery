@@ -8,12 +8,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bowery_agent::{Agent, Config};
 use bowery_crypto::Identity;
-use bowery_ebpf_loader::BpfEventSource;
 use bowery_events::source::{EventSource, NoopEventSource};
 use clap::Parser;
 use tracing::{error, info};
 
+#[cfg(not(windows))]
 const DEFAULT_CONFIG_PATH: &str = "/etc/bowery/agent.toml";
+#[cfg(windows)]
+const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\Bowery\agent.toml";
 
 #[derive(Parser, Debug)]
 #[command(version = bowery_agent::AGENT_VERSION, about = "The Bowery agent daemon", long_about = None)]
@@ -41,6 +43,49 @@ fn main() -> ExitCode {
             error!(error = ?e, "agent exited with error");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn attach_default_event_source() -> Box<dyn EventSource> {
+    #[cfg(target_os = "linux")]
+    {
+        match bowery_ebpf_loader::BpfEventSource::from_default_locations() {
+            Ok(src) => {
+                info!(path = %src.obj_path().display(), "attached BPF event source");
+                Box::new(src)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "BPF event source unavailable; running without kernel events"
+                );
+                Box::new(NoopEventSource)
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        match bowery_etw_loader::EtwEventSource::attach_default() {
+            Ok(src) => {
+                info!(session = %src.session_name(), "attached Windows ETW event source");
+                Box::new(src)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "Windows ETW event source unavailable; running without kernel events"
+                );
+                Box::new(NoopEventSource)
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
+    {
+        tracing::warn!(
+            os = std::env::consts::OS,
+            "native kernel event sensor not available on this OS; running with mesh, SQL, and file monitoring only"
+        );
+        Box::new(NoopEventSource)
     }
 }
 
@@ -78,23 +123,7 @@ fn run(args: &Args) -> Result<()> {
         .context("building tokio runtime")?;
 
     runtime.block_on(async {
-        // Try to attach the BPF source. If the BPF object isn't installed
-        // (host without KRSI, packaging miss, or in-tree dev without
-        // running build-ebpf), fall back to NoopEventSource and run with
-        // baseline+mesh+heartbeat only.
-        let event_source: Box<dyn EventSource> = match BpfEventSource::from_default_locations() {
-            Ok(src) => {
-                info!(path = %src.obj_path().display(), "attached BPF event source");
-                Box::new(src)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "BPF event source unavailable; running without kernel events"
-                );
-                Box::new(NoopEventSource)
-            }
-        };
+        let event_source = attach_default_event_source();
 
         // Pick the LLM backend. With `--features llm-llama-cpp` and a
         // `[llm.llama_cpp]` block in the config, we load Qwen3-0.6B
@@ -150,9 +179,6 @@ async fn build_llm(config: &Config) -> Result<Option<Arc<dyn bowery_llm::LlmAnal
     Ok(Some(Arc::new(analyzer) as Arc<dyn bowery_llm::LlmAnalyzer>))
 }
 
-// Without the feature this function does no I/O, but the call site
-// awaits it (so the feature-on variant can use `.await`). Allow the
-// "unused async" lint just here.
 #[cfg(not(feature = "llm-llama-cpp"))]
 #[allow(clippy::unused_async)]
 async fn build_llm(config: &Config) -> Result<Option<Arc<dyn bowery_llm::LlmAnalyzer>>> {
@@ -165,6 +191,7 @@ async fn build_llm(config: &Config) -> Result<Option<Arc<dyn bowery_llm::LlmAnal
     Ok(None)
 }
 
+#[cfg(unix)]
 async fn wait_for_shutdown() -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -175,6 +202,15 @@ async fn wait_for_shutdown() -> Result<()> {
         _ = sigterm.recv() => info!("received SIGTERM, shutting down"),
         _ = sigint.recv()  => info!("received SIGINT, shutting down"),
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() -> Result<()> {
+    tokio::signal::ctrl_c()
+        .await
+        .context("waiting for Ctrl-C / console shutdown signal")?;
+    info!("received Ctrl-C, shutting down");
     Ok(())
 }
 

@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'multi-os-*']
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,7 +26,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   clippy:
-    name: clippy
+    name: clippy (linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +36,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: test
+    name: test (linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +45,7 @@ jobs:
       - run: cargo test --workspace --doc --locked
 
   build:
-    name: release build
+    name: release build (linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,46 @@ jobs:
         run: cargo build --release -p bowery-agent -p bowery-cli --locked
       - name: Run end-to-end SQL smoke
         run: ./scripts/integration-sql-test.sh
+
+  windows:
+    name: windows (clippy, test, release build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (clippy)
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (all workspace targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        run: cargo test --workspace --all-targets --locked
+      - name: Doc tests
+        run: cargo test --workspace --doc --locked
+      - name: Release binaries (agent + operator suite + dropbox)
+        run: cargo build --release --locked -p bowery-agent -p bowery-cli -p bowery-console -p bowery-web -p bowery-dropbox
+
+  macos:
+    name: macos (clippy, test, release build)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (clippy)
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (all workspace targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        run: cargo test --workspace --all-targets --locked
+      - name: Doc tests
+        run: cargo test --workspace --doc --locked
+      - name: Release binaries (operator suite + dropbox + agent)
+        run: cargo build --release --locked -p bowery-cli -p bowery-console -p bowery-web -p bowery-dropbox -p bowery-agent
 
   manual-pdf:
     name: manual — mdBook & printable PDF

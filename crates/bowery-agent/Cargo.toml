@@ -38,12 +38,12 @@ yara-bindgen = ["bowery-yara/engine-bindgen"]
 bowery-analysis = { workspace = true }
 bowery-baseline = { workspace = true }
 bowery-crypto = { workspace = true }
-bowery-ebpf-loader = { workspace = true }
 bowery-events = { workspace = true }
 bowery-eventlog = { workspace = true }
 bowery-honeytokens = { workspace = true }
 bowery-llm = { workspace = true }
 bowery-mesh = { workspace = true }
+bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 bowery-response = { workspace = true }
 bowery-sql = { workspace = true }
@@ -58,10 +58,6 @@ clap = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 humantime-serde = { workspace = true }
-libc = { workspace = true }
-# `inotify` powers the operator-configured file monitor (crate::monitor);
-# `net` on tokio gives us AsyncFd to poll the inotify fd without blocking.
-nix = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 rusqlite = { workspace = true }
@@ -74,6 +70,24 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bowery-ebpf-loader = { workspace = true }
+libc = { workspace = true }
+# `inotify` powers the operator-configured file monitor (crate::monitor) on Linux.
+nix = { workspace = true }
+
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+bowery-etw-loader = { workspace = true }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 async-trait = { workspace = true }

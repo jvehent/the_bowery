@@ -48,7 +48,7 @@ impl BoweryTable for LastTable {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = parse;
-            return Ok(());
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {

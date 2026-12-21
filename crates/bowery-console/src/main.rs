@@ -171,10 +171,8 @@ fn redirect_stderr_to_log() -> Option<PathBuf> {
 }
 
 fn default_chat_model_path() -> Option<PathBuf> {
-    bowery_platform::bowery_user_dir().map(|dir| {
-        dir.join("models")
-            .join("gemma-4-e2b-it-q4_k_m.gguf")
-    })
+    bowery_platform::bowery_user_dir()
+        .map(|dir| dir.join("models").join("gemma-4-e2b-it-q4_k_m.gguf"))
 }
 
 #[cfg(feature = "llm-llama-cpp")]

@@ -92,6 +92,7 @@ fn read_os_release() -> Option<OsRelease> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)]
 fn read_os_release() -> Option<OsRelease> {
     let _ = parse_os_release;
     let w = crate::win32::collect_os_version();
@@ -107,6 +108,7 @@ fn read_os_release() -> Option<OsRelease> {
 }
 
 #[cfg(all(not(target_os = "linux"), not(windows)))]
+#[allow(clippy::unnecessary_wraps)]
 fn read_os_release() -> Option<OsRelease> {
     let _ = parse_os_release;
     Some(OsRelease {
@@ -116,7 +118,11 @@ fn read_os_release() -> Option<OsRelease> {
         version_id: None,
         codename: None,
         build_id: None,
-        pretty_name: Some(format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
+        pretty_name: Some(format!(
+            "{} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
     })
 }
 

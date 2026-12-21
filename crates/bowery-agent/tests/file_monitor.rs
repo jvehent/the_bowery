@@ -532,6 +532,7 @@ async fn a_fired_rule_shows_up_in_the_detection_counters() {
 /// `load_dpkg` reads `<dir>/*.conffiles` and takes the paths verbatim,
 /// so a tempdir path can stand in for `/etc/sudoers` without touching
 /// anything real.
+#[cfg(unix)]
 fn dpkg_db_with_conffile(dir: &Path, pkg: &str, conffile: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
@@ -542,6 +543,7 @@ fn dpkg_db_with_conffile(dir: &Path, pkg: &str, conffile: &Path) {
 }
 
 /// Install `index` on a started agent, after its own startup load lands.
+#[cfg(unix)]
 async fn install_index(agent: &Agent, index: bowery_analysis::provenance::PackageIndex) {
     let settle = tokio::time::Instant::now() + Duration::from_secs(10);
     while !agent.packages().is_ready() && tokio::time::Instant::now() < settle {
@@ -563,6 +565,7 @@ async fn install_index(agent: &Agent, index: bowery_analysis::provenance::Packag
 /// be asserted on. In production 0.135 is below the 0.7 default and the
 /// operator never sees it — but the access stays in the event log,
 /// which is the difference between damping and silencing.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conffile_rewritten_during_a_package_transaction_is_damped() {
     let workdir = TempDir::new().unwrap();
@@ -630,6 +633,7 @@ async fn a_conffile_rewritten_during_a_package_transaction_is_damped() {
 /// "conffiles are exempt", which would mean an edit to `/etc/sudoers`
 /// at three in the morning read the same as dpkg's own — and that edit
 /// is the finding the rule exists for.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_conffile_rewritten_outside_a_transaction_is_not_damped() {
     let workdir = TempDir::new().unwrap();
@@ -694,6 +698,7 @@ async fn the_same_conffile_rewritten_outside_a_transaction_is_not_damped() {
 /// disk at test time, because `load_dpkg` only indexes paths under the
 /// system's own binary directories — a tempdir binary can never be
 /// `PackagedIntact`.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conffile_read_by_the_package_manager_mid_transaction_is_damped() {
     let workdir = TempDir::new().unwrap();
@@ -901,6 +906,7 @@ async fn a_file_finding_is_judged_by_the_model_and_the_verdict_lands() {
 /// the bar, so the guard would never be the deciding condition and a
 /// test at that threshold would prove nothing about it. Here it is the
 /// only thing standing between the finding and the queue.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_already_explained_finding_is_not_sent_to_the_model() {
     let workdir = TempDir::new().unwrap();

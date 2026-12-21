@@ -750,11 +750,42 @@ const READ_RULES: &[Rule] = &[
 /// Separate from [`classify`] because the same path means different
 /// things read and written: reading `/etc/shadow` is credential theft,
 /// writing it is an account change.
+/// Normalize a platform file path for rule matching:
+/// - Unix absolute paths (`/etc/shadow`) pass through verbatim.
+/// - Windows absolute drive/verbatim paths (`C:\Users\alice\.ssh\id_rsa`,
+///   `\\?\C:\ProgramData\Bowery\agent.toml`) are canonicalized to `/`
+///   separators and lowercased (`c:/users/alice/.ssh/id_rsa`), mapping
+///   `C:\ProgramData\Bowery\*` onto Bowery's config/secret watch rules so
+///   cross-platform credential and Bowery self-protection rules fire natively
+///   on Windows.
+fn normalise_watch_path(path: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if path.starts_with('/') {
+        return Some(std::borrow::Cow::Borrowed(path));
+    }
+    let trimmed = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+        let after_drive = &lower[2..];
+        if after_drive == "/programdata/bowery/agent.toml" {
+            return Some(std::borrow::Cow::Borrowed("/etc/bowery/agent.toml"));
+        }
+        if let Some(rest) = after_drive.strip_prefix("/programdata/bowery/") {
+            return Some(std::borrow::Cow::Owned(format!("/var/lib/bowery/{rest}")));
+        }
+        return Some(std::borrow::Cow::Owned(lower));
+    }
+    None
+}
+
 #[must_use]
 pub fn classify_read(path: &str) -> Option<FileWatchHit> {
-    if !is_matchable(path) {
-        return None;
-    }
+    let norm = normalise_watch_path(path)?;
+    let path = norm.as_ref();
     READ_RULES
         .iter()
         .find(|r| match r.m {
@@ -791,15 +822,14 @@ pub fn rule_ids() -> Vec<&'static str> {
 /// write to a file nobody touched.
 #[must_use]
 pub fn is_matchable(path: &str) -> bool {
-    path.starts_with('/')
+    normalise_watch_path(path).is_some()
 }
 
 /// Classify a write. `None` means nothing in the watch set applies.
 #[must_use]
 pub fn classify(path: &str) -> Option<FileWatchHit> {
-    if !is_matchable(path) {
-        return None;
-    }
+    let norm = normalise_watch_path(path)?;
+    let path = norm.as_ref();
     RULES
         .iter()
         .find(|r| match r.m {

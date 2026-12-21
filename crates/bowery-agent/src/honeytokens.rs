@@ -602,6 +602,16 @@ impl HoneytokenManager {
                 return Some((lure_id, false));
             }
         }
+        #[cfg(not(unix))]
+        {
+            let _ = expected_mode;
+            if (expected_dev != 0 || expected_ino != 0)
+                && bowery_platform::file_identity_for_path(&actual_path)
+                    != Some((expected_dev, expected_ino))
+            {
+                return Some((lure_id, false));
+            }
+        }
         let intact = enrich::sha256_file(&actual_path).is_ok_and(|sha| sha == expected_sha);
         Some((lure_id, intact))
     }
@@ -1058,16 +1068,10 @@ impl HoneytokenManager {
         let mtime = organic_backdated_mtime(&self.seed, &plan.spec.lure_id, epoch);
         let _ = file.set_modified(mtime);
 
-        let md = file
+        let _ = file
             .metadata()
             .map_err(|e| format!("stat temp lure {}: {e}", tmp_path.display()))?;
-        #[cfg(unix)]
-        let (kernel_dev, ino) = {
-            use std::os::unix::fs::MetadataExt as _;
-            (enrich::kernel_dev_from_stat_dev(md.dev()), md.ino())
-        };
-        #[cfg(not(unix))]
-        let (kernel_dev, ino) = (0u64, 0u64);
+        let (kernel_dev, ino) = bowery_platform::file_identity_from_handle(&file).unwrap_or((0, 0));
         drop(file);
 
         // Register `(kernel_dev, new_ino)` BEFORE `rename(2)` so there is zero
@@ -1664,7 +1668,7 @@ fn verify_existing_file(path: &Path, expected_mode: u32) -> Option<(u64, u64, [u
     #[cfg(not(unix))]
     let (dev, ino) = {
         let _ = expected_mode;
-        (0u64, 0u64)
+        bowery_platform::file_identity_for_path(path).unwrap_or((0, 0))
     };
     let sha = enrich::sha256_file(path).ok()?;
     Some((dev, ino, sha))
@@ -1683,15 +1687,11 @@ fn lookup_lure_by_path_or_stat(guard: &ManagerState, path: &Path) -> Option<Stri
     if let Some(id) = lookup_lure_by_known_path(guard, path) {
         return Some(id);
     }
-    #[cfg(unix)]
+    if let Some(identity) = bowery_platform::file_identity_for_path(path)
+        && identity != (0, 0)
+        && let Some(id) = guard.by_inode.get(&identity)
     {
-        use std::os::unix::fs::MetadataExt as _;
-        if let Ok(md) = fs::metadata(path) {
-            let dev = enrich::kernel_dev_from_stat_dev(md.dev());
-            if let Some(id) = guard.by_inode.get(&(dev, md.ino())) {
-                return Some(id.clone());
-            }
-        }
+        return Some(id.clone());
     }
     None
 }

@@ -10,7 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 bowery-events = { workspace = true }
 
 aya = { workspace = true }
@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "net"] }
 tracing = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 bowery-response = { workspace = true }
 tempfile = { workspace = true }
 anyhow = { workspace = true }

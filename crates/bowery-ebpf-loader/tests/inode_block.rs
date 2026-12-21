@@ -19,6 +19,8 @@
 //!     cargo test -p bowery-ebpf-loader --test inode_block -- --nocapture
 //! ```
 
+#![cfg(target_os = "linux")]
+
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::process::Command;

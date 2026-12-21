@@ -40,12 +40,14 @@ ln -sfn "$MSVC_DIR" "${XWIN_LINK_DIR}/msvc"
 ln -sfn "$SDK_ROOT" "${XWIN_LINK_DIR}/sdk"
 
 # Wrapper clang script for cc-rs (`ring`, `rusqlite` bundled SQLite) targeting MSVC ABI.
+CLANG_RES_INC="$(clang -print-resource-dir)/include"
 CLANG_WRAP="${XWIN_LINK_DIR}/clang-cl-msvc.sh"
 cat > "$CLANG_WRAP" <<EOF
 #!/usr/bin/env bash
 exec clang --target=x86_64-pc-windows-msvc \\
     -Wno-unused-command-line-argument \\
     -fms-extensions -fms-compatibility -fms-compatibility-version=19.40 \\
+    -isystem "${CLANG_RES_INC}" \\
     -isystem "${XWIN_LINK_DIR}/msvc/include" \\
     -isystem "${XWIN_LINK_DIR}/sdk/Include/${SDK_VER}/ucrt" \\
     -isystem "${XWIN_LINK_DIR}/sdk/Include/${SDK_VER}/shared" \\

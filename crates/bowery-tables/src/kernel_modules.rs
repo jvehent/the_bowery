@@ -84,6 +84,7 @@ fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::unnecessary_wraps)]
 fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
     let _ = parse_modules;
     Ok(crate::win32::collect_kernel_modules()
@@ -100,6 +101,7 @@ fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
 }
 
 #[cfg(all(not(target_os = "linux"), not(windows)))]
+#[allow(clippy::unnecessary_wraps)]
 fn collect_kernel_modules() -> Result<Vec<ModuleRow>, TableError> {
     let _ = parse_modules;
     Ok(Vec::new())

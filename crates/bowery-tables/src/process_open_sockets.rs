@@ -19,9 +19,9 @@
 //! UID matches the target). We swallow per-pid errors as "skip
 //! this pid" — same best-effort policy as the `processes` table.
 
+use rusqlite::{Connection, params};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
-use rusqlite::{Connection, params};
 
 use crate::{BoweryTable, TableError};
 

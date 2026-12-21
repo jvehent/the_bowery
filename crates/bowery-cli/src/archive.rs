@@ -56,8 +56,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 ///
 /// If the home directory cannot be determined.
 pub fn default_path() -> Result<PathBuf> {
-    let dir = bowery_platform::bowery_user_dir()
-        .context("home directory ($HOME / %USERPROFILE%) is not set; pass an explicit archive path")?;
+    let dir = bowery_platform::bowery_user_dir().context(
+        "home directory ($HOME / %USERPROFILE%) is not set; pass an explicit archive path",
+    )?;
     Ok(dir.join("alerts.db"))
 }
 

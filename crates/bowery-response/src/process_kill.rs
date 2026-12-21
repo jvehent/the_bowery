@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use tracing::info;
 use tracing::warn;
 
+use crate::action::{Action, ActionError, ActionOutcome};
 #[cfg(target_os = "linux")]
 use crate::action::{is_protected_daemon_inode, kernel_dev_from_stat_dev};
-use crate::action::{Action, ActionError, ActionOutcome};
 use crate::engine::ResponseEngine;
 use crate::policy::ResponsePolicy;
 
@@ -194,6 +194,7 @@ mod win_kill {
         code == STILL_ACTIVE
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn kill_verified_windows(
         pid: u32,
         episode_id: &str,
@@ -451,6 +452,7 @@ impl ProcessKillEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn kill_verified(
         &self,
         pid: u32,

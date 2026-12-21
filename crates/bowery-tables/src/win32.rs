@@ -4,7 +4,7 @@
 //! calls (zero subprocesses, sub-millisecond query latency) to populate the
 //! shared Phase-9 SQL schemas on Windows endpoints and operator workstations.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::struct_field_names)]
 
 use std::ffi::{OsString, c_void};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -210,7 +210,7 @@ unsafe extern "system" {
         n_file_system_name_size: u32,
     ) -> i32;
     fn K32EnumDeviceDrivers(lp_image_base: *mut *mut c_void, cb: u32, lpcb_needed: *mut u32)
-        -> i32;
+    -> i32;
     fn K32GetDeviceDriverBaseNameW(
         image_base: *mut c_void,
         lp_base_name: *mut u16,
@@ -401,20 +401,21 @@ pub(crate) struct WinProcRow {
     pub vsize_bytes: Option<i64>,
 }
 
+struct SnapGuard(Handle);
+impl Drop for SnapGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid snapshot handle.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
 pub(crate) fn collect_processes(expose_cmdline: bool) -> Vec<WinProcRow> {
     // SAFETY: `CreateToolhelp32Snapshot` returns a snapshot handle or `INVALID_HANDLE_VALUE`.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return Vec::new();
-    }
-    struct SnapGuard(Handle);
-    impl Drop for SnapGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid snapshot handle.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
     }
     let _guard = SnapGuard(snap);
 
@@ -626,7 +627,7 @@ pub(crate) fn collect_interfaces() -> Vec<WinInterfaceRow> {
     }
     // SAFETY: `MIB_IFTABLE` begins with `dwNumEntries: u32` followed by `MibIfRow` array.
     let count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
-    let rows_ptr = unsafe { buf.as_ptr().cast::<u8>().add(4).cast::<MibIfRow>() };
+    let rows_ptr = unsafe { buf.as_ptr().cast::<u32>().add(1).cast::<MibIfRow>() };
     let max_fit = (buf.len() * 8).saturating_sub(4) / std::mem::size_of::<MibIfRow>();
     let count = count.min(max_fit);
 
@@ -728,6 +729,7 @@ fn tcp_state_name(state: u32) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn collect_sockets() -> Vec<WinSocketSnapshot> {
     let mut out = Vec::new();
     let mut next_inode: i64 = 1;
@@ -736,7 +738,12 @@ pub(crate) fn collect_sockets() -> Vec<WinSocketSnapshot> {
     if let Some(buf) = fetch_tcp_table(AF_INET) {
         // SAFETY: `MIB_TCPTABLE_OWNER_PID` starts with `dwNumEntries: u32` then rows.
         let count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
-        let ptr = unsafe { buf.as_ptr().cast::<u8>().add(4).cast::<MibTcpRowOwnerPid>() };
+        let ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u32>()
+                .add(1)
+                .cast::<MibTcpRowOwnerPid>()
+        };
         let max_fit = (buf.len() * 8).saturating_sub(4) / std::mem::size_of::<MibTcpRowOwnerPid>();
         for i in 0..count.min(max_fit) {
             // SAFETY: `i < max_fit`.
@@ -764,8 +771,8 @@ pub(crate) fn collect_sockets() -> Vec<WinSocketSnapshot> {
         let count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
         let ptr = unsafe {
             buf.as_ptr()
-                .cast::<u8>()
-                .add(4)
+                .cast::<u32>()
+                .add(1)
                 .cast::<MibTcp6RowOwnerPid>()
         };
         let max_fit = (buf.len() * 8).saturating_sub(4) / std::mem::size_of::<MibTcp6RowOwnerPid>();
@@ -793,7 +800,12 @@ pub(crate) fn collect_sockets() -> Vec<WinSocketSnapshot> {
     if let Some(buf) = fetch_udp_table(AF_INET) {
         // SAFETY: `MIB_UDPTABLE_OWNER_PID` starts with `dwNumEntries: u32` then rows.
         let count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
-        let ptr = unsafe { buf.as_ptr().cast::<u8>().add(4).cast::<MibUdpRowOwnerPid>() };
+        let ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u32>()
+                .add(1)
+                .cast::<MibUdpRowOwnerPid>()
+        };
         let max_fit = (buf.len() * 8).saturating_sub(4) / std::mem::size_of::<MibUdpRowOwnerPid>();
         for i in 0..count.min(max_fit) {
             // SAFETY: `i < max_fit`.
@@ -821,8 +833,8 @@ pub(crate) fn collect_sockets() -> Vec<WinSocketSnapshot> {
         let count = unsafe { *(buf.as_ptr().cast::<u32>()) } as usize;
         let ptr = unsafe {
             buf.as_ptr()
-                .cast::<u8>()
-                .add(4)
+                .cast::<u32>()
+                .add(1)
                 .cast::<MibUdp6RowOwnerPid>()
         };
         let max_fit = (buf.len() * 8).saturating_sub(4) / std::mem::size_of::<MibUdp6RowOwnerPid>();
@@ -984,7 +996,7 @@ pub(crate) fn collect_users() -> Vec<WinUserRow> {
         )
     };
     if status == 0 && !buf_ptr.is_null() {
-        let arr = buf_ptr.cast::<UserInfo23>();
+        let arr = buf_ptr.cast::<c_void>().cast::<UserInfo23>();
         for i in 0..(entries_read as usize) {
             // SAFETY: `i < entries_read` returned by `NetUserEnum`.
             let item = unsafe { &*arr.add(i) };

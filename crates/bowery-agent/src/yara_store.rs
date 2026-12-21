@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::warn;
 
-/// Mode for everything we write: rules are operator-supplied detection
-/// content, readable only by the agent user.
+/// Mode for everything we write on Unix (and protected NTFS DACL on Windows):
+/// rules are operator-supplied detection content, readable only by the agent user.
+#[cfg(all(test, unix))]
 const FILE_MODE: u32 = 0o600;
 const INDEX_NAME: &str = "index.json";
 const INDEX_VERSION: u32 = 1;
@@ -242,38 +242,11 @@ impl YaraStore {
     }
 }
 
-/// Write `bytes` to `path` at 0600 via temp + atomic rename, so a crash
-/// mid-write can't leave a truncated rule or index behind.
+/// Write `bytes` to `path` at `0600` (Unix) / protected NTFS DACL (Windows)
+/// via temp + atomic rename, so a crash mid-write can't leave a truncated
+/// rule or index behind.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let tmp = path.with_extension("tmp");
-    // Clean up any leftover temp from a crashed prior write.
-    if tmp.exists()
-        && let Err(e) = fs::remove_file(&tmp)
-    {
-        warn!(path = %tmp.display(), error = %e, "could not remove stale yara temp file");
-    }
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(FILE_MODE)
-        .open(&tmp)
-        .map_err(|source| YaraStoreError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-    file.write_all(bytes).map_err(|source| YaraStoreError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    file.sync_all().map_err(|source| YaraStoreError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|source| YaraStoreError::Io {
+    bowery_platform::write_private_atomic(path, bytes).map_err(|source| YaraStoreError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -282,7 +255,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     fn store(dir: &Path) -> YaraStore {
         YaraStore::open(dir, 16, 4096).unwrap()
@@ -325,12 +297,15 @@ mod tests {
         s.store(&id, bytes, "op", "r", 1).unwrap();
 
         for name in [format!("{id}.yar"), INDEX_NAME.to_string()] {
-            let mode = fs::metadata(dir.path().join(&name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, FILE_MODE, "{name} must be 0600, got {mode:o}");
+            let p = dir.path().join(&name);
+            bowery_platform::verify_private_file(&p, true)
+                .unwrap_or_else(|e| panic!("{name} must have private permissions/DACL: {e:?}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, FILE_MODE, "{name} must be 0600, got {mode:o}");
+            }
         }
     }
 

@@ -88,14 +88,84 @@ impl RoleFeatures {
     }
 
     /// Index of a path bucket, if any.
+    ///
+    /// Maps Linux, macOS, and Windows executable paths into the 8 semantic
+    /// workload buckets (0: OS userland, 1: local admin/dev tools, 2: OS
+    /// sysadmin/daemons, 3: third-party packages, 4: user home directories,
+    /// 5: writable temp directories, 6: stateful service directories,
+    /// 7: kernel / pseudo / ephemeral).
     #[must_use]
     pub fn bucket_for_path(path: &str) -> Option<usize> {
-        if path.starts_with("/var/tmp/") || path.starts_with("/dev/shm/") {
+        if path.starts_with("/var/tmp/")
+            || path.starts_with("/dev/shm/")
+            || path.starts_with("/private/tmp/")
+            || path.starts_with("/private/var/tmp/")
+        {
             return Some(5);
         }
         for (i, prefix) in PATH_BUCKETS.iter().enumerate() {
             if path.starts_with(prefix) {
                 return Some(i);
+            }
+        }
+        if path.starts_with("/bin/") {
+            return Some(0);
+        }
+        if path.starts_with("/sbin/") || path.starts_with("/System/Library/") {
+            return Some(2);
+        }
+        if path.starts_with("/opt/homebrew/bin/") {
+            return Some(1);
+        }
+        if path.starts_with("/Applications/") {
+            return Some(3);
+        }
+        if path.starts_with("/Users/") {
+            return Some(4);
+        }
+        if path.starts_with("/Library/Application Support/") {
+            return Some(6);
+        }
+
+        // Windows drive/UNC path normalization (`\` -> `/`, ASCII lowercased).
+        if path.contains('\\') || (path.len() >= 3 && path.as_bytes()[1] == b':') {
+            let norm = path
+                .trim_start_matches(r"\\?\")
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let after_drive = if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
+                &norm[2..]
+            } else {
+                norm.as_str()
+            };
+            if after_drive.contains("/appdata/local/temp/")
+                || after_drive.starts_with("/windows/temp/")
+                || after_drive.starts_with("/temp/")
+            {
+                return Some(5);
+            }
+            if after_drive.starts_with("/windows/system32/")
+                || after_drive.starts_with("/windows/syswow64/")
+            {
+                return Some(0);
+            }
+            if after_drive.starts_with("/windows/") {
+                return Some(2);
+            }
+            if after_drive.starts_with("/program files/git/") || after_drive.starts_with("/tools/")
+            {
+                return Some(1);
+            }
+            if after_drive.starts_with("/program files/")
+                || after_drive.starts_with("/program files (x86)/")
+            {
+                return Some(3);
+            }
+            if after_drive.starts_with("/users/") {
+                return Some(4);
+            }
+            if after_drive.starts_with("/programdata/") {
+                return Some(6);
             }
         }
         None

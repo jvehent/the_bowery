@@ -519,7 +519,7 @@ async fn run_round(
     // are skipped — without it we can't rank them, and we'd rather not
     // ask randomly.
     let local_fp = pool.local_fingerprint();
-    let mut candidates: Vec<(PeerInfo, RoleVector)> = Vec::new();
+    let mut candidates: Vec<(PeerInfo, String, RoleVector)> = Vec::new();
     for peer in mesh.peers() {
         if peer.fingerprint == local_fp {
             continue;
@@ -534,7 +534,8 @@ async fn run_round(
             warn!(peer = %peer.fingerprint, "peer published a malformed role vector; skipping");
             continue;
         };
-        candidates.push((peer, rv));
+        let peer_platform = peer.platform.clone();
+        candidates.push((peer, peer_platform, rv));
     }
 
     if candidates.is_empty() {
@@ -559,8 +560,10 @@ async fn run_round(
         return;
     }
 
-    let ranked = peer_select::rank_by_similarity(
+    let local_platform = bowery_proto::platform_key();
+    let ranked = peer_select::rank_by_similarity_os_preferred(
         &local_role,
+        &local_platform,
         candidates,
         qa_cfg.fanout,
         qa_cfg.min_similarity,

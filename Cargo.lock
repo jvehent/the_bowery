@@ -389,11 +389,13 @@ dependencies = [
  "bowery-crypto",
  "bowery-dropbox",
  "bowery-ebpf-loader",
+ "bowery-etw-loader",
  "bowery-eventlog",
  "bowery-events",
  "bowery-honeytokens",
  "bowery-llm",
  "bowery-mesh",
+ "bowery-platform",
  "bowery-proto",
  "bowery-response",
  "bowery-sql",
@@ -419,6 +421,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -571,6 +574,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bowery-etw-loader"
+version = "0.2.0"
+dependencies = [
+ "bowery-analysis",
+ "bowery-events",
+ "bowery-platform",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "bowery-eventlog"
 version = "0.2.0"
 dependencies = [
@@ -586,6 +603,8 @@ dependencies = [
 name = "bowery-events"
 version = "0.2.0"
 dependencies = [
+ "bowery-platform",
+ "libc",
  "serde",
  "sha2",
  "tempfile",

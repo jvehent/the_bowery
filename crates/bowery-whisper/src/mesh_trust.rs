@@ -349,12 +349,11 @@ impl RevocationStore {
         }
         // Append rather than rewrite: the file is a log of signed
         // artifacts, and appending can't corrupt the ones already there.
-        let mut f = bowery_platform::open_private_append(&self.path).map_err(|source| {
-            KnError::Io {
+        let mut f =
+            bowery_platform::open_private_append(&self.path).map_err(|source| KnError::Io {
                 path: self.path.clone(),
                 source,
-            }
-        })?;
+            })?;
         writeln!(f, "{line}").map_err(|source| KnError::Io {
             path: self.path.clone(),
             source,
@@ -662,10 +661,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                mode, 0o600,
-                "trust files must not be group/world readable"
-            );
+            assert_eq!(mode, 0o600, "trust files must not be group/world readable");
         }
         bowery_platform::verify_private_file(&path, true).unwrap();
 

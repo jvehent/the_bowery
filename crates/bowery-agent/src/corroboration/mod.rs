@@ -685,7 +685,21 @@ fn resolve_audience(
             .filter(|p| p.whisper_addr.ip() == *addr)
             .cloned()
             .collect(),
-        Audience::Neighbourhood { limit } => eligible.take(*limit).cloned().collect(),
+        Audience::Neighbourhood { limit } => {
+            let local_platform = bowery_proto::platform_key();
+            let mut same_os = Vec::new();
+            let mut other_os = Vec::new();
+            for p in eligible {
+                if bowery_analysis::peer_select::same_os_family(&local_platform, &p.platform) {
+                    same_os.push(p.clone());
+                } else {
+                    other_os.push(p.clone());
+                }
+            }
+            same_os.extend(other_os);
+            same_os.truncate(*limit);
+            same_os
+        }
     }
 }
 

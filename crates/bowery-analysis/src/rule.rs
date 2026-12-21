@@ -153,7 +153,15 @@ pub struct ExecFromWritablePathRule {
 impl Default for ExecFromWritablePathRule {
     fn default() -> Self {
         Self {
-            prefixes: vec!["/tmp/", "/var/tmp/", "/dev/shm/"],
+            prefixes: vec![
+                "/tmp/",
+                "/var/tmp/",
+                "/dev/shm/",
+                "/private/tmp/",
+                "/private/var/tmp/",
+                "/var/folders/",
+                "/private/var/folders/",
+            ],
         }
     }
 }
@@ -166,12 +174,46 @@ impl Rule for ExecFromWritablePathRule {
     fn check(&self, episode: &Episode) -> Option<RuleHit> {
         let path = episode.root.exe_path.as_deref()?;
         let path_str = path.to_string_lossy();
-        let prefix = self.prefixes.iter().find(|p| path_str.starts_with(*p))?;
-        Some(RuleHit {
-            rule_id: self.id(),
-            severity: RuleSeverity::Medium,
-            reason: format!("exec from world-writable path {prefix} ({path_str})"),
-        })
+        if let Some(prefix) = self.prefixes.iter().find(|p| path_str.starts_with(*p)) {
+            return Some(RuleHit {
+                rule_id: self.id(),
+                severity: RuleSeverity::Medium,
+                reason: format!("exec from world-writable path {prefix} ({path_str})"),
+            });
+        }
+        // Windows user/world-writable staging & temp trees.
+        if path_str.contains('\\') || (path_str.len() >= 3 && path_str.as_bytes()[1] == b':') {
+            let norm = path_str
+                .trim_start_matches(r"\\?\")
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let after_drive = if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
+                &norm[2..]
+            } else {
+                norm.as_str()
+            };
+            for win_writable in [
+                "/appdata/local/temp/",
+                "/windows/temp/",
+                "/temp/",
+                "/users/public/",
+            ] {
+                if after_drive.starts_with(win_writable)
+                    || (win_writable == "/appdata/local/temp/"
+                        && after_drive.starts_with("/users/")
+                        && after_drive.contains(win_writable))
+                {
+                    return Some(RuleHit {
+                        rule_id: self.id(),
+                        severity: RuleSeverity::Medium,
+                        reason: format!(
+                            "exec from writable Windows staging/temp path {win_writable} ({path_str})"
+                        ),
+                    });
+                }
+            }
+        }
+        None
     }
 }
 
@@ -239,6 +281,13 @@ impl Default for ExecWithSuspiciousArgsRule {
                 "wget | sh",
                 "curl | bash",
                 "wget | bash",
+                "-encodedcommand",
+                " -enc ",
+                "frombase64string(",
+                "invoke-expression",
+                "downloadstring(",
+                "certutil -urlcache",
+                "regsvr32 /s /n /u /i:http",
             ],
         }
     }

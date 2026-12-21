@@ -106,6 +106,7 @@ fn metadata(path: &str) -> Option<std::fs::Metadata> {
     std::fs::metadata(path).ok()
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn file_mode(meta: &std::fs::Metadata) -> Option<i64> {
     #[cfg(unix)]
     {
@@ -119,6 +120,7 @@ fn file_mode(meta: &std::fs::Metadata) -> Option<i64> {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn file_mtime_unix(meta: &std::fs::Metadata) -> Option<i64> {
     #[cfg(unix)]
     {
@@ -136,6 +138,7 @@ fn file_mtime_unix(meta: &std::fs::Metadata) -> Option<i64> {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn file_uid(meta: &std::fs::Metadata) -> Option<i64> {
     #[cfg(unix)]
     {
@@ -149,6 +152,7 @@ fn file_uid(meta: &std::fs::Metadata) -> Option<i64> {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn file_gid(meta: &std::fs::Metadata) -> Option<i64> {
     #[cfg(unix)]
     {

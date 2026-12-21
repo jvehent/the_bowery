@@ -155,6 +155,9 @@ nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(root, 1, "uid 0 superuser ({expected_admin}) must always be present");
+        assert_eq!(
+            root, 1,
+            "uid 0 superuser ({expected_admin}) must always be present"
+        );
     }
 }

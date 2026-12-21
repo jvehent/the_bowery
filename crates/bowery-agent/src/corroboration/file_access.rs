@@ -98,6 +98,16 @@ const FANOUT: usize = 3;
 /// `None` when the exe could not be resolved. Two hosts cannot agree
 /// about a binary neither can name, and asking anyway would collect
 /// agreement about the empty string.
+fn is_abs_watch_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
 #[must_use]
 #[allow(clippy::too_many_arguments)] // a claim is a wide record by nature
 pub fn claim_for(
@@ -111,7 +121,7 @@ pub fn claim_for(
     explained_suspicion: f32,
 ) -> Option<Claim> {
     let exe = exe?;
-    if exe.is_empty() || !path.starts_with('/') {
+    if exe.is_empty() || !is_abs_watch_path(path) {
         debug!(
             exe,
             path, "file.access claim needs an absolute path and a named exe"

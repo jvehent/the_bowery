@@ -231,10 +231,9 @@ impl PrivateFileError {
                 io::ErrorKind::InvalidInput,
                 "refusing to open symlink or reparse point",
             ),
-            Self::NotRegularFile => io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "target is not a regular file",
-            ),
+            Self::NotRegularFile => {
+                io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file")
+            }
             Self::InsecurePermissions { detail, .. } => {
                 io::Error::new(io::ErrorKind::PermissionDenied, detail)
             }
@@ -388,7 +387,10 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("refusing atomic overwrite of symlink/reparse {}", path.display()),
+            format!(
+                "refusing atomic overwrite of symlink/reparse {}",
+                path.display()
+            ),
         ));
     }
     let tmp = tmp_path_for(path);
@@ -405,7 +407,10 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("refusing to append through symlink/reparse {}", path.display()),
+            format!(
+                "refusing to append through symlink/reparse {}",
+                path.display()
+            ),
         ));
     }
     let existed = path.exists();
@@ -449,7 +454,7 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
 
 /// Open a private file for read+write (creating it with `0600` / protected
 /// DACL if absent), refusing symlinks and reparse points. Suitable for
-/// pre-creating SQLite DB files or state stores before handing them to SQLite.
+/// pre-creating `SQLite` DB files or state stores before handing them to `SQLite`.
 pub fn touch_private_file(path: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_symlink_or_reparse(&meta) {
@@ -538,7 +543,10 @@ pub fn set_private_file_permissions(path: &Path) -> io::Result<()> {
     if is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("refusing to set permissions on symlink/reparse {}", path.display()),
+            format!(
+                "refusing to set permissions on symlink/reparse {}",
+                path.display()
+            ),
         ));
     }
     #[cfg(unix)]
@@ -648,9 +656,42 @@ pub mod win32 {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+
+    const FORBIDDEN_TRUSTEES: &[(&str, &str)] = &[
+        ("WD", "Everyone"),
+        ("S-1-1-0", "Everyone"),
+        ("BU", "BUILTIN\\Users"),
+        ("S-1-5-32-545", "BUILTIN\\Users"),
+        ("AU", "Authenticated Users"),
+        ("S-1-5-11", "Authenticated Users"),
+        ("AN", "Anonymous"),
+        ("S-1-5-7", "Anonymous"),
+        ("BG", "BUILTIN\\Guests"),
+        ("S-1-5-32-546", "BUILTIN\\Guests"),
+    ];
 
     type Handle = *mut c_void;
+
+    struct TokenGuard(Handle);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened via `OpenProcessToken`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was allocated by `LocalAlloc` via Win32 Security APIs.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
 
     #[repr(C)]
     struct SidAndAttributes {
@@ -778,15 +819,6 @@ pub mod win32 {
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        struct TokenGuard(Handle);
-        impl Drop for TokenGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was opened via `OpenProcessToken`.
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
         let _guard = TokenGuard(token);
 
         let mut needed: u32 = 0;
@@ -864,7 +896,8 @@ pub mod win32 {
         let inherit = if is_dir { "OICI" } else { "" };
         let mut sddl = format!("D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
         if user_sid != "S-1-5-18" && user_sid != "S-1-5-32-544" {
-            sddl.push_str(&format!("(A;{inherit};FA;;;{user_sid})"));
+            use std::fmt::Write as _;
+            let _ = write!(sddl, "(A;{inherit};FA;;;{user_sid})");
         }
         apply_sddl_dacl(path, &sddl)
     }
@@ -884,15 +917,6 @@ pub mod win32 {
         } == 0
         {
             return Err(io::Error::last_os_error());
-        }
-        struct SdGuard(*mut c_void);
-        impl Drop for SdGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptor...`.
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
         }
         let _guard = SdGuard(sd);
 
@@ -960,15 +984,6 @@ pub mod win32 {
                 path.display()
             ));
         }
-        struct SdGuard(*mut c_void);
-        impl Drop for SdGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW`.
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
         let _sd_guard = SdGuard(sd);
 
         let mut sddl_ptr: *mut u16 = ptr::null_mut();
@@ -1002,19 +1017,6 @@ pub mod win32 {
                 path.display()
             ));
         }
-
-        const FORBIDDEN_TRUSTEES: &[(&str, &str)] = &[
-            ("WD", "Everyone"),
-            ("S-1-1-0", "Everyone"),
-            ("BU", "BUILTIN\\Users"),
-            ("S-1-5-32-545", "BUILTIN\\Users"),
-            ("AU", "Authenticated Users"),
-            ("S-1-5-11", "Authenticated Users"),
-            ("AN", "Anonymous"),
-            ("S-1-5-7", "Anonymous"),
-            ("BG", "BUILTIN\\Guests"),
-            ("S-1-5-32-546", "BUILTIN\\Guests"),
-        ];
 
         for ace in sddl.split('(').skip(1) {
             let ace = ace.trim_end_matches(')');
@@ -1097,7 +1099,10 @@ mod tests {
             fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
             let err = verify_private_file(&secret, true).unwrap_err();
             assert!(
-                matches!(err, PrivateFileError::InsecurePermissions { mode: 0o644, .. }),
+                matches!(
+                    err,
+                    PrivateFileError::InsecurePermissions { mode: 0o644, .. }
+                ),
                 "expected InsecurePermissions, got {err:?}"
             );
         }

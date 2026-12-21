@@ -40,7 +40,7 @@ impl BoweryTable for LoggedInUsersTable {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (parse, USER_PROCESS);
-            return Ok(());
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {

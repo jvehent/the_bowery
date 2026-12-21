@@ -438,9 +438,10 @@ fn collect_windows_protected_inodes() -> HashSet<(u64, u64)> {
     {
         set.insert(id);
     }
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let sys_root = std::env::var_os("SystemRoot").map_or_else(
+        || std::path::PathBuf::from(r"C:\Windows"),
+        std::path::PathBuf::from,
+    );
     let sys32 = sys_root.join("System32");
     for &name in PROTECTED_WINDOWS_DAEMON_NAMES {
         if let Some(id) = bowery_platform::file_identity_for_path(&sys32.join(name)) {
@@ -525,9 +526,10 @@ fn protected_exec_inodes() -> &'static HashSet<(u64, u64)> {
     static INODES: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
     INODES.get_or_init(|| {
         let mut set = collect_windows_protected_inodes();
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let sys_root = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
         for shell in ["cmd.exe", "explorer.exe"] {
             if let Some(id) =
                 bowery_platform::file_identity_for_path(&sys_root.join("System32").join(shell))

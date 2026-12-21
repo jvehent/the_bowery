@@ -119,21 +119,25 @@ fn collect() -> SysInfo {
 #[cfg(all(not(target_os = "linux"), not(windows)))]
 fn collect() -> SysInfo {
     let _ = (read_trimmed, parse_cpuinfo, parse_meminfo_total_bytes);
-    let hostname = std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some("localhost".into()));
-    let kernel_version = std::process::Command::new("uname")
-        .arg("-r")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some(std::env::consts::OS.into()));
+    let hostname = Some(
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".into()),
+    );
+    let kernel_version = Some(
+        std::process::Command::new("uname")
+            .arg("-r")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::OS.into()),
+    );
     let cpu_logical_cores = std::thread::available_parallelism()
         .ok()
         .and_then(|n| i64::try_from(n.get()).ok());

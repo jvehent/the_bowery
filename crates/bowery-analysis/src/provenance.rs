@@ -65,6 +65,14 @@ impl Provenance {
     }
 }
 
+/// Expected digest recorded by a package database (`dpkg` stores MD5; modern
+/// `rpm` stores SHA-256 while older `rpm` stores MD5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedDigest {
+    Md5([u8; 16]),
+    Sha256([u8; 32]),
+}
+
 /// Path → the digest the package manager recorded for it.
 ///
 /// Only paths that could plausibly be executed are kept. A full dpkg
@@ -73,7 +81,7 @@ impl Provenance {
 /// ran, the other 99% is memory a Raspberry Pi should not spend.
 #[derive(Debug, Default)]
 pub struct PackageIndex {
-    by_path: HashMap<PathBuf, [u8; 16]>,
+    by_path: HashMap<PathBuf, ExpectedDigest>,
     /// Path → owning package name.
     ///
     /// Free to collect: the name is the `.md5sums` filename that was
@@ -114,6 +122,9 @@ pub struct PackageIndex {
     /// host with no dpkg would mark every binary as unowned and quietly
     /// invert the whole feature.
     available: bool,
+    /// True on Windows when backed by offline Authenticode + System Catalog
+    /// (`wintrust.dll`) verification rather than a static file-digest map.
+    win_authenticode: bool,
 }
 
 /// Does this look like something that gets executed?
@@ -367,14 +378,14 @@ impl PackageIndex {
                     pkg_names.insert(pkg.clone());
                     pkg_by_path.insert(abs.clone(), pkg);
                 }
-                by_path.insert(abs, md5);
+                by_path.insert(abs, ExpectedDigest::Md5(md5));
                 // ...and again under merged-`/usr`, which is how the
                 // file will actually be named when we look it up.
                 if let Some(alias) = merged_usr_alias(rel) {
                     if let Some(pkg) = pkg.clone() {
                         pkg_by_path.insert(alias.clone(), pkg);
                     }
-                    by_path.insert(alias, md5);
+                    by_path.insert(alias, ExpectedDigest::Md5(md5));
                 }
             }
         }
@@ -385,6 +396,125 @@ impl PackageIndex {
             conffiles,
             stamp,
             available: true,
+            win_authenticode: false,
+        }
+    }
+
+    /// Parse an RPM query manifest emitted by
+    /// `rpm -qa --qf '[%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{NAME}\n]'`.
+    ///
+    /// Supports both modern 64-hex SHA-256 RPM digests and legacy 32-hex MD5
+    /// digests, records `%config` (`RPMFILE_CONFIG = 1`) conffiles, and
+    /// populates merged-`/usr` aliases identically to [`Self::load_dpkg`].
+    #[must_use]
+    pub fn from_rpm_manifest(manifest: &str) -> Self {
+        Self::from_rpm_manifest_with_stamp(manifest, None)
+    }
+
+    fn from_rpm_manifest_with_stamp(manifest: &str, stamp: Option<DbStamp>) -> Self {
+        const RPMFILE_CONFIG: u32 = 1 << 0;
+
+        let mut by_path = HashMap::new();
+        let mut pkg_by_path: HashMap<PathBuf, String> = HashMap::new();
+        let mut pkg_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut conffiles: HashMap<PathBuf, String> = HashMap::new();
+
+        for line in manifest.lines() {
+            let mut cols = line.split('\t');
+            let (Some(abs_str), Some(digest_hex), Some(flags_str), Some(pkg_raw)) =
+                (cols.next(), cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            if !abs_str.starts_with('/') || pkg_raw.is_empty() {
+                continue;
+            }
+            let pkg = pkg_raw.to_string();
+            let flags: u32 = flags_str.trim().parse().unwrap_or(0);
+            if (flags & RPMFILE_CONFIG) != 0 {
+                conffiles.insert(PathBuf::from(abs_str), pkg.clone());
+            }
+            let rel = abs_str.trim_start_matches('/');
+            if !is_executable_path(rel) {
+                continue;
+            }
+            let digest = if digest_hex.len() == 64 {
+                parse_sha256_hex(digest_hex).map(ExpectedDigest::Sha256)
+            } else if digest_hex.len() == 32 {
+                parse_md5(digest_hex).map(ExpectedDigest::Md5)
+            } else {
+                None
+            };
+            let Some(expected) = digest else {
+                continue;
+            };
+            let abs = PathBuf::from(abs_str);
+            pkg_names.insert(pkg.clone());
+            pkg_by_path.insert(abs.clone(), pkg.clone());
+            by_path.insert(abs, expected);
+            if let Some(alias) = merged_usr_alias(rel) {
+                pkg_by_path.insert(alias.clone(), pkg);
+                by_path.insert(alias, expected);
+            }
+        }
+
+        Self {
+            by_path,
+            pkg_by_path,
+            pkg_names,
+            conffiles,
+            stamp,
+            available: true,
+            win_authenticode: false,
+        }
+    }
+
+    /// Load RPM provenance from a RHEL / Fedora / Rocky / Alma host when `rpm`
+    /// and an RPM database directory are present.
+    #[must_use]
+    pub fn load_rpm_system() -> Self {
+        const RPM_DIRS: &[&str] = &["/var/lib/rpm", "/usr/lib/sysimage/rpm"];
+        let Some(db_dir) = RPM_DIRS.iter().map(Path::new).find(|d| d.is_dir()) else {
+            return Self::unavailable();
+        };
+        let mtimes = rpm_mtimes(db_dir);
+        let stamp = mtimes.iter().any(Option::is_some).then(|| DbStamp {
+            dir: db_dir.to_path_buf(),
+            mtimes,
+        });
+        let Ok(out) = std::process::Command::new("rpm")
+            .args([
+                "-qa",
+                "--qf",
+                "[%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{NAME}\n]",
+            ])
+            .output()
+        else {
+            return Self::unavailable();
+        };
+        if !out.status.success() {
+            return Self::unavailable();
+        }
+        let Ok(text) = String::from_utf8(out.stdout) else {
+            return Self::unavailable();
+        };
+        Self::from_rpm_manifest_with_stamp(&text, stamp)
+    }
+
+    /// Windows Authenticode + System Catalog dynamic provenance index.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn windows_authenticode() -> Self {
+        let mut pkg_names = std::collections::HashSet::new();
+        pkg_names.insert("microsoft-windows".to_string());
+        Self {
+            by_path: HashMap::new(),
+            pkg_by_path: HashMap::new(),
+            pkg_names,
+            conffiles: HashMap::new(),
+            stamp: None,
+            available: true,
+            win_authenticode: true,
         }
     }
 
@@ -412,7 +542,7 @@ impl PackageIndex {
             let pkg = pkg.into();
             pkg_names.insert(pkg.clone());
             pkg_by_path.insert(path.clone(), pkg);
-            by_path.insert(path, digest);
+            by_path.insert(path, ExpectedDigest::Md5(digest));
         }
         Self {
             by_path,
@@ -421,50 +551,73 @@ impl PackageIndex {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         }
     }
 
-    /// Standard dpkg location; [`Provenance::Unknown`] everywhere else.
+    /// Load the host's native provenance source:
+    /// - Debian / Ubuntu: `/var/lib/dpkg/info` (`.md5sums` + `.conffiles`)
+    /// - RHEL / Fedora / Rocky / Alma: `/var/lib/rpm` (`rpm -qa`)
+    /// - Windows: offline Authenticode + System Catalog (`wintrust.dll`)
     #[must_use]
     pub fn load_system() -> Self {
-        Self::load_dpkg(Path::new("/var/lib/dpkg/info"))
+        #[cfg(windows)]
+        {
+            Self::windows_authenticode()
+        }
+        #[cfg(not(windows))]
+        {
+            let dpkg = Self::load_dpkg(Path::new("/var/lib/dpkg/info"));
+            if dpkg.is_available() {
+                return dpkg;
+            }
+            Self::load_rpm_system()
+        }
     }
 
-    /// Classify a binary, given the md5 of its current contents.
-    ///
-    /// `file_md5` is `None` when the file could not be read — which is
-    /// not evidence of anything, so a packaged path with no digest is
-    /// reported as `Unknown` rather than as modified. Accusing a binary
-    /// because the agent lost a race with `rm` would be its own false
-    /// positive.
-    /// Resolve `update-alternatives` and distro symlinks (e.g. Ubuntu
-    /// 25.10+'s `/usr/bin/sudo -> /etc/alternatives/sudo -> /usr/lib/cargo/bin/sudo`)
-    /// ONLY when `path` itself resides in a root-managed system binary
-    /// directory — so an attacker-created `/tmp/link -> /usr/bin/curl`
-    /// is never followed or credited as packaged.
-    fn expected_md5(&self, path: &Path) -> Option<&[u8; 16]> {
-        if let Some(md5) = self.by_path.get(path) {
-            return Some(md5);
+    fn expected_digest(&self, path: &Path) -> Option<&ExpectedDigest> {
+        if let Some(d) = self.by_path.get(path) {
+            return Some(d);
         }
         let canon = trusted_system_symlink_target(path)?;
         self.by_path.get(&canon)
     }
 
     #[must_use]
-    pub fn classify(&self, path: &Path, file_md5: Option<[u8; 16]>) -> Provenance {
+    pub fn classify(&self, path: &Path, file_md5_digest: Option<[u8; 16]>) -> Provenance {
+        self.classify_with_digests(path, file_md5_digest, None)
+    }
+
+    #[must_use]
+    pub fn classify_with_digests(
+        &self,
+        path: &Path,
+        file_md5_digest: Option<[u8; 16]>,
+        file_sha256_digest: Option<[u8; 32]>,
+    ) -> Provenance {
         if !self.available {
             return Provenance::Unknown;
         }
-        match (self.expected_md5(path), file_md5) {
-            (None, _) => Provenance::Unpackaged,
-            (Some(_), None) => Provenance::Unknown,
-            (Some(expected), Some(actual)) => {
-                if *expected == actual {
-                    Provenance::PackagedIntact
-                } else {
-                    Provenance::PackagedModified
-                }
-            }
+        #[cfg(windows)]
+        if self.win_authenticode {
+            return crate::win_trust::classify_windows_binary(path);
+        }
+        match self.expected_digest(path) {
+            None => Provenance::Unpackaged,
+            Some(ExpectedDigest::Md5(expected)) => match file_md5_digest {
+                None => Provenance::Unknown,
+                Some(actual) if *expected == actual => Provenance::PackagedIntact,
+                Some(_) => Provenance::PackagedModified,
+            },
+            Some(ExpectedDigest::Sha256(expected)) => match file_sha256_digest {
+                Some(actual) if *expected == actual => Provenance::PackagedIntact,
+                Some(_) => Provenance::PackagedModified,
+                None => match file_sha256(path) {
+                    None => Provenance::Unknown,
+                    Some(actual) if *expected == actual => Provenance::PackagedIntact,
+                    Some(_) => Provenance::PackagedModified,
+                },
+            },
         }
     }
 
@@ -506,7 +659,14 @@ impl PackageIndex {
     /// Is anything installed at this path?
     #[must_use]
     pub fn has_path(&self, path: &Path) -> bool {
-        self.available && self.expected_md5(path).is_some()
+        if !self.available {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.win_authenticode {
+            return crate::win_trust::classify_windows_binary(path) == Provenance::PackagedIntact;
+        }
+        self.expected_digest(path).is_some()
     }
 
     /// The package that registers `path` as a conffile, if any.
@@ -535,7 +695,7 @@ impl PackageIndex {
         let Some(stamp) = self.stamp.as_ref() else {
             return false;
         };
-        let Some(newest) = dpkg_mtimes(&stamp.dir).into_iter().flatten().max() else {
+        let Some(newest) = stamp_mtimes(&stamp.dir).into_iter().flatten().max() else {
             return false;
         };
         SystemTime::now()
@@ -566,8 +726,43 @@ impl PackageIndex {
         let Some(stamp) = self.stamp.as_ref() else {
             return false;
         };
-        dpkg_mtimes(&stamp.dir) != stamp.mtimes
+        stamp_mtimes(&stamp.dir) != stamp.mtimes
     }
+}
+
+fn rpm_mtimes(db_dir: &Path) -> [Option<SystemTime>; 2] {
+    let mtime = |p: PathBuf| std::fs::metadata(p).ok()?.modified().ok();
+    [
+        mtime(db_dir.to_path_buf()),
+        mtime(db_dir.join("rpmdb.sqlite")).or_else(|| mtime(db_dir.join("Packages"))),
+    ]
+}
+
+fn stamp_mtimes(dir: &Path) -> [Option<SystemTime>; 2] {
+    if dir.join("rpmdb.sqlite").exists() || dir.join("Packages").exists() {
+        rpm_mtimes(dir)
+    } else {
+        dpkg_mtimes(dir)
+    }
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(hasher.finalize().into())
+}
+
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// md5 of a file's current contents, for comparison against the digest
@@ -699,7 +894,14 @@ impl ProvenanceCache {
         {
             return *provenance;
         }
-        let provenance = match index.classify(path, file_md5(path)) {
+        let md5_if_needed = if index.win_authenticode
+            || matches!(index.expected_digest(path), Some(ExpectedDigest::Sha256(_)))
+        {
+            None
+        } else {
+            file_md5(path)
+        };
+        let provenance = match index.classify_with_digests(path, md5_if_needed, Some(*sha)) {
             // A packaged file that no longer matches is the strongest
             // claim this module makes, so it is the one answer worth
             // two extra stats to be sure of — and the rarest, which is
@@ -730,10 +932,12 @@ impl ProvenanceCache {
     /// booting machine executes runs inside that window.
     #[must_use]
     pub fn package_for(&self, path: &Path) -> Option<String> {
-        self.index
-            .read()
-            .ok()
-            .and_then(|i| i.package_for(path).map(str::to_string))
+        let index = self.index.read().ok()?;
+        #[cfg(windows)]
+        if index.win_authenticode {
+            return crate::win_trust::windows_package_name_for_trusted_path(path);
+        }
+        index.package_for(path).map(str::to_string)
     }
 
     /// Is this package installed on this host?
@@ -844,8 +1048,8 @@ pub fn setid_bits(path: &Path) -> Option<(bool, bool)> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        None
+        let _ = std::fs::metadata(path).ok()?;
+        Some((false, false))
     }
 }
 
@@ -1021,7 +1225,7 @@ mod package_lookup_tests {
         let mut pkg_by_path = HashMap::new();
         let mut pkg_names = std::collections::HashSet::new();
         for (path, pkg) in entries {
-            by_path.insert(PathBuf::from(path), [0u8; 16]);
+            by_path.insert(PathBuf::from(path), ExpectedDigest::Md5([0u8; 16]));
             pkg_by_path.insert(PathBuf::from(path), (*pkg).to_string());
             pkg_names.insert((*pkg).to_string());
         }
@@ -1032,6 +1236,7 @@ mod package_lookup_tests {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         }
     }
 
@@ -1393,7 +1598,7 @@ mod tests {
         let md5 = file_md5(&bin).unwrap();
 
         let mut by_path = HashMap::new();
-        by_path.insert(bin.clone(), md5);
+        by_path.insert(bin.clone(), ExpectedDigest::Md5(md5));
         let index = PackageIndex {
             by_path,
             pkg_by_path: HashMap::new(),
@@ -1401,6 +1606,7 @@ mod tests {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         };
         let cache = ProvenanceCache::new(index);
         let sha = [7u8; 32];
@@ -1441,7 +1647,7 @@ mod tests {
         assert_eq!(cache.classify(&bin, &sha), Provenance::Unknown);
 
         let mut by_path = HashMap::new();
-        by_path.insert(bin.clone(), md5);
+        by_path.insert(bin.clone(), ExpectedDigest::Md5(md5));
         cache.install(PackageIndex {
             by_path,
             pkg_by_path: HashMap::new(),
@@ -1449,6 +1655,7 @@ mod tests {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         });
 
         assert!(cache.is_ready());
@@ -1470,7 +1677,7 @@ mod tests {
         let md5 = file_md5(&bin).unwrap();
 
         let mut by_path = HashMap::new();
-        by_path.insert(bin.clone(), md5);
+        by_path.insert(bin.clone(), ExpectedDigest::Md5(md5));
         let cache = ProvenanceCache::new(PackageIndex {
             pkg_by_path: HashMap::new(),
             pkg_names: std::collections::HashSet::new(),
@@ -1478,6 +1685,7 @@ mod tests {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         });
 
         assert_eq!(cache.classify(&bin, &[1u8; 32]), Provenance::PackagedIntact);
@@ -1527,7 +1735,7 @@ mod tests {
         let packaged = file_md5(&bin).unwrap();
 
         let mut by_path = HashMap::new();
-        by_path.insert(bin.clone(), packaged);
+        by_path.insert(bin.clone(), ExpectedDigest::Md5(packaged));
         let snapshot_taken_at = |mtimes| PackageIndex {
             by_path: by_path.clone(),
             pkg_by_path: HashMap::new(),
@@ -1538,6 +1746,7 @@ mod tests {
                 mtimes,
             }),
             available: true,
+            win_authenticode: false,
         };
 
         // `apt upgrade`: the binary's contents change, and so does the
@@ -1606,7 +1815,7 @@ mod tests {
         std::fs::write(&bin, b"original").unwrap();
         let md5 = file_md5(&bin).unwrap();
         let mut by_path = HashMap::new();
-        by_path.insert(bin.clone(), md5);
+        by_path.insert(bin.clone(), ExpectedDigest::Md5(md5));
         let idx = PackageIndex {
             by_path,
             pkg_by_path: HashMap::new(),
@@ -1614,6 +1823,7 @@ mod tests {
             conffiles: HashMap::new(),
             stamp: None,
             available: true,
+            win_authenticode: false,
         };
         assert!(!idx.database_moved(), "no stamp is not a change");
 
@@ -1726,6 +1936,17 @@ mod tests {
         let (root, _) = dpkg_with_conffile("sudo", "/etc/sudoers");
         let info = root.path().join("info");
         for f in [info.clone(), root.path().join("status")] {
+            #[cfg(windows)]
+            let h = {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&f)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
             let h = std::fs::File::open(&f).unwrap();
             h.set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
                 .unwrap();
@@ -1766,5 +1987,43 @@ mod tests {
         let idx = PackageIndex::load_dpkg(dir.path());
         assert!(idx.is_available());
         assert_eq!(idx.len(), 1, "the good line still loaded");
+    }
+
+    #[test]
+    fn rpm_manifest_indexes_sha256_digests_merged_usr_aliases_and_conffiles() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake_bin = bin_dir.path().join("bash");
+        std::fs::write(&fake_bin, b"rpm-packaged-bash-bytes").unwrap();
+        let actual_sha = file_sha256(&fake_bin).unwrap();
+        let mut sha_hex = String::with_capacity(64);
+        for b in actual_sha {
+            use std::fmt::Write as _;
+            let _ = write!(sha_hex, "{b:02x}");
+        }
+
+        let manifest = format!(
+            "/bin/bash\t{sha_hex}\t0\tbash\n\
+             /etc/sudoers\t{sha_hex}\t1\tsudo\n\
+             /usr/share/doc/bash/README\t{sha_hex}\t0\tbash\n"
+        );
+        let idx = PackageIndex::from_rpm_manifest(&manifest);
+        assert!(idx.is_available());
+        assert!(idx.has_package("bash"));
+        assert_eq!(
+            idx.conffile_package(Path::new("/etc/sudoers")),
+            Some("sudo")
+        );
+        // Merged-/usr alias `/usr/bin/bash` is also indexed from `/bin/bash`.
+        assert_eq!(idx.package_for(Path::new("/usr/bin/bash")), Some("bash"));
+        assert_eq!(
+            idx.classify_with_digests(Path::new("/usr/bin/bash"), None, Some(actual_sha)),
+            Provenance::PackagedIntact
+        );
+        let mut tampered_sha = actual_sha;
+        tampered_sha[0] ^= 0xFF;
+        assert_eq!(
+            idx.classify_with_digests(Path::new("/usr/bin/bash"), None, Some(tampered_sha)),
+            Provenance::PackagedModified
+        );
     }
 }

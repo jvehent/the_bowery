@@ -293,12 +293,11 @@ fn read_private_seed_file(path: &Path) -> Result<[u8; 32], HoneytokenError> {
         });
     }
 
-    let mut file = bowery_platform::open_nofollow_read(path).map_err(|source| {
-        HoneytokenError::Io {
+    let mut file =
+        bowery_platform::open_nofollow_read(path).map_err(|source| HoneytokenError::Io {
             path: path.to_path_buf(),
             source,
-        }
-    })?;
+        })?;
     let mut raw = Zeroizing::new(String::new());
     file.read_to_string(&mut raw)
         .map_err(|source| HoneytokenError::Io {

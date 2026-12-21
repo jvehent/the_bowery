@@ -252,8 +252,9 @@ impl NotifyConfig {
                     );
                 }
                 other => {
-                    return Err(anyhow::Error::new(other.into_io_error()))
-                        .with_context(|| format!("verifying SMTP password file {}", path.display()));
+                    return Err(anyhow::Error::new(other.into_io_error())).with_context(|| {
+                        format!("verifying SMTP password file {}", path.display())
+                    });
                 }
             }
         }

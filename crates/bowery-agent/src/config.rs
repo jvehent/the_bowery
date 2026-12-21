@@ -1518,36 +1518,24 @@ impl Config {
             Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         }
 
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = match opts.open(path) {
+        let mut file = match bowery_platform::open_nofollow_read(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
         };
 
-        #[cfg(unix)]
-        if let Ok(md) = file.metadata() {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = md.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+        if let Err(reason) = bowery_platform::verify_private_file(path, false) {
+            tracing::warn!(
+                path = %path.display(),
+                reason = ?reason,
+                "agent config allows non-owner access (exposes watch rules and honeytoken paths); tightening permissions"
+            );
+            if let Err(e) = bowery_platform::touch_private_file(path) {
                 tracing::warn!(
                     path = %path.display(),
-                    mode = format_args!("{mode:04o}"),
-                    "agent config allows group/world access (exposes watch rules and honeytoken paths); tightening to 0600"
+                    error = %e,
+                    "could not tighten agent config permissions"
                 );
-                if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "could not tighten agent config permissions to 0600"
-                    );
-                }
             }
         }
 

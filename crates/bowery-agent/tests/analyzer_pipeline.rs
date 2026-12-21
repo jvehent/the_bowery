@@ -111,37 +111,24 @@ fn make_exec(pid: u32, args: Vec<&str>, exe_path: std::path::PathBuf) -> Event {
 async fn analyzer_fires_per_episode_with_expected_suspicion() {
     let workdir = TempDir::new().unwrap();
 
-    // `tempfile::TempDir` lands under `/tmp` on Linux, which is exactly
-    // what we want for the suspicious case — the writable-path rule
-    // matches the literal `/tmp/` prefix.
-    assert!(
-        workdir.path().starts_with("/tmp/"),
-        "this test assumes TMPDIR is /tmp; got {}",
-        workdir.path().display()
-    );
+    // `tempfile::TempDir` lands under an OS world/user-writable temp tree
+    // (`/tmp` on Linux, `/var/folders` on macOS, `AppData\Local\Temp` or
+    // `C:\Temp` on Windows), which triggers `exec_from_writable_path`.
     let suspicious_bin = workdir.path().join("payload");
     std::fs::write(&suspicious_bin, b"sus content").unwrap();
 
-    // For the "normal" exec we need a real on-disk binary whose path is
-    // NOT under /tmp. This used to be `current_exe()`, which satisfies
-    // that and is also a ~95 MB debug binary: the pipeline hashes what
-    // it is handed, and under a full `cargo test --workspace` — fifteen
-    // test binaries competing for the page cache — hashing it took just
-    // under six seconds against this loop's five-second deadline. The
-    // test passed alone and failed about one workspace run in three.
-    //
-    // Nothing here needs a large binary, only a small one somewhere
-    // other than /tmp.
-    let normal_bin = ["/bin/true", "/usr/bin/true", "/bin/sh"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-        .expect("no small system binary found outside /tmp");
-    assert!(
-        !normal_bin.starts_with("/tmp/"),
-        "{} is under /tmp; the writable-path rule will misfire",
-        normal_bin.display()
-    );
+    // For the "normal" exec we need a small real on-disk binary outside any
+    // temp tree so neither the writable-path rule nor large-binary hashing fires.
+    let normal_bin = [
+        "/bin/true",
+        "/usr/bin/true",
+        "/bin/sh",
+        r"C:\Windows\System32\whoami.exe",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .expect("no small system binary found outside temp directory");
 
     // Gated so the pipeline cannot outrun `subscribe()`; see `EventGate`.
     let (source, gate) = MockEventSource::new(vec![
@@ -198,12 +185,18 @@ async fn analyzer_fires_per_episode_with_expected_suspicion() {
     // Suspicion is bounded above 0.6 because writable-path is medium severity.
     assert!(sus.suspicion >= 0.6, "suspicion {}", sus.suspicion);
 
-    // The normal exec has no rule hits but is unseen, so suspicion is
-    // dominated by the score (1.0 because seen_count == 0 at scoring time).
+    // The normal exec has no rule hits and is unseen in the baseline (`score.value == 1.0`);
+    // suspicion is `1.0` before the host package index finishes loading, or `0.15` once the
+    // system binary verifies as `PackagedIntact` (instant via Authenticode/Catalog on Windows).
     assert!(normal.rule_hits.is_empty());
-    #[allow(clippy::float_cmp)] // exact 1.0 sentinel
+    #[allow(clippy::float_cmp)]
     {
-        assert_eq!(normal.suspicion, 1.0);
+        assert_eq!(normal.score.value, 1.0);
+        assert!(
+            normal.suspicion == 1.0 || (normal.suspicion - 0.15).abs() < 0.001,
+            "unexpected normal suspicion {}",
+            normal.suspicion
+        );
     }
 
     agent.shutdown().await.expect("shutdown");

@@ -2,6 +2,7 @@
 // vars; both are unavoidable here. The workspace-wide `unsafe_code =
 // "forbid"` is good policy; we override per-crate with a deliberate
 // `allow` and document each unsafe block.
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 //! User-space loader for The Bowery's eBPF programs.

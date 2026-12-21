@@ -53,7 +53,6 @@
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -512,11 +511,16 @@ fn perform(act: &Act) -> io::Result<()> {
         // Neither `create` nor `truncate`: the file is left exactly as it
         // was, and a path that does not exist yields ENOENT — after the
         // tracepoint has already emitted.
-        Act::WriteIntent(path) => OpenOptions::new()
-            .write(true)
-            .custom_flags(libc_o_nofollow())
-            .open(path)
-            .map(drop),
+        Act::WriteIntent(path) => {
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc_o_nofollow());
+            }
+            opts.open(path).map(drop)
+        }
         Act::Read(path) => OpenOptions::new().read(true).open(path).map(drop),
         Act::Exec(cmd, args) => Command::new(cmd)
             .args(*args)
@@ -537,6 +541,7 @@ fn perform(act: &Act) -> io::Result<()> {
 
 /// `O_NOFOLLOW`, so a symlink planted at one of these paths cannot
 /// redirect the open somewhere else.
+#[cfg(target_os = "linux")]
 fn libc_o_nofollow() -> i32 {
     0o400_000
 }
@@ -582,6 +587,7 @@ fn encryption_sweep(root: &Path) -> io::Result<()> {
 /// requests the probe ships, and this binary is not packaged — which is
 /// the case the rule exists for, and the reason a packaged debugger
 /// cannot be used to prove it.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)] // the only way to ask the kernel for this
 fn ptrace_own_child() -> io::Result<()> {
     // Safe to fork: this program is single-threaded, and the child calls
@@ -611,10 +617,19 @@ fn ptrace_own_child() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn ptrace_own_child() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "ptrace provocation requires Linux",
+    ))
+}
+
 /// Run `program` from a child that has renamed itself to `parent`.
 ///
 /// The rename happens in the child and dies with it, so it cannot follow
 /// this binary into the rest of the run and confuse a later provocation.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)] // prctl and fork have no safe wrapper here
 fn spawn_as(parent: &str, program: &str, args: &[&str]) -> io::Result<()> {
     let mut name = [0u8; 16];
@@ -650,17 +665,38 @@ fn spawn_as(parent: &str, program: &str, args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// Execute something harmless from a world-writable directory.
-fn exec_from_tmp(root: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let script = root.join("bowery-prove-benign");
-    std::fs::write(&script, b"#!/bin/sh\nexit 0\n")?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    Command::new(&script)
+#[cfg(not(target_os = "linux"))]
+fn spawn_as(_parent: &str, program: &str, args: &[&str]) -> io::Result<()> {
+    Command::new(program)
+        .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(drop)
+}
+
+/// Execute something harmless from a world-writable directory.
+fn exec_from_tmp(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = root.join("bowery-prove-benign");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        Command::new(&script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(drop)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exec_from_tmp shell script provocation requires Unix",
+        ))
+    }
 }
 
 #[cfg(test)]

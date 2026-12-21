@@ -66,6 +66,57 @@ pub fn rank_by_similarity<T>(
     scored
 }
 
+/// Extract the operating-system half of a `bowery_proto::platform_key`
+/// (`"arch/os"`, e.g. `"x86_64/linux"` → `Some("linux")`).
+#[must_use]
+pub fn os_family(platform: &str) -> Option<&str> {
+    let (_, os) = platform.split_once('/')?;
+    (!os.is_empty()).then_some(os)
+}
+
+/// True when two `"arch/os"` strings belong to the same operating system
+/// (even across CPU architectures, e.g. `"x86_64/linux"` and `"aarch64/linux"`).
+#[must_use]
+pub fn same_os_family(asker_platform: &str, peer_platform: &str) -> bool {
+    match (os_family(asker_platform), os_family(peer_platform)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Rank peers by cosine similarity to `local`, preferring peers that run the
+/// **same operating system** as `asker_platform` ahead of cross-OS peers so a
+/// Windows or macOS node in a predominantly Linux mesh does not spend all its
+/// OS-bound Q&A fanout slots asking peers that can only reply `Incomparable`.
+pub fn rank_by_similarity_os_preferred<T>(
+    local: &RoleVector,
+    asker_platform: &str,
+    peers: impl IntoIterator<Item = (T, String, RoleVector)>,
+    top_k: usize,
+    min_similarity: f32,
+) -> Vec<(T, f32)> {
+    let mut same_os = Vec::new();
+    let mut other_os = Vec::new();
+    for (handle, peer_platform, rv) in peers {
+        if same_os_family(asker_platform, &peer_platform) {
+            same_os.push((handle, rv));
+        } else {
+            other_os.push((handle, rv));
+        }
+    }
+    let mut out = rank_by_similarity(local, same_os, top_k, min_similarity);
+    if out.len() < top_k && !other_os.is_empty() {
+        let remaining = top_k - out.len();
+        out.extend(rank_by_similarity(
+            local,
+            other_os,
+            remaining,
+            min_similarity,
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests {

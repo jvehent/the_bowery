@@ -33,6 +33,8 @@ pub mod rule;
 pub mod score;
 pub mod silence;
 pub mod suppress;
+#[cfg(windows)]
+pub mod win_trust;
 
 pub use analyzer::{Analyzer, Verdict};
 pub use attack::{Coverage, TECHNIQUES, Technique};

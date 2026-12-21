@@ -228,6 +228,7 @@ async fn process_kill_engine_actually_kills_a_real_child() {
 
     // Spawn a long-running child; we'll feed its pid to the agent's
     // ProcessExec event so the engine has a real target.
+    #[cfg(unix)]
     let mut child = std::process::Command::new("sleep")
         .arg("60")
         .stdin(std::process::Stdio::null())
@@ -235,6 +236,14 @@ async fn process_kill_engine_actually_kills_a_real_child() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn sleep");
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "60", "127.0.0.1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ping sleeper");
     let target_pid = child.id();
 
     let identity = Arc::new(Identity::generate());

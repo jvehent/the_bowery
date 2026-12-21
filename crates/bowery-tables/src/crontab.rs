@@ -58,7 +58,7 @@ impl BoweryTable for CrontabTable {
         #[cfg(not(unix))]
         {
             let _ = (parse_system_crontab, looks_like_crontab);
-            return Ok(());
+            Ok(())
         }
         #[cfg(unix)]
         {

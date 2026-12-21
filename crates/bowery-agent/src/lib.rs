@@ -24,6 +24,7 @@ pub mod pending_actions;
 pub mod pipeline;
 pub mod probe_watchdog;
 pub mod proc_table;
+#[cfg(target_os = "linux")]
 pub mod response_bpf;
 pub mod seen;
 pub mod silence_store;

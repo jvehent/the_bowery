@@ -64,7 +64,7 @@ impl BoweryTable for SystemdUnitsTable {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = collect;
-            return Ok(());
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {
