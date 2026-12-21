@@ -32,6 +32,22 @@ seeds = []
 # Cluster identifier; peers with mismatched cluster ids ignore each other.
 # cluster_id = "bowery"
 
+# Self-location discovery advertised in mesh gossip (`bowery_location` and
+# `bowery_mesh_peers.location_*`) for the console's `[3] Map` world view.
+# Default `mode = "local"` makes zero third-party internet calls:
+#   config override -> Tailscale local DERP region -> link-local cloud IMDS -> timezone.
+# Set `mode = "auto"` to opt in to cached HTTPS IP geolocation (default ipinfo.io, 24h TTL).
+# Auto-discovered coordinates are rounded to `round_degrees` (0.1 ≈ 11 km).
+# [location]
+# mode = "local"                 # "local" | "auto" | "off"
+# lat = 48.8566                  # explicit override (requires lon; never rounded)
+# lon = 2.3522
+# label = "Paris, FR"
+# geoip_url = "https://ipinfo.io/json"
+# cache_ttl = "24h"
+# refresh_interval = "6h"
+# round_degrees = 0.1
+
 [whisper]
 # UDP socket the QUIC server binds to.
 bind_addr = "0.0.0.0:9902"

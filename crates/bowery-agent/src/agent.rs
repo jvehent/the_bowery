@@ -227,6 +227,7 @@ pub struct Agent {
     role_publisher_task: Option<JoinHandle<()>>,
     log_witness_task: Option<JoinHandle<()>>,
     bloom_publisher_task: Option<JoinHandle<()>>,
+    location_publisher_task: Option<JoinHandle<()>>,
     llm_outcomes_task: JoinHandle<()>,
     whisper_qa_task: Option<JoinHandle<()>>,
     edge_streamer_task: Option<JoinHandle<()>>,
@@ -273,6 +274,7 @@ impl Agent {
     ) -> Result<Self, AgentError> {
         let fingerprint = identity.fingerprint();
         info!(fingerprint = %fingerprint, "starting agent");
+        config.location.validate().map_err(AgentError::Config)?;
 
         if config.edge.enabled && config.bridge.enabled {
             return Err(AgentError::Config(
@@ -788,6 +790,9 @@ impl Agent {
             (None, Vec::new())
         };
 
+        let (self_location_tx, self_location_rx) =
+            watch::channel::<Option<bowery_mesh::PeerLocation>>(None);
+
         let sql_engine = bowery_sql::Sql::new()
             .with_concurrency_cap(config.sql.max_concurrent_queries)
             .override_default_table("processes")
@@ -796,6 +801,9 @@ impl Agent {
             )))
             .with_extra_table(Arc::new(crate::sql_tables::BoweryPeersTable::new(
                 known_neighbors.clone(),
+            )))
+            .with_extra_table(Arc::new(crate::sql_tables::BoweryLocationTable::new(
+                self_location_rx,
             )))
             .with_extra_table(Arc::new(
                 crate::sql_tables::BoweryMeshPeersTable::new(
@@ -1366,6 +1374,13 @@ impl Agent {
             )
         });
 
+        let location_publisher_task = Some(crate::location::spawn_location_publisher_task(
+            config.location.clone(),
+            mesh.clone(),
+            self_location_tx,
+            shutdown_rx.clone(),
+        ));
+
         let bloom_publisher_task = mesh.as_ref().map(|m| {
             bloom_publisher::spawn_bloom_publisher_task(
                 m.clone(),
@@ -1416,6 +1431,7 @@ impl Agent {
             role_publisher_task,
             log_witness_task,
             bloom_publisher_task,
+            location_publisher_task,
             llm_outcomes_task,
             whisper_qa_task,
             edge_streamer_task,
@@ -1570,6 +1586,9 @@ impl Agent {
             let _ = t.await;
         }
         if let Some(t) = self.bloom_publisher_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.location_publisher_task.take() {
             let _ = t.await;
         }
         let _ = self.llm_outcomes_task.await;

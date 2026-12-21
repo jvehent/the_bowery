@@ -41,12 +41,14 @@ registry_autoruns(hive, key_path, name, command)
 scheduled_tasks(path, name, author, run_as, command, arguments)
   -- Windows only (returns 0 rows on Linux/macOS)
 
-# Bowery-internal views (13)
+# Bowery-internal views (14)
 
 bowery_peers(fingerprint_hex)   -- pinned/trusted peers
+bowery_location(lat, lon, label, source)  -- this agent's advertised location
 bowery_mesh_peers(fingerprint_hex, whisper_addr, agent_version, platform,
                   comparable, pinned, has_role_vector, has_bloom_advert,
-                  grant_state)  -- discovered over gossip
+                  grant_state, location_lat, location_lon, location_label,
+                  location_source)  -- discovered over gossip
 bowery_monitor_rules(kind, rule_id, pattern, ops, severity)
                   -- operator-configured file/process watches ([monitor] config)
 bowery_yara_rules(rule_id, bytes, received_unix, source_operator_fp, request_id)

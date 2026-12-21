@@ -132,6 +132,7 @@ fn build_ht_config(
         honeytokens,
         edge: bowery_agent::config::EdgeConfig::default(),
         bridge: bowery_agent::config::BridgeConfig::default(),
+        location: bowery_agent::config::LocationConfig::default(),
         detection: DetectionConfig::default(),
         eventlog: EventLogConfig {
             enabled: enable_eventlog,

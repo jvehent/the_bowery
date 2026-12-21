@@ -87,6 +87,7 @@ fn build_agent_config(dir: &Path, mesh_addr: SocketAddr, operator_pubkey_b64: St
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         edge: bowery_agent::config::EdgeConfig::default(),
         bridge: bowery_agent::config::BridgeConfig::default(),
+        location: bowery_agent::config::LocationConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,
@@ -457,6 +458,7 @@ async fn fanout_streams_rows_from_relay_and_peer() {
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         edge: bowery_agent::config::EdgeConfig::default(),
         bridge: bowery_agent::config::BridgeConfig::default(),
+        location: bowery_agent::config::LocationConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,
@@ -512,6 +514,7 @@ async fn fanout_streams_rows_from_relay_and_peer() {
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         edge: bowery_agent::config::EdgeConfig::default(),
         bridge: bowery_agent::config::BridgeConfig::default(),
+        location: bowery_agent::config::LocationConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

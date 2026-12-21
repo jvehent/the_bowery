@@ -259,33 +259,28 @@ restarting the console.
 
 Title bar shows the buffered count and any poll error.
 
-### 4.3 `[3] Map` — topology
+### 4.3 `[3] Map` — world map & topology
 
-Renders the relay's 1-hop neighborhood as an ASCII tree, backed by
-`bowery_mesh_peers` — the *discovery* view, i.e. every peer the relay
-currently sees gossiping, whether or not it has been pinned:
+Renders a borderless Braille world map (`ratatui` `Canvas` with
+`MapResolution::High`) above the relay's 1-hop peer list, backed by
+`bowery_mesh_peers` and the relay's own `bowery_location` (falling back
+gracefully to the legacy query on older agents that predate location
+gossip).
 
-```
-◆ relay  25781c94907396bd…  10.11.178.126:9902
-├── ◆ 9e511c8a3b3c2f00…  100.83.4.12:9902  v0.0.1
-├── ◆ 4290a9c29f8e36c7…  100.83.4.19:9902  v0.0.1
-└── ◇ a3f201bb35a84e36…  100.83.4.31:9902  v0.0.1  (unpinned)
+- `◆` (cyan) — the connected relay
+- `●` (green) — pinned peer
+- `○` (yellow) — unpinned peer
+- `★` (yellow bold) — currently selected peer in the list below
 
-3 peer(s) discovered, 2 pinned  ·  ◆ pinned  ◇ unpinned
-```
+Mesh edges connect the relay to each located peer. Press `z` to toggle
+between the full world view and auto-zoomed fleet bounds, `↑`/`↓` to
+move the selection, `Enter` to open the peer's full row (including
+coordinates and discovery source), and `r` to refresh.
 
-`◇ (unpinned)` is the one worth watching: a peer can gossip all day
-and still answer nothing, because only pinned peers are dialed. The
-inverse — pinned but no longer gossiping — shows up as a peer missing
+`◇ (unpinned)` in the list is the one worth watching: a peer can gossip
+all day and still answer nothing, because only pinned peers are dialed.
+The inverse — pinned but no longer gossiping — shows up as a peer missing
 from this list that `SELECT * FROM bowery_peers` still returns.
-
-Rows are selectable; `Enter` shows the peer's full fingerprint plus its
-`whisper_addr`, `agent_version`, and whether it has published a role
-vector and bloom advert. A peer with no role vector is never picked for
-a whisper round at all, which is otherwise invisible.
-
-Press `r` to refresh. Phase-10 multi-hop fan-out, when it lands,
-populates deeper levels in the same pane.
 
 ### 4.4 `[4] Audit` — Phase-7 enforcement log snapshot
 
@@ -399,7 +394,8 @@ set in the agent config.
 | Table | Columns |
 |---|---|
 | `bowery_peers` | fingerprint_hex |
-| `bowery_mesh_peers` | fingerprint_hex, whisper_addr, agent_version, pinned, has_role_vector, has_bloom_advert |
+| `bowery_location` | lat, lon, label, source |
+| `bowery_mesh_peers` | fingerprint_hex, whisper_addr, agent_version, platform, comparable, pinned, has_role_vector, has_bloom_advert, grant_state, location_lat, location_lon, location_label, location_source |
 | `bowery_monitor_rules` | kind, rule_id, pattern, ops, severity |
 | `bowery_yara_rules` | rule_id, bytes, received_unix, source_operator_fp, request_id |
 | `bowery_baseline_binaries` | sha256_hex, first_seen_unix, last_seen_unix, seen_count |

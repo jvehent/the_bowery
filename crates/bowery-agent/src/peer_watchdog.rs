@@ -357,6 +357,7 @@ mod tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            location: None,
         }
     }
 

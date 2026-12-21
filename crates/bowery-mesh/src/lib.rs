@@ -20,6 +20,7 @@ use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
 use chitchat::{
     ChitchatConfig, ChitchatHandle, ChitchatId, FailureDetectorConfig, NodeState, spawn_chitchat,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::warn;
@@ -56,6 +57,14 @@ pub const KEY_BLOOM_ADVERT: &str = "bloom_advert";
 /// fingerprint and one cluster, so it is useless to anyone else, and
 /// gossiping it means enrollment needs no extra round trip.
 pub const KEY_MEMBERSHIP_GRANT: &str = "membership_grant";
+/// Self-discovered or operator-configured geographic location, encoded
+/// as bounded JSON ([`PeerLocation`]). Gossip is unauthenticated, so
+/// receivers always validate bounds and sanitize text fields before
+/// exposing or rendering a peer's claimed location.
+pub const KEY_LOCATION: &str = "location";
+pub const MAX_LOCATION_LABEL_LEN: usize = 64;
+pub const MAX_LOCATION_SOURCE_LEN: usize = 24;
+pub const MAX_LOCATION_VALUE_BYTES: usize = 256;
 pub const DEFAULT_CLUSTER_ID: &str = "bowery";
 
 #[derive(Debug, Error)]
@@ -69,8 +78,99 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Geographic location advertised by an agent in the gossip mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerLocation {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+impl PeerLocation {
+    /// Construct a validated, sanitized location. Returns `None` if
+    /// coordinates are non-finite or out of WGS-84 bounds.
+    #[must_use]
+    pub fn new(
+        lat: f64,
+        lon: f64,
+        label: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Option<Self> {
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return None;
+        }
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        Some(Self {
+            lat: normalize_zero(lat),
+            lon: normalize_zero(lon),
+            label: sanitize_field(&label.into(), MAX_LOCATION_LABEL_LEN),
+            source: sanitize_field(&source.into(), MAX_LOCATION_SOURCE_LEN),
+        })
+    }
+
+    /// Return a copy rounded to the nearest multiple of `step_deg`
+    /// (e.g. `0.1` ≈ 11 km) so exact host coordinates are not leaked
+    /// into gossip.
+    #[must_use]
+    pub fn round_to(&self, step_deg: f64) -> Self {
+        if !step_deg.is_finite() || step_deg <= 0.0 {
+            return self.clone();
+        }
+        let round = |v: f64, limit: f64| {
+            let r = (v / step_deg).round() * step_deg;
+            // Re-round to 6 decimal places to scrub IEEE-754 artefacts
+            // like 25.700000000000003.
+            let clean = (r * 1_000_000.0).round() / 1_000_000.0;
+            normalize_zero(clean.clamp(-limit, limit))
+        };
+        Self {
+            lat: round(self.lat, 90.0),
+            lon: round(self.lon, 180.0),
+            label: self.label.clone(),
+            source: self.source.clone(),
+        }
+    }
+
+    /// Serialize to compact validated gossip JSON.
+    #[must_use]
+    pub fn to_gossip(&self) -> Option<String> {
+        let valid = Self::new(self.lat, self.lon, self.label.clone(), self.source.clone())?;
+        let json = serde_json::to_string(&valid).ok()?;
+        (json.len() <= MAX_LOCATION_VALUE_BYTES).then_some(json)
+    }
+
+    /// Parse and strictly validate a raw gossip value.
+    #[must_use]
+    pub fn from_gossip(raw: &str) -> Option<Self> {
+        if raw.len() > MAX_LOCATION_VALUE_BYTES {
+            return None;
+        }
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        Self::new(parsed.lat, parsed.lon, parsed.label, parsed.source)
+    }
+}
+
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn sanitize_field(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// A single live peer as seen by the local mesh.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerInfo {
     pub fingerprint: Fingerprint,
     pub verifying_key: VerifyingKey,
@@ -95,6 +195,10 @@ pub struct PeerInfo {
     /// the peer, because gossip is unauthenticated: verify before
     /// believing it.
     pub log_report: Option<String>,
+    /// Validated geographic location published by the peer, if any.
+    /// Absent from peers too old to advertise location or configured
+    /// with discovery disabled.
+    pub location: Option<PeerLocation>,
 }
 
 #[derive(Debug)]
@@ -288,6 +392,7 @@ fn build_peer_infos(
             let bloom_advert = state.get(KEY_BLOOM_ADVERT).map(str::to_string);
             let membership_grant = state.get(KEY_MEMBERSHIP_GRANT).map(str::to_string);
             let log_report = state.get(KEY_LOG_REPORT).map(str::to_string);
+            let location = state.get(KEY_LOCATION).and_then(PeerLocation::from_gossip);
             Some(PeerInfo {
                 fingerprint: fp,
                 verifying_key: vk,
@@ -298,6 +403,7 @@ fn build_peer_infos(
                 bloom_advert,
                 membership_grant,
                 log_report,
+                location,
             })
         })
         .collect()
@@ -395,8 +501,67 @@ mod tests {
         };
         assert!(saw_grant, "5 KB PQC grant KV propagated over chunked UDP");
 
+        // Verify PeerLocation propagates over gossip.
+        let loc = PeerLocation::new(25.7617, -80.1918, "Miami, US", "tailscale")
+            .unwrap()
+            .round_to(0.1);
+        mesh_b
+            .set_state(KEY_LOCATION, loc.to_gossip().unwrap())
+            .await
+            .expect("set location");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let saw_loc =
+            loop {
+                if watcher.borrow().iter().any(|p| {
+                    p.fingerprint == id_b.fingerprint() && p.location.as_ref() == Some(&loc)
+                }) {
+                    break true;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(remaining, watcher.changed())
+                        .await
+                        .is_err()
+                {
+                    break false;
+                }
+            };
+        assert!(saw_loc, "PeerLocation KV propagated over gossip");
+
         mesh_a.shutdown().await.expect("shutdown a");
         mesh_b.shutdown().await.expect("shutdown b");
+    }
+
+    #[test]
+    fn peer_location_validates_sanitizes_and_rounds() {
+        let loc = PeerLocation::new(25.7617, -80.1918, "  Miami\x1b[31m, US  ", "tail\nscale")
+            .expect("valid coords");
+        assert_eq!(loc.label, "Miami[31m, US");
+        assert_eq!(loc.source, "tailscale");
+
+        let rounded = loc.round_to(0.1);
+        assert!((rounded.lat - 25.8).abs() < 1e-9);
+        assert!((rounded.lon - (-80.2)).abs() < 1e-9);
+
+        let neg_zero = PeerLocation::new(-0.0, -0.0, "", "").expect("zero");
+        assert!(!neg_zero.lat.is_sign_negative());
+        assert!(!neg_zero.lon.is_sign_negative());
+
+        let gossip = rounded.to_gossip().expect("serialize");
+        assert_eq!(PeerLocation::from_gossip(&gossip), Some(rounded));
+
+        assert!(PeerLocation::new(f64::NAN, 0.0, "", "").is_none());
+        assert!(PeerLocation::new(0.0, f64::INFINITY, "", "").is_none());
+        assert!(PeerLocation::new(91.0, 0.0, "", "").is_none());
+        assert!(PeerLocation::new(0.0, -181.0, "", "").is_none());
+        assert!(
+            PeerLocation::from_gossip(&format!(
+                r#"{{"lat":0,"lon":0,"label":"{}"}}"#,
+                "a".repeat(MAX_LOCATION_VALUE_BYTES)
+            ))
+            .is_none()
+        );
+        assert!(PeerLocation::from_gossip(r#"{"lat":95.0,"lon":0.0,"label":"bad"}"#).is_none());
     }
 
     async fn wait_for_peer(mesh: &Mesh, expected: Fingerprint) -> Option<PeerInfo> {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use bowery_baseline::Baseline;
-use bowery_mesh::PeerInfo;
+use bowery_mesh::{PeerInfo, PeerLocation};
 use bowery_tables::{BoweryTable, TableError};
 use bowery_whisper::known_neighbors::KnownNeighbors;
 use rusqlite::{Connection, params};
@@ -208,6 +208,48 @@ impl BoweryTable for BoweryYaraRulesTable {
 }
 
 // ---------------------------------------------------------------------------
+// bowery_location — this agent's own discovered/configured location.
+// ---------------------------------------------------------------------------
+
+/// `bowery_location` table — zero or one row containing this agent's
+/// own self-discovered (or operator-configured) geographic location
+/// advertised to the mesh via `KEY_LOCATION`.
+#[derive(Debug)]
+pub struct BoweryLocationTable {
+    location_rx: watch::Receiver<Option<PeerLocation>>,
+}
+
+impl BoweryLocationTable {
+    pub fn new(location_rx: watch::Receiver<Option<PeerLocation>>) -> Self {
+        Self { location_rx }
+    }
+}
+
+impl BoweryTable for BoweryLocationTable {
+    fn name(&self) -> &'static str {
+        "bowery_location"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_location (
+                lat    REAL,
+                lon    REAL,
+                label  TEXT,
+                source TEXT
+            );",
+        )?;
+        if let Some(loc) = self.location_rx.borrow().as_ref() {
+            conn.execute(
+                "INSERT INTO bowery_location (lat, lon, label, source) VALUES (?1, ?2, ?3, ?4)",
+                params![loc.lat, loc.lon, loc.label, loc.source],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // bowery_mesh_peers — everything the agent has DISCOVERED over the
 // chitchat mesh, whether or not it has been pinned.
 // ---------------------------------------------------------------------------
@@ -272,7 +314,11 @@ impl BoweryTable for BoweryMeshPeersTable {
                 pinned            INTEGER,
                 has_role_vector   INTEGER,
                 has_bloom_advert  INTEGER,
-                grant_state       TEXT
+                grant_state       TEXT,
+                location_lat      REAL,
+                location_lon      REAL,
+                location_label    TEXT,
+                location_source   TEXT
             );",
         )?;
         // Snapshot the pinned set once so we don't re-lock KnownNeighbors
@@ -281,13 +327,15 @@ impl BoweryTable for BoweryMeshPeersTable {
         let mut stmt = conn.prepare(
             "INSERT INTO bowery_mesh_peers
                 (fingerprint_hex, whisper_addr, agent_version, platform, comparable, pinned,
-                 has_role_vector, has_bloom_advert, grant_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 has_role_vector, has_bloom_advert, grant_state,
+                 location_lat, location_lon, location_label, location_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for peer in self.peers_rx.borrow().iter() {
             let is_pinned = i64::from(pinned.contains(&peer.fingerprint));
             let has_role = i64::from(peer.role_vector.is_some());
             let has_bloom = i64::from(peer.bloom_advert.is_some());
+            let loc = peer.location.as_ref();
             stmt.execute(params![
                 peer.fingerprint.to_string(),
                 peer.whisper_addr.to_string(),
@@ -300,6 +348,10 @@ impl BoweryTable for BoweryMeshPeersTable {
                 has_role,
                 has_bloom,
                 grant_state(peer, self.enrollment.as_ref()),
+                loc.map(|l| l.lat),
+                loc.map(|l| l.lon),
+                loc.map(|l| l.label.as_str()),
+                loc.map(|l| l.source.as_str()),
             ])?;
         }
         Ok(())
@@ -1783,6 +1835,7 @@ mod mesh_peers_tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            location: PeerLocation::new(25.8, -80.2, "Miami, US", "tailscale"),
         };
         let (_tx, rx) = watch::channel(vec![peer]);
         let dir = tempfile::tempdir().unwrap();
@@ -1796,16 +1849,71 @@ mod mesh_peers_tests {
             .register(&conn)
             .expect("register must bind every column");
 
-        let (version, platform, comparable): (String, String, i64) = conn
+        #[allow(clippy::type_complexity)]
+        let (version, platform, comparable, lat, lon, label, source): (
+            String,
+            String,
+            i64,
+            Option<f64>,
+            Option<f64>,
+            Option<String>,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT agent_version, platform, comparable FROM bowery_mesh_peers",
+                "SELECT agent_version, platform, comparable, \
+                        location_lat, location_lon, location_label, location_source \
+                 FROM bowery_mesh_peers",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .expect("the row must be readable");
         assert_eq!(version, "0.2.0+abcdef1");
         assert_eq!(platform, bowery_proto::platform_key());
         assert_eq!(comparable, 1, "a peer on our own platform is comparable");
+        assert!((lat.unwrap() - 25.8).abs() < 1e-9);
+        assert!((lon.unwrap() - (-80.2)).abs() < 1e-9);
+        assert_eq!(label.as_deref(), Some("Miami, US"));
+        assert_eq!(source.as_deref(), Some("tailscale"));
+    }
+
+    #[test]
+    fn bowery_location_table_reports_none_and_some() {
+        let (tx, rx) = watch::channel(None);
+        let conn = Connection::open_in_memory().expect("sqlite");
+        BoweryLocationTable::new(rx.clone())
+            .register(&conn)
+            .expect("register empty");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bowery_location", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        tx.send_replace(PeerLocation::new(48.9, 2.4, "Paris, FR", "timezone"));
+        let conn2 = Connection::open_in_memory().expect("sqlite");
+        BoweryLocationTable::new(rx)
+            .register(&conn2)
+            .expect("register populated");
+        let (lat, lon, label, source): (f64, f64, String, String) = conn2
+            .query_row(
+                "SELECT lat, lon, label, source FROM bowery_location",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!((lat - 48.9).abs() < 1e-9);
+        assert!((lon - 2.4).abs() < 1e-9);
+        assert_eq!(label, "Paris, FR");
+        assert_eq!(source, "timezone");
     }
 
     /// A peer on another architecture is reachable, healthy, and unable
@@ -1823,6 +1931,7 @@ mod mesh_peers_tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            location: None,
         };
         let (_tx, rx) = watch::channel(vec![peer.clone()]);
         let dir = tempfile::tempdir().unwrap();

@@ -99,10 +99,16 @@ pub const TABLES: &[Table] = &[
         columns: "fingerprint_hex",
     },
     Table {
+        name: "bowery_location",
+        about: "this agent's own discovered or configured geographic location advertised to the mesh",
+        columns: "lat, lon, label, source",
+    },
+    Table {
         name: "bowery_mesh_peers",
-        about: "live gossip view of the mesh — who is up, and what role they claim",
+        about: "live gossip view of the mesh — who is up, what role they claim, and where they are",
         columns: "fingerprint_hex, whisper_addr, agent_version, platform, comparable, pinned, \
-                  has_role_vector, has_bloom_advert, grant_state",
+                  has_role_vector, has_bloom_advert, grant_state, \
+                  location_lat, location_lon, location_label, location_source",
     },
     Table {
         name: "bowery_net_destinations",

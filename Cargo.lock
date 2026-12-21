@@ -411,6 +411,7 @@ dependencies = [
  "proptest",
  "prost",
  "rand 0.8.8",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -493,6 +494,7 @@ name = "bowery-console"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bowery-analysis",
  "bowery-buildinfo",
  "bowery-cli",
@@ -658,6 +660,7 @@ dependencies = [
  "chitchat",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

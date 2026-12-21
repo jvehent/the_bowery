@@ -1688,6 +1688,7 @@ mod tests {
             bloom_advert: Some(b64),
             membership_grant: None,
             log_report: None,
+            location: None,
         }
     }
 

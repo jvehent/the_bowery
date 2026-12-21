@@ -78,6 +78,7 @@ fn build_config(dir: &Path, mesh_addr: SocketAddr, publish_interval: Duration) -
         honeytokens: bowery_agent::config::HoneytokensConfig::default(),
         edge: bowery_agent::config::EdgeConfig::default(),
         bridge: bowery_agent::config::BridgeConfig::default(),
+        location: bowery_agent::config::LocationConfig::default(),
         detection: bowery_agent::config::DetectionConfig::default(),
         eventlog: bowery_agent::config::EventLogConfig {
             enabled: false,

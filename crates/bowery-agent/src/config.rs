@@ -86,6 +86,8 @@ pub struct Config {
     pub edge: EdgeConfig,
     #[serde(default)]
     pub bridge: BridgeConfig,
+    #[serde(default)]
+    pub location: LocationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1729,6 +1731,138 @@ fn default_bridge_drain_batch_size() -> u32 {
 
 fn default_bridge_per_edge_inbox_capacity() -> usize {
     1024
+}
+
+/// How the agent discovers its own geographic location for advertising
+/// in gossip (`KEY_LOCATION`) and exposing in `bowery_location`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocationMode {
+    /// Zero third-party internet calls (default): explicit config
+    /// override -> Tailscale local DERP region -> link-local cloud
+    /// IMDS -> system timezone.
+    #[default]
+    Local,
+    /// Opt-in external HTTPS IP geolocation (cached on disk): explicit
+    /// config override -> link-local cloud IMDS -> HTTPS IP-geo ->
+    /// Tailscale DERP region -> system timezone.
+    Auto,
+    /// Disable discovery and do not advertise a location.
+    Off,
+}
+
+/// Self-location discovery and gossip advertisement (`[location]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocationConfig {
+    /// Discovery posture (`"local"`, `"auto"`, or `"off"`).
+    #[serde(default)]
+    pub mode: LocationMode,
+    /// Explicit latitude override (requires `lon`). Never rounded.
+    #[serde(default)]
+    pub lat: Option<f64>,
+    /// Explicit longitude override (requires `lat`). Never rounded.
+    #[serde(default)]
+    pub lon: Option<f64>,
+    /// Optional human-readable label override (e.g. `"Miami, US"`).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// HTTPS endpoint used only when `mode = "auto"`.
+    #[serde(default = "default_location_geoip_url")]
+    pub geoip_url: String,
+    /// Disk cache path for IP-geo responses (`mode = "auto"`).
+    #[serde(default = "default_location_cache_path")]
+    pub cache_path: PathBuf,
+    /// Cache TTL for IP-geo responses.
+    #[serde(with = "humantime_serde", default = "default_location_cache_ttl")]
+    pub cache_ttl: Duration,
+    /// How often to re-check dynamic location sources.
+    #[serde(
+        with = "humantime_serde",
+        default = "default_location_refresh_interval"
+    )]
+    pub refresh_interval: Duration,
+    /// Rounding step in degrees applied to auto-discovered coordinates
+    /// (`0.1` ≈ 11 km city-level granularity). Set to `0.0` to disable.
+    #[serde(default = "default_location_round_degrees")]
+    pub round_degrees: f64,
+}
+
+impl Default for LocationConfig {
+    fn default() -> Self {
+        Self {
+            mode: LocationMode::default(),
+            lat: None,
+            lon: None,
+            label: None,
+            geoip_url: default_location_geoip_url(),
+            cache_path: default_location_cache_path(),
+            cache_ttl: default_location_cache_ttl(),
+            refresh_interval: default_location_refresh_interval(),
+            round_degrees: default_location_round_degrees(),
+        }
+    }
+}
+
+impl LocationConfig {
+    /// Validate coordinate overrides, rounding step, and IP-geo URL.
+    ///
+    /// # Errors
+    /// Returns a human-readable message describing the first invalid field.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match (self.lat, self.lon) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("[location] requires both lat and lon when overriding coords".into());
+            }
+            (Some(lat), Some(lon)) => {
+                if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+                    return Err(format!("[location] lat must be in [-90, 90], got {lat}"));
+                }
+                if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+                    return Err(format!("[location] lon must be in [-180, 180], got {lon}"));
+                }
+            }
+            (None, None) => {}
+        }
+        if !self.round_degrees.is_finite() || !(0.0..=10.0).contains(&self.round_degrees) {
+            return Err(format!(
+                "[location] round_degrees must be in [0, 10], got {}",
+                self.round_degrees
+            ));
+        }
+        if self.mode == LocationMode::Auto && self.lat.is_none() {
+            let url = self.geoip_url.trim();
+            let allowed = url.starts_with("https://")
+                || url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://localhost");
+            if !allowed {
+                return Err(format!(
+                    "[location] geoip_url must use https:// (got {url:?})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_location_geoip_url() -> String {
+    "https://ipinfo.io/json".to_string()
+}
+
+fn default_location_cache_path() -> PathBuf {
+    default_state_file("location_cache.json")
+}
+
+fn default_location_cache_ttl() -> Duration {
+    Duration::from_hours(24)
+}
+
+fn default_location_refresh_interval() -> Duration {
+    Duration::from_hours(6)
+}
+
+fn default_location_round_degrees() -> f64 {
+    0.1
 }
 
 // Tiny inline `humantime_serde` shim — accepts strings like "30s" or "7d".

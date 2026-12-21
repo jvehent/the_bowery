@@ -130,7 +130,7 @@ pub(crate) enum EngineEvent {
     DoctorLocalDone(bowery_cli::doctor::Report),
     DoctorRemoteDone(Result<Duration, String>),
     MapDone {
-        result: Result<CollectSink, String>,
+        result: Result<crate::panes::map::MapSnapshot, String>,
     },
     ChatReply(Result<String, String>),
 }
@@ -243,6 +243,7 @@ impl App {
     /// Handle keys that operate above the input editor (pane
     /// switching, refresh, palette, help scroll, draft-run).
     /// Returns `true` if the key was consumed.
+    #[allow(clippy::too_many_lines)]
     fn handle_global_hotkey(&mut self, key: KeyEvent) -> bool {
         let pane_mode = matches!(self.input_mode, InputMode::Pane);
         let input_empty = self.input.buffer.is_empty();
@@ -275,6 +276,12 @@ impl App {
                     && matches!(self.current_pane, PaneId::Query | PaneId::Chat) =>
             {
                 self.toggle_fanout();
+                return true;
+            }
+            (KeyCode::Char('z'), KeyModifiers::NONE)
+                if pane_mode && input_empty && self.current_pane == PaneId::Map =>
+            {
+                self.map_pane.toggle_zoom();
                 return true;
             }
             (KeyCode::Char('x'), KeyModifiers::NONE)
@@ -1383,7 +1390,17 @@ impl App {
             PaneId::Silences => self.silences_pane.render(f, area),
             PaneId::Peers => self.peers_pane.render(f, area),
             PaneId::Doctor => self.doctor_pane.render(f, area),
-            PaneId::Map => self.map_pane.render(f, area),
+            PaneId::Map => {
+                let peer_names: std::collections::HashMap<String, String> = self
+                    .peers_pane
+                    .entries
+                    .iter()
+                    .map(|p| (p.fp.to_ascii_lowercase(), p.name.clone()))
+                    .collect();
+                let relay_name = self.relay_display_name();
+                self.map_pane
+                    .render(f, area, &peer_names, relay_name.as_deref());
+            }
             PaneId::Chat => self.chat_pane.render(f, area, self.fanout),
             PaneId::Help => self.help_pane.render(f, area),
         }

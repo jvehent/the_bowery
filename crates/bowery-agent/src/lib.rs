@@ -17,6 +17,7 @@ pub mod edge;
 mod eventlog_writer;
 pub mod honeytokens;
 pub mod inbox;
+pub mod location;
 pub mod monitor;
 pub mod operator;
 pub mod peer_watchdog;

@@ -21,6 +21,21 @@ listen_addr = "0.0.0.0:9901"
 seeds = []
 # cluster_id = "bowery"
 
+# Self-location discovery advertised in mesh gossip (`bowery_location` and
+# `bowery_mesh_peers.location_*`) for the console's `[3] Map` world view.
+# Default `mode = "local"` makes zero third-party internet calls:
+#   config override -> Tailscale local DERP region -> link-local cloud IMDS -> timezone.
+# Set `mode = "auto"` to opt in to cached HTTPS IP geolocation (default ipinfo.io, 24h TTL).
+# [location]
+# mode = "local"                 # "local" | "auto" | "off"
+# lat = 25.7617                  # explicit override (requires lon; never rounded)
+# lon = -80.1918
+# label = "Miami, US"
+# geoip_url = "https://ipinfo.io/json"
+# cache_ttl = "24h"
+# refresh_interval = "6h"
+# round_degrees = 0.1
+
 [whisper]
 # QUIC peer & operator RPC endpoint.
 bind_addr = "0.0.0.0:9902"
