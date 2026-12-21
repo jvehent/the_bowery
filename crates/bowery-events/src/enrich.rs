@@ -279,8 +279,8 @@ pub fn pid_ppid(pid: u32) -> Option<u32> {
     {
         if pid == std::process::id() {
             // SAFETY: `getppid` is always safe and side-effect free.
-            let ppid = unsafe { libc::getppid() };
-            return u32::try_from(ppid).ok();
+            let parent_pid = unsafe { libc::getppid() };
+            return u32::try_from(parent_pid).ok();
         }
         None
     }

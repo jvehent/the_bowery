@@ -167,8 +167,7 @@ pub fn file_identity_from_handle(file: &File) -> Option<(u64, u64)> {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::MetadataExt as _;
-        #[allow(clippy::cast_sign_loss)]
-        file.metadata().ok().map(|m| (m.dev() as u64, m.ino()))
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(windows)]
     {
@@ -190,8 +189,7 @@ pub fn file_identity_for_path(path: &Path) -> Option<(u64, u64)> {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::MetadataExt as _;
-        #[allow(clippy::cast_sign_loss)]
-        fs::metadata(path).ok().map(|m| (m.dev() as u64, m.ino()))
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(windows)]
     {

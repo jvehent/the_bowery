@@ -8,7 +8,7 @@
 //! `bowery_monitor_rules` SQL table (lists both so the operator can query
 //! the effective config with `bowery exec sql`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bowery_analysis::RuleSeverity;
 use bowery_events::{Event, FileOp};
@@ -188,7 +188,7 @@ pub fn severity_label(sev: RuleSeverity) -> &'static str {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn file_name_of(path: &Path) -> Option<&std::ffi::OsStr> {
+fn file_name_of(path: &std::path::Path) -> Option<&std::ffi::OsStr> {
     path.file_name()
 }
 
@@ -403,7 +403,7 @@ mod windows_watcher {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::ptr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
