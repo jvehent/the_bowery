@@ -202,12 +202,12 @@ SELECT pid, name, rss_bytes
   ORDER BY rss_bytes DESC
   LIMIT 10;
 
-SELECT pid, port FROM listening_ports WHERE port = 22;
+SELECT protocol, address, port FROM listening_ports WHERE port = 22;
 
 SELECT p.pid, p.name, s.local_port
   FROM processes p
   JOIN process_open_sockets s ON s.pid = p.pid
-  WHERE s.state = 'LISTEN';
+  WHERE LOWER(s.state) = 'listen';
 ```
 
 ### 4.2 `[2] Alerts` — live tail
@@ -370,23 +370,26 @@ return to the previous pane.
 
 ## 5. Schema reference
 
-### 5.1 Host-state tables (13)
+### 5.1 Host-state tables (16)
 
 | Table | Columns |
 |---|---|
 | `processes` | pid, ppid, uid, gid, name, cmdline, exe_path, start_time_unix, state, threads, rss_bytes, vsize_bytes |
-| `process_open_sockets` | pid, socket, family, protocol, local_addr, local_port, remote_addr, remote_port, state |
-| `listening_ports` | pid, socket, family, protocol, address, port |
-| `users` | uid, gid, username, description, directory, shell |
-| `logged_in_users` | user, tty, host, login_time_unix, type, pid |
-| `last` | user, tty, host, login_time_unix, logout_time_unix, duration_secs, type |
+| `process_open_sockets` | pid, fd, family, protocol, local_address, local_port, remote_address, remote_port, state, inode |
+| `listening_ports` | protocol, family, address, port, uid, inode |
+| `users` | username, uid, gid, gecos, directory, shell |
+| `logged_in_users` | user, tty, host, pid, login_time |
+| `last` | user, tty, host, pid, type, time_unix |
 | `kernel_modules` | name, size, used_by_count, used_by, status, address |
 | `mounts` | mount_id, parent_id, device, fs_type, mount_point, mount_options |
-| `interfaces` | name, mac, mtu, flags, ipv4_addr, ipv4_mask, ipv6_addr, ipv6_prefix, link_speed_mbps |
-| `systemd_units` | id, description, load_state, active_state, sub_state, fragment_path, unit_file_state |
-| `crontab` | source_file, user, minute, hour, day_of_month, month, day_of_week, command |
+| `interfaces` | name, mac, mtu, operstate, flags |
+| `systemd_units` | name, type, description, exec_start, path |
+| `crontab` | minute, hour, day_of_month, month, day_of_week, user, command, path |
 | `os_version` | id, name, version, version_id, codename, build_id, pretty_name |
 | `system_info` | hostname, uuid, cpu_brand, cpu_count, cpu_logical_cores, hardware_model, hardware_vendor, board_model, physical_memory_bytes, kernel_version |
+| `windows_services` | name, display_name, state, start_type, service_type, pid, binary_path, account |
+| `registry_autoruns` | hive, key_path, name, command |
+| `scheduled_tasks` | path, name, author, run_as, command, arguments |
 
 `processes.cmdline` is empty unless `[sql] expose_cmdline = true` is
 set in the agent config.
@@ -485,10 +488,11 @@ multi-*hop* relay chains for deeper fan-out are still future).
 ### Listening port audit
 
 ```sql
-SELECT lp.port, p.pid, p.name, p.exe_path
-  FROM listening_ports lp
-  JOIN processes p ON p.pid = lp.pid
-  ORDER BY lp.port;
+SELECT DISTINCT s.local_port, s.protocol, p.pid, p.name, p.exe_path
+  FROM process_open_sockets s
+  JOIN processes p ON p.pid = s.pid
+  WHERE LOWER(s.state) = 'listen'
+  ORDER BY s.local_port;
 ```
 
 ### Hash all SUID binaries on `$PATH`

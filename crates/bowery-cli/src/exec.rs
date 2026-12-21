@@ -320,7 +320,7 @@ pub async fn sql(
                         kind
                     ));
                     eprintln!("agent refused query: {msg} ({kind})");
-                    bail!("sql query failed: {kind}");
+                    bail!("sql query failed ({kind}): {msg}");
                 }
                 Some(OperatorResultBody::RevokeReport(_)) => {
                     bail!("agent replied with a RevokeReport to a SQL request");
@@ -529,7 +529,7 @@ pub async fn sql_via_dropbox(
                         kind
                     ));
                     eprintln!("reverse sql refused: {msg} ({kind})");
-                    bail!("sql query failed: {kind}");
+                    bail!("sql query failed ({kind}): {msg}");
                 }
                 other => {
                     bail!("unexpected OperatorResult variant on reverse SQL stream: {other:?}");

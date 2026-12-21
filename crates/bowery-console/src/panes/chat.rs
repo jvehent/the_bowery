@@ -373,10 +373,18 @@ mod tests {
             "registry_autoruns",
             "scheduled_tasks",
             "LOWER(name) LIKE",
+            "listening_ports(protocol, family, address, port, uid, inode)",
+            "process_open_sockets(pid, fd, family, protocol, local_address",
         ] {
             assert!(
                 SYSTEM_PROMPT.contains(needle),
                 "SYSTEM_PROMPT missing {needle}"
+            );
+        }
+        for stale in ["lp.pid", "remote_addr,", "login_time_unix", "source_file"] {
+            assert!(
+                !SYSTEM_PROMPT.contains(stale),
+                "SYSTEM_PROMPT still contains stale column/join {stale}"
             );
         }
         let ctx = ChatContext {
