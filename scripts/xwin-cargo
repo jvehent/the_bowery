@@ -110,6 +110,116 @@ set(CMAKE_C_ARCHIVE_FINISH "")
 set(CMAKE_CXX_ARCHIVE_FINISH "")
 EOF
 
+# CPU SIMD profile for `llama.cpp` cross-builds (`avx2` by default; set
+# `BOWERY_XWIN_SIMD=generic` for portable SSE2). Note: do NOT set
+# `GGML_AVX_VNNI=ON` under MSVC/clang-cl because ggml-cpu defines
+# `__AVXVNNI__` without passing `-mavxvnni`.
+if [[ "${BOWERY_XWIN_SIMD:-avx2}" == "avx2" ]]; then
+    export GGML_SSE42="${GGML_SSE42:-ON}"
+    export GGML_AVX="${GGML_AVX:-ON}"
+    export GGML_AVX2="${GGML_AVX2:-ON}"
+    export GGML_FMA="${GGML_FMA:-ON}"
+    export GGML_F16C="${GGML_F16C:-ON}"
+    export GGML_BMI2="${GGML_BMI2:-ON}"
+fi
+
+# Auto-detect the Windows Vulkan SDK for `--features llm-vulkan` cross-builds.
+WIN_VULKAN_SDK=""
+if [[ -n "${VULKAN_SDK:-}" && -d "${VULKAN_SDK}" ]]; then
+    WIN_VULKAN_SDK="$VULKAN_SDK"
+else
+    WIN_VULKAN_SDK=$(ls -d /mnt/c/VulkanSDK/* 2>/dev/null | sort -V | tail -n 1 || true)
+fi
+
+if [[ -n "$WIN_VULKAN_SDK" && -d "${WIN_VULKAN_SDK}/Include" && -f "${WIN_VULKAN_SDK}/Lib/vulkan-1.lib" ]]; then
+    ln -sfn "$WIN_VULKAN_SDK" "${XWIN_LINK_DIR}/vulkan"
+    export VULKAN_SDK="${XWIN_LINK_DIR}/vulkan"
+
+    GLSLC_BIN=""
+    if command -v glslc >/dev/null 2>&1; then
+        GLSLC_BIN="$(command -v glslc)"
+    elif [[ -f "${XWIN_LINK_DIR}/vulkan/Bin/glslc.exe" ]]; then
+        GLSLC_BIN="${XWIN_LINK_DIR}/glslc-xwin.sh"
+        cat > "$GLSLC_BIN" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+win_args=()
+mf_path=""
+prev_mf=0
+for a in "\$@"; do
+    if [[ "\$prev_mf" -eq 1 ]]; then
+        mf_path="\$a"
+        prev_mf=0
+        win_args+=("\$(wslpath -w "\$a")")
+        continue
+    fi
+    case "\$a" in
+        -MF)
+            prev_mf=1
+            win_args+=("\$a")
+            ;;
+        -I/*)
+            win_args+=("-I\$(wslpath -w "\${a#-I}")")
+            ;;
+        /*)
+            win_args+=("\$(wslpath -w "\$a")")
+            ;;
+        *)
+            win_args+=("\$a")
+            ;;
+    esac
+done
+"${XWIN_LINK_DIR}/vulkan/Bin/glslc.exe" "\${win_args[@]}" </dev/null
+if [[ -n "\$mf_path" && -f "\$mf_path" ]]; then
+    python3 - "\$mf_path" <<'PY'
+import re, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    text = f.read()
+text = text.replace("\\\\", "/")
+text = re.sub(r"([A-Za-z]):/", lambda m: f"/mnt/{m.group(1).lower()}/", text)
+with open(p, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+fi
+EOF
+        chmod +x "$GLSLC_BIN"
+    fi
+
+    if [[ -n "$GLSLC_BIN" ]]; then
+        SPIRV_HEADERS_CMAKE_DIR=""
+        for candidate in \
+            "${XWIN_LINK_DIR}/vulkan/share/cmake/SPIRV-Headers" \
+            "${XWIN_LINK_DIR}/vulkan/Lib/cmake/SPIRV-Headers" \
+            "${XWIN_LINK_DIR}/vulkan/lib/cmake/SPIRV-Headers" \
+            "${XWIN_LINK_DIR}/vulkan/cmake/SPIRV-Headers"; do
+            if [[ -f "${candidate}/SPIRV-HeadersConfig.cmake" ]]; then
+                SPIRV_HEADERS_CMAKE_DIR="$candidate"
+                break
+            fi
+        done
+        if [[ -z "$SPIRV_HEADERS_CMAKE_DIR" ]]; then
+            SPIRV_HEADERS_CMAKE_DIR="${XWIN_LINK_DIR}/spirv-headers-cmake"
+            mkdir -p "$SPIRV_HEADERS_CMAKE_DIR"
+            cat > "${SPIRV_HEADERS_CMAKE_DIR}/SPIRV-HeadersConfig.cmake" <<EOF
+if(NOT TARGET SPIRV-Headers::SPIRV-Headers)
+    add_library(SPIRV-Headers::SPIRV-Headers INTERFACE IMPORTED)
+    set_target_properties(SPIRV-Headers::SPIRV-Headers PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${XWIN_LINK_DIR}/vulkan/Include"
+    )
+endif()
+set(SPIRV-Headers_FOUND TRUE)
+EOF
+        fi
+        cat >> "$CMAKE_TC" <<EOF
+set(Vulkan_INCLUDE_DIR "${XWIN_LINK_DIR}/vulkan/Include" CACHE PATH "" FORCE)
+set(Vulkan_LIBRARY "${XWIN_LINK_DIR}/vulkan/Lib/vulkan-1.lib" CACHE FILEPATH "" FORCE)
+set(Vulkan_GLSLC_EXECUTABLE "${GLSLC_BIN}" CACHE FILEPATH "" FORCE)
+set(SPIRV-Headers_DIR "${SPIRV_HEADERS_CMAKE_DIR}" CACHE PATH "" FORCE)
+EOF
+    fi
+fi
+
 CMAKE_WRAP="${XWIN_LINK_DIR}/cmake-xwin.sh"
 cat > "$CMAKE_WRAP" <<'EOF'
 #!/usr/bin/env bash
@@ -157,7 +267,7 @@ export CMAKE_GENERATOR="Unix Makefiles"
 export CMAKE_TOOLCHAIN_FILE="$CMAKE_TC"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$RUST_LLD"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$RUNNER_WRAP"
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-L native=${XWIN_LINK_DIR}/msvc/lib/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/ucrt/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/um/x64"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-L native=${XWIN_LINK_DIR}/msvc/lib/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/ucrt/x64 -L native=${XWIN_LINK_DIR}/sdk/Lib/${SDK_VER}/um/x64${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:+ $CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS}"
 
 cmd="$1"
 shift

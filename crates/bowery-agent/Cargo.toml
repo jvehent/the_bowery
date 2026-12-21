@@ -23,6 +23,9 @@ default = []
 # build dep (cmake + clang). Without this feature the agent only has
 # the mock LLM backend.
 llm-llama-cpp = ["bowery-llm/llama-cpp"]
+llm-vulkan = ["llm-llama-cpp", "bowery-llm/llama-cpp-vulkan"]
+llm-cuda = ["llm-llama-cpp", "bowery-llm/llama-cpp-cuda"]
+llm-metal = ["llm-llama-cpp", "bowery-llm/llama-cpp-metal"]
 # Enable real YARA scanning (libyara, built from source via cc). Without
 # it the agent still accepts, stores, and propagates operator-pushed
 # rules across the mesh — it just reports `engine not compiled in`

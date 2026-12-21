@@ -34,9 +34,12 @@ pub struct LlamaCppChatConfig {
     /// default to 8K which fits the schema-grounded chat prompt
     /// comfortably and keeps RAM usage bounded.
     pub n_ctx: u32,
-    /// CPU threads. 0 → llama.cpp's default.
+    /// CPU threads. `0` auto-scales to host cores (decode capped at `4..=8`,
+    /// prompt batch capped at `16`).
     pub n_threads: i32,
-    /// GPU layers to offload (0 = pure CPU).
+    /// GPU layers to offload (`0` = pure CPU). Defaults to `999` when a GPU
+    /// backend feature (`llama-cpp-vulkan`, `llama-cpp-cuda`, or
+    /// `llama-cpp-metal`) is compiled in, and `0` on CPU-only builds.
     pub n_gpu_layers: u32,
     /// Maximum response length per turn.
     pub max_tokens: usize,
@@ -48,17 +51,29 @@ pub struct LlamaCppChatConfig {
 impl Default for LlamaCppChatConfig {
     fn default() -> Self {
         // Operator-side default — workstation home dir, not the agent's
-        // /var/lib path.
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        // `/var/lib` path. Check `USERPROFILE` on Windows when `HOME` is unset.
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         Self {
-            model_path: PathBuf::from(home).join(".bowery/models/gemma-4-e2b-it-q4_k_m.gguf"),
+            model_path: home.join(".bowery/models/gemma-4-e2b-it-q4_k_m.gguf"),
             n_ctx: 8192,
             n_threads: 0,
-            n_gpu_layers: 0,
+            n_gpu_layers: crate::default_n_gpu_layers(),
             max_tokens: 512,
             temperature: 0.4,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RuntimeInfo {
+    gpu_offload_active: bool,
+    n_gpu_layers: u32,
+    n_threads: i32,
+    n_threads_batch: i32,
 }
 
 /// Holds a worker thread that owns the model. Same architecture as
@@ -70,6 +85,7 @@ pub struct LlamaCppChat {
     request_tx: mpsc::Sender<Request>,
     backend_tag: String,
     max_tokens: usize,
+    runtime_info: RuntimeInfo,
 }
 
 impl std::fmt::Debug for LlamaCppChat {
@@ -92,10 +108,15 @@ impl LlamaCppChat {
     /// Initialise the backend, load the model, and spawn the worker.
     /// Returns once the worker is ready to accept requests.
     pub async fn new(config: LlamaCppChatConfig) -> Result<Self, LlmError> {
-        info!(model = %config.model_path.display(), "loading Gemma 4 GGUF for chat");
+        info!(
+            model = %config.model_path.display(),
+            backend = crate::gpu_backend_name().unwrap_or("cpu"),
+            n_gpu_layers = config.n_gpu_layers,
+            "loading Gemma 4 GGUF for chat"
+        );
 
         let (request_tx, mut request_rx) = mpsc::channel::<Request>(REQUEST_CHANNEL_DEPTH);
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), LlmError>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<RuntimeInfo, LlmError>>();
 
         let max_tokens = config.max_tokens;
         let cfg = config.clone();
@@ -103,8 +124,8 @@ impl LlamaCppChat {
             .name("bowery-chat-worker".to_string())
             .spawn(move || {
                 let worker = match Worker::new(&cfg) {
-                    Ok(w) => {
-                        let _ = ready_tx.send(Ok(()));
+                    Ok((w, info)) => {
+                        let _ = ready_tx.send(Ok(info));
                         w
                     }
                     Err(e) => {
@@ -123,7 +144,7 @@ impl LlamaCppChat {
             })
             .map_err(|e| LlmError::ModelNotLoaded(format!("spawn chat worker: {e}")))?;
 
-        ready_rx
+        let runtime_info = ready_rx
             .await
             .map_err(|_| LlmError::ModelNotLoaded("chat worker exited before ready".into()))??;
 
@@ -131,7 +152,28 @@ impl LlamaCppChat {
             request_tx,
             backend_tag: BACKEND_TAG.to_string(),
             max_tokens,
+            runtime_info,
         })
+    }
+
+    /// Whether `llama.cpp` reported GPU offload active with `n_gpu_layers > 0`.
+    #[must_use]
+    pub const fn gpu_offload_active(&self) -> bool {
+        self.runtime_info.gpu_offload_active
+    }
+
+    /// Human-readable summary of the active backend, offload, and thread counts.
+    #[must_use]
+    pub fn runtime_summary(&self) -> String {
+        let info = self.runtime_info;
+        format!(
+            "backend={}, gpu_layers={}, gpu_offload={}, threads={}/{}",
+            crate::gpu_backend_name().unwrap_or("cpu"),
+            info.n_gpu_layers,
+            if info.gpu_offload_active { "yes" } else { "no" },
+            info.n_threads,
+            info.n_threads_batch,
+        )
     }
 }
 
@@ -177,7 +219,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(config: &LlamaCppChatConfig) -> Result<Self, LlmError> {
+    fn new(config: &LlamaCppChatConfig) -> Result<(Self, RuntimeInfo), LlmError> {
         let mut backend =
             LlamaBackend::init().map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
         // llama.cpp and ggml log to stderr by default, and they are
@@ -189,18 +231,30 @@ impl Worker {
         // surface as `LlmError`s, which the console shows in its own
         // chrome.
         backend.void_logs();
+        let gpu_offload_active = config.n_gpu_layers > 0 && backend.supports_gpu_offload();
+        let (n_threads, n_threads_batch) = crate::resolve_threads(config.n_threads);
         let model_params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
         let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
             .map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
         let n_ctx = NonZeroU32::new(config.n_ctx).unwrap_or(NonZeroU32::new(2048).unwrap());
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
-            .with_n_threads(config.n_threads);
-        Ok(Self {
-            backend,
-            model,
-            ctx_params,
-        })
+            .with_n_threads(n_threads)
+            .with_n_threads_batch(n_threads_batch);
+        let info = RuntimeInfo {
+            gpu_offload_active,
+            n_gpu_layers: config.n_gpu_layers,
+            n_threads,
+            n_threads_batch,
+        };
+        Ok((
+            Self {
+                backend,
+                model,
+                ctx_params,
+            },
+            info,
+        ))
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]

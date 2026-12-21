@@ -21,6 +21,9 @@ default = []
 # ~30 MB once llama.cpp is linked) and doesn't require a C++
 # toolchain at build time.
 llm-llama-cpp = ["bowery-llm/llama-cpp"]
+llm-vulkan = ["llm-llama-cpp", "bowery-llm/llama-cpp-vulkan"]
+llm-cuda = ["llm-llama-cpp", "bowery-llm/llama-cpp-cuda"]
+llm-metal = ["llm-llama-cpp", "bowery-llm/llama-cpp-metal"]
 
 [dependencies]
 bowery-analysis = { workspace = true }

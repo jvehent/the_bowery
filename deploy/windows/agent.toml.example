@@ -54,8 +54,8 @@ request_deadline     = "10s"
 # [llm.llama_cpp]
 # model_path   = 'C:\ProgramData\Bowery\models\qwen3-0.6b-instruct-q4_k_m.gguf'
 # n_ctx        = 4096
-# n_threads    = 0
-# n_gpu_layers = 0
+# n_threads    = 0     # 0 auto-scales to host cores (decode 4..=8, batch up to 16)
+# n_gpu_layers = 999   # defaults to 999 on llm-vulkan/llm-cuda builds (0 on CPU-only; set 0 to force CPU)
 # max_tokens   = 256
 # temperature  = 0.2
 

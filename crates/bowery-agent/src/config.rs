@@ -710,8 +710,10 @@ pub struct LlamaCppConfigToml {
     /// CPU threads. 0 → llama.cpp default.
     #[serde(default)]
     pub n_threads: i32,
-    /// GPU layers to offload (0 = pure CPU).
-    #[serde(default)]
+    /// GPU layers to offload (`0` = pure CPU). Defaults to `999` (all layers)
+    /// when compiled with `llm-vulkan`, `llm-cuda`, or `llm-metal`, and `0`
+    /// on CPU-only builds. Set `n_gpu_layers = 0` explicitly to force CPU.
+    #[serde(default = "default_llama_n_gpu_layers")]
     pub n_gpu_layers: u32,
     /// Maximum tokens generated per request.
     #[serde(default = "default_llama_max_tokens")]
@@ -723,6 +725,9 @@ pub struct LlamaCppConfigToml {
 
 fn default_llama_n_ctx() -> u32 {
     4096
+}
+const fn default_llama_n_gpu_layers() -> u32 {
+    bowery_llm::default_n_gpu_layers()
 }
 fn default_llama_max_tokens() -> usize {
     256

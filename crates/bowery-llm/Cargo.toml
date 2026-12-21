@@ -16,6 +16,9 @@ default = []
 # Adds a C++ build dep (llama.cpp via cmake). Without this feature
 # the crate ships only the mock backend + JSON parser.
 llama-cpp = ["dep:llama-cpp-2"]
+llama-cpp-vulkan = ["llama-cpp", "llama-cpp-2/vulkan"]
+llama-cpp-cuda = ["llama-cpp", "llama-cpp-2/cuda"]
+llama-cpp-metal = ["llama-cpp", "llama-cpp-2/metal"]
 
 [dependencies]
 bowery-analysis = { workspace = true }

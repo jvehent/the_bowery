@@ -14,9 +14,10 @@
 //! - RAM: ~600 MB resident
 //! - CPU: ~50–200 tok/s on a modern `x86_64` core
 //!
-//! Phase 4b ships only the CPU path. CUDA/Vulkan offload is a knob on
-//! [`LlamaCppConfig::n_gpu_layers`] but the corresponding llama-cpp-2
-//! features aren't wired here — that's a follow-up.
+//! GPU offload (Vulkan, CUDA, or Metal) is enabled by compiling with the
+//! corresponding `llama-cpp-{vulkan,cuda,metal}` feature and setting
+//! [`LlamaCppConfig::n_gpu_layers`] (default: `999` on GPU builds, `0` on
+//! CPU-only builds).
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -45,11 +46,12 @@ pub struct LlamaCppConfig {
     /// Context window in tokens. 4096 covers our prompt (~500 tokens) +
     /// generous headroom for context expansion in later phases.
     pub n_ctx: u32,
-    /// CPU threads for the matmul kernels. 0 → llama.cpp's default
-    /// (typically `min(physical_cores, 4)`).
+    /// CPU threads for the matmul kernels. `0` auto-scales to host cores
+    /// (decode capped at `4..=8`, prompt batch capped at `16`).
     pub n_threads: i32,
-    /// GPU layers to offload (0 = pure CPU). Phase 4b ignores this on
-    /// CPU-only builds; reserved for the GPU follow-up.
+    /// GPU layers to offload (`0` = pure CPU). Defaults to `999` when a GPU
+    /// backend feature (`llama-cpp-vulkan`, `llama-cpp-cuda`, or
+    /// `llama-cpp-metal`) is compiled in, and `0` on CPU-only builds.
     pub n_gpu_layers: u32,
     /// Maximum response length in tokens. Bowery's prompt asks for a
     /// short JSON object; 256 is plenty.
@@ -70,14 +72,22 @@ impl Default for LlamaCppConfig {
             model_path: default_model,
             n_ctx: 4096,
             n_threads: 0,
-            n_gpu_layers: 0,
+            n_gpu_layers: crate::default_n_gpu_layers(),
             max_tokens: 256,
             temperature: 0.2,
         }
     }
 }
 
-/// llama.cpp-backed analyzer. Holds a worker thread that owns the model.
+#[derive(Debug, Clone, Copy)]
+struct RuntimeInfo {
+    gpu_offload_active: bool,
+    n_gpu_layers: u32,
+    n_threads: i32,
+    n_threads_batch: i32,
+}
+
+/// `llama.cpp`-backed analyzer. Holds a worker thread that owns the model.
 pub struct LlamaCppAnalyzer {
     request_tx: mpsc::Sender<Request>,
     backend_tag: String,
@@ -85,6 +95,7 @@ pub struct LlamaCppAnalyzer {
     /// reason — see [`PromptStyle::for_model`].
     prompt_style: PromptStyle,
     max_tokens: usize,
+    runtime_info: RuntimeInfo,
 }
 
 /// Hard cap on requests in flight between the analyzer and its dedicated
@@ -116,11 +127,13 @@ impl LlamaCppAnalyzer {
     pub async fn new(config: LlamaCppConfig) -> Result<Self, LlmError> {
         info!(
             model = %config.model_path.display(),
+            backend = crate::gpu_backend_name().unwrap_or("cpu"),
+            n_gpu_layers = config.n_gpu_layers,
             "loading GGUF model (this is slow)"
         );
 
         let (request_tx, mut request_rx) = mpsc::channel::<Request>(REQUEST_CHANNEL_DEPTH);
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), LlmError>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<RuntimeInfo, LlmError>>();
 
         let max_tokens = config.max_tokens;
         let cfg = config.clone();
@@ -128,8 +141,8 @@ impl LlamaCppAnalyzer {
             .name("bowery-llm-worker".to_string())
             .spawn(move || {
                 let worker = match Worker::new(&cfg) {
-                    Ok(w) => {
-                        let _ = ready_tx.send(Ok(()));
+                    Ok((w, info)) => {
+                        let _ = ready_tx.send(Ok(info));
                         w
                     }
                     Err(e) => {
@@ -148,7 +161,7 @@ impl LlamaCppAnalyzer {
             })
             .map_err(|e| LlmError::ModelNotLoaded(format!("spawn worker: {e}")))?;
 
-        ready_rx
+        let runtime_info = ready_rx
             .await
             .map_err(|_| LlmError::ModelNotLoaded("worker exited before ready".into()))??;
 
@@ -157,7 +170,28 @@ impl LlamaCppAnalyzer {
             backend_tag: crate::backend::backend_tag_for(&config.model_path),
             prompt_style: PromptStyle::for_model(&config.model_path),
             max_tokens,
+            runtime_info,
         })
+    }
+
+    /// Whether `llama.cpp` reported GPU offload active with `n_gpu_layers > 0`.
+    #[must_use]
+    pub const fn gpu_offload_active(&self) -> bool {
+        self.runtime_info.gpu_offload_active
+    }
+
+    /// Human-readable summary of the active backend, offload, and thread counts.
+    #[must_use]
+    pub fn runtime_summary(&self) -> String {
+        let info = self.runtime_info;
+        format!(
+            "backend={}, gpu_layers={}, gpu_offload={}, threads={}/{}",
+            crate::gpu_backend_name().unwrap_or("cpu"),
+            info.n_gpu_layers,
+            if info.gpu_offload_active { "yes" } else { "no" },
+            info.n_threads,
+            info.n_threads_batch,
+        )
     }
 }
 
@@ -198,20 +232,32 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(config: &LlamaCppConfig) -> Result<Self, LlmError> {
+    fn new(config: &LlamaCppConfig) -> Result<(Self, RuntimeInfo), LlmError> {
         let backend = LlamaBackend::init().map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
+        let gpu_offload_active = config.n_gpu_layers > 0 && backend.supports_gpu_offload();
+        let (n_threads, n_threads_batch) = crate::resolve_threads(config.n_threads);
         let model_params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
         let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
             .map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
         let n_ctx = NonZeroU32::new(config.n_ctx).unwrap_or(NonZeroU32::new(2048).unwrap());
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
-            .with_n_threads(config.n_threads);
-        Ok(Self {
-            backend,
-            model,
-            ctx_params,
-        })
+            .with_n_threads(n_threads)
+            .with_n_threads_batch(n_threads_batch);
+        let info = RuntimeInfo {
+            gpu_offload_active,
+            n_gpu_layers: config.n_gpu_layers,
+            n_threads,
+            n_threads_batch,
+        };
+        Ok((
+            Self {
+                backend,
+                model,
+                ctx_params,
+            },
+            info,
+        ))
     }
 
     // llama.cpp uses i32 for batch indices and token positions; usize→i32

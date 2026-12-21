@@ -249,11 +249,14 @@ async fn build_llm(config: &Config) -> Result<Option<Arc<dyn bowery_llm::LlmAnal
         model = %llama_cfg.model_path.display(),
         n_ctx = llama_cfg.n_ctx,
         n_threads = llama_cfg.n_threads,
+        gpu_backend = bowery_llm::gpu_backend_name().unwrap_or("cpu"),
+        n_gpu_layers = llama_cfg.n_gpu_layers,
         "loading GGUF model via llama-cpp"
     );
     let analyzer = LlamaCppAnalyzer::new(llama_cfg)
         .await
         .context("loading Qwen3 model")?;
+    info!(runtime = %analyzer.runtime_summary(), "GGUF model loaded");
     Ok(Some(Arc::new(analyzer) as Arc<dyn bowery_llm::LlmAnalyzer>))
 }
 

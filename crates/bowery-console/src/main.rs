@@ -79,6 +79,16 @@ struct Args {
     /// RAM usage bounded.
     #[arg(long, default_value_t = 8192)]
     chat_n_ctx: u32,
+
+    /// GPU layers to offload for the chat model (`0` = pure CPU).
+    /// Defaults to `999` (all layers) when compiled with `llm-vulkan`,
+    /// `llm-cuda`, or `llm-metal`, and `0` on CPU-only builds.
+    #[arg(long, alias = "n-gpu-layers", default_value_t = bowery_llm::default_n_gpu_layers())]
+    chat_gpu_layers: u32,
+
+    /// CPU threads for the chat model (`0` = auto-scale to host cores).
+    #[arg(long, default_value_t = 0)]
+    chat_threads: i32,
 }
 
 fn main() -> Result<()> {
@@ -94,6 +104,8 @@ fn main() -> Result<()> {
         .map(|p| expand_tilde(&p))
         .or_else(default_chat_model_path);
     let chat_n_ctx = args.chat_n_ctx;
+    let chat_gpu_layers = args.chat_gpu_layers;
+    let chat_threads = args.chat_threads;
     let timeout = args.timeout;
     let agent_fp = args.agent_fp;
     let agent_pubkey_b64 = args.agent_pubkey_b64;
@@ -106,7 +118,12 @@ fn main() -> Result<()> {
 
     // Build the chat backend before we enter the alt screen so any
     // model-load failure prints cleanly.
-    let chat_backend = runtime.block_on(build_chat_backend(chat_model, chat_n_ctx));
+    let chat_backend = runtime.block_on(build_chat_backend(
+        chat_model,
+        chat_n_ctx,
+        chat_gpu_layers,
+        chat_threads,
+    ));
 
     let app_args = AppArgs {
         operator_key,
@@ -179,11 +196,16 @@ fn default_chat_model_path() -> Option<PathBuf> {
 async fn build_chat_backend(
     model_path: Option<PathBuf>,
     n_ctx: u32,
+    n_gpu_layers: u32,
+    n_threads: i32,
 ) -> std::sync::Arc<dyn bowery_llm::Chat> {
     use bowery_llm::{LlamaCppChat, LlamaCppChatConfig, MockChat};
     use std::io::Write as _;
 
-    eprintln!("Chat backend: llm-llama-cpp feature is ON (Gemma 4 ready).");
+    let backend_name = bowery_llm::gpu_backend_name().unwrap_or("cpu");
+    eprintln!(
+        "Chat backend: llm-llama-cpp feature is ON (backend={backend_name}, gpu_layers={n_gpu_layers})."
+    );
     let Some(mut path) = model_path else {
         eprintln!("no chat model configured (try --chat-model). Falling back to mock chat.");
         return std::sync::Arc::new(MockChat);
@@ -210,6 +232,8 @@ async fn build_chat_backend(
     let cfg = LlamaCppChatConfig {
         model_path: path,
         n_ctx,
+        n_threads,
+        n_gpu_layers,
         ..LlamaCppChatConfig::default()
     };
     // llama.cpp loads + runs C++ here. If the binary was compiled
@@ -219,15 +243,18 @@ async fn build_chat_backend(
     // flush, giving the operator the cause if the next line never
     // prints. `scripts/build-console` sets the flag that avoids it.
     eprintln!(
-        "loading Gemma 4 (llama.cpp)… if this aborts with \
-         `Illegal instruction (core dumped)`, the binary was built \
+        "loading Gemma 4 (llama.cpp, backend={backend_name}, gpu_layers={n_gpu_layers})… \
+         if this aborts with `Illegal instruction (core dumped)`, the binary was built \
          for a different CPU — rebuild with `./scripts/build-console`."
     );
     std::io::stderr().flush().ok();
 
     match LlamaCppChat::new(cfg).await {
         Ok(chat) => {
-            eprintln!("Gemma 4 loaded — Chat pane is live.");
+            eprintln!(
+                "Gemma 4 loaded ({}) — Chat pane is live.",
+                chat.runtime_summary()
+            );
             std::sync::Arc::new(chat)
         }
         Err(e) => {
@@ -292,6 +319,8 @@ fn prompt_and_fetch_gemma(missing_path: &Path) -> anyhow::Result<Option<PathBuf>
 async fn build_chat_backend(
     _model_path: Option<PathBuf>,
     _n_ctx: u32,
+    _n_gpu_layers: u32,
+    _n_threads: i32,
 ) -> std::sync::Arc<dyn bowery_llm::Chat> {
     eprintln!();
     eprintln!("─── Chat backend: MOCK ─────────────────────────────────────────────────");

@@ -43,3 +43,99 @@ pub use llama_cpp::{LlamaCppAnalyzer, LlamaCppConfig};
 pub use parse::parse_verdict;
 pub use prompt::PromptStyle;
 pub use queue::{InferenceOutcome, InferenceQueue, QueueConfig, ShedReason, Submitter};
+
+/// Compiled GPU offload backend name, if a GPU backend feature is active.
+///
+/// On Apple Silicon macOS, `llama-cpp-2` enables Metal automatically when
+/// the `llama-cpp` feature is turned on.
+#[must_use]
+pub const fn gpu_backend_name() -> Option<&'static str> {
+    #[cfg(feature = "llama-cpp-cuda")]
+    {
+        Some("cuda")
+    }
+    #[cfg(all(not(feature = "llama-cpp-cuda"), feature = "llama-cpp-vulkan"))]
+    {
+        Some("vulkan")
+    }
+    #[cfg(all(
+        not(feature = "llama-cpp-cuda"),
+        not(feature = "llama-cpp-vulkan"),
+        any(
+            feature = "llama-cpp-metal",
+            all(feature = "llama-cpp", target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    {
+        Some("metal")
+    }
+    #[cfg(all(
+        not(feature = "llama-cpp-cuda"),
+        not(feature = "llama-cpp-vulkan"),
+        not(feature = "llama-cpp-metal"),
+        not(all(feature = "llama-cpp", target_os = "macos", target_arch = "aarch64"))
+    ))]
+    {
+        None
+    }
+}
+
+/// Default `n_gpu_layers` for the active compile-time backend.
+///
+/// Returns `999` (offload all layers) when a GPU backend is compiled in,
+/// and `0` (CPU only) otherwise. Operators can still pass `0` explicitly
+/// to force CPU execution on a GPU-enabled binary.
+#[must_use]
+pub const fn default_n_gpu_layers() -> u32 {
+    if gpu_backend_name().is_some() { 999 } else { 0 }
+}
+
+/// Resolve `(n_threads, n_threads_batch)` from an operator request (`0` = auto).
+#[cfg(any(feature = "llama-cpp", test))]
+pub(crate) fn resolve_threads(requested: i32) -> (i32, i32) {
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    resolve_threads_for_cpus(requested, avail)
+}
+
+#[cfg(any(feature = "llama-cpp", test))]
+fn resolve_threads_for_cpus(requested: i32, avail: usize) -> (i32, i32) {
+    if requested > 0 {
+        return (requested, requested);
+    }
+    let decode = if avail <= 4 {
+        avail.max(1)
+    } else {
+        (avail / 2).clamp(4, 8)
+    };
+    let batch = avail.clamp(1, 16);
+    (
+        i32::try_from(decode).unwrap_or(4),
+        i32::try_from(batch).unwrap_or(4),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_defaults_are_consistent() {
+        if gpu_backend_name().is_some() {
+            assert_eq!(default_n_gpu_layers(), 999);
+        } else {
+            assert_eq!(default_n_gpu_layers(), 0);
+        }
+    }
+
+    #[test]
+    fn resolve_threads_respects_explicit_and_scales_auto() {
+        assert_eq!(resolve_threads_for_cpus(6, 24), (6, 6));
+        assert_eq!(resolve_threads_for_cpus(0, 1), (1, 1));
+        assert_eq!(resolve_threads_for_cpus(0, 4), (4, 4));
+        assert_eq!(resolve_threads_for_cpus(0, 8), (4, 8));
+        assert_eq!(resolve_threads_for_cpus(0, 16), (8, 16));
+        assert_eq!(resolve_threads_for_cpus(0, 24), (8, 16));
+        let (decode, batch) = resolve_threads(0);
+        assert!(decode >= 1 && batch >= decode);
+    }
+}

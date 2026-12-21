@@ -76,10 +76,20 @@ From a Linux or WSL2 checkout with the Windows SDK / Visual Studio BuildTools mo
 # Default build from WSL2 (includes ETW sensor, Win32 SQL tables, SCM service):
 ./scripts/xwin-cargo build --release -p bowery-agent -p bowery-cli -p bowery-console
 
-# Full-featured Windows build with vendored libyara + embedded llama.cpp:
+# Full-featured Windows build with vendored libyara + embedded llama.cpp (AVX2 SIMD by default):
 ./scripts/xwin-cargo build --release -p bowery-agent --features "yara,llm-llama-cpp"
 ./scripts/xwin-cargo build --release -p bowery-console --features "llm-llama-cpp"
+
+# GPU-accelerated Windows build via Vulkan (after `winget install KhronosGroup.VulkanSDK`):
+./scripts/xwin-cargo build --release -p bowery-agent --features "yara,llm-vulkan"
+./scripts/xwin-cargo build --release -p bowery-console --features "llm-vulkan"
 ```
+
+### GPU Offload & CPU Tuning (`llama.cpp`)
+
+- **GPU backends:** Enable `--features llm-vulkan` (NVIDIA/AMD/Intel on Windows & Linux), `--features llm-cuda` (native NVIDIA CUDA Toolkit builds), or `--features llm-metal` (Apple Silicon macOS, also enabled automatically with `llm-llama-cpp`). On Windows, `llm-vulkan` links directly against `C:\Windows\System32\vulkan-1.dll` installed by the GPU driver — no extra runtime DLLs are needed — and cross-compiles from WSL2 once `winget install KhronosGroup.VulkanSDK` is installed.
+- **CPU SIMD profile in `scripts/xwin-cargo`:** Defaults to `BOWERY_XWIN_SIMD=avx2` (`SSE4.2`, `AVX`, `AVX2`, `FMA`, `F16C`, `BMI2`). Set `BOWERY_XWIN_SIMD=generic` for portable SSE2 binaries. Clear `target/x86_64-pc-windows-msvc/*/build/llama-cpp-sys-2-*` when changing SIMD or GPU flags so CMake reconfigures.
+- **Runtime flags (`bowery-console`):** `--chat-gpu-layers` (alias `--n-gpu-layers`, default `999` on GPU builds and `0` on CPU-only builds) and `--chat-threads` (default `0`, auto-scales decode threads to `4..=8` and prompt batch threads up to `16`). In `agent.toml`, `[llm.llama_cpp] n_gpu_layers` uses the same compile-time default and `n_gpu_layers = 0` forces CPU execution.
 
 ### Installing & Managing the `BoweryAgent` Windows Service
 

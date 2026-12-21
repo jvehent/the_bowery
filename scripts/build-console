@@ -20,6 +20,9 @@
 #
 # Extra args are forwarded to cargo, e.g.:
 #   ./scripts/build-console --locked
+#   ./scripts/build-console --features llm-vulkan
+#   ./scripts/build-console --features llm-cuda
+#   ./scripts/build-console --features llm-metal
 
 set -euo pipefail
 
