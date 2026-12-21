@@ -1087,6 +1087,7 @@ impl Cli {
                             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                     )
                     .with_target(false)
+                    .with_ansi(bowery_platform::enable_ansi_support())
                     .with_writer(std::io::stderr)
                     .init();
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1143,6 +1144,7 @@ impl Cli {
                             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                     )
                     .with_target(false)
+                    .with_ansi(bowery_platform::enable_ansi_support())
                     .with_writer(std::io::stderr)
                     .init();
                 let manifest_path = match manifest {
@@ -1220,6 +1222,7 @@ impl Cli {
                             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                     )
                     .with_target(false)
+                    .with_ansi(bowery_platform::enable_ansi_support())
                     .with_writer(std::io::stderr)
                     .init();
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1290,6 +1293,7 @@ impl Cli {
                             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                     )
                     .with_target(false)
+                    .with_ansi(bowery_platform::enable_ansi_support())
                     .with_writer(std::io::stderr)
                     .init();
                 let runtime = tokio::runtime::Builder::new_current_thread()

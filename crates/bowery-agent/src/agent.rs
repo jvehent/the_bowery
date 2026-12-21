@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use bowery_analysis::{Analyzer, RoleFeatures, RoleVector, Verdict};
 use bowery_baseline::{Baseline, UpsertOutcome};
 use bowery_crypto::{Fingerprint, Identity, VerifyingKey};
+use bowery_events::Event;
 use bowery_events::source::EventSource;
-use bowery_events::{Event, enrich};
 use bowery_llm::{
     InferenceOutcome, InferenceQueue, LlmAnalyzer, LlmVerdict, MockLlmAnalyzer, MockMode,
     QueueConfig, ShedReason,
@@ -2312,8 +2312,14 @@ pub(crate) enum HelperCheck {
     /// `sudo` running a fast command is exactly that shape.
     ParentGone,
     /// The parent is not setuid, so it did not grant the privilege.
+    #[cfg_attr(windows, allow(dead_code))]
     NotSetuid { exe: String },
+    /// Windows has no setuid mechanism; a non-SYSTEM parent spawning a
+    /// `NT AUTHORITY\SYSTEM` child indicates token theft/duplication or PPID spoofing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    NoWindowsElevationHelper { exe: String },
     /// Setuid, but no package vouches for it unmodified.
+    #[cfg_attr(windows, allow(dead_code))]
     NotPackaged {
         exe: String,
         provenance: bowery_analysis::provenance::Provenance,
@@ -2337,6 +2343,10 @@ impl HelperCheck {
             Self::NotSetuid { exe } => {
                 format!(" The parent ({exe}) is not setuid, so it did not grant this privilege.")
             }
+            Self::NoWindowsElevationHelper { exe } => format!(
+                " Windows has no setuid mechanism; a non-SYSTEM parent ({exe}) spawning a \
+                 SYSTEM child indicates token duplication/impersonation or PPID spoofing."
+            ),
             Self::NotPackaged { exe, provenance } => format!(
                 " The parent ({exe}) is setuid but its provenance is {provenance:?}, so no \
                  package vouches for it."
@@ -2387,32 +2397,42 @@ pub(crate) async fn parent_privilege_helper(
     let Some(exe) = bowery_events::enrich::pid_exe_path(ppid).or(remembered) else {
         return HelperCheck::ParentGone;
     };
-    let Some((setuid, _)) = bowery_analysis::provenance::setid_bits(&exe) else {
-        return HelperCheck::ParentGone;
-    };
-    if !setuid {
-        return HelperCheck::NotSetuid {
+    #[cfg(windows)]
+    {
+        let _ = packages;
+        HelperCheck::NoWindowsElevationHelper {
             exe: exe.display().to_string(),
-        };
+        }
     }
-    let packages = packages.clone();
-    tokio::task::spawn_blocking(move || {
-        let shown = exe.display().to_string();
-        let Ok(sha) = enrich::sha256_file(&exe) else {
+    #[cfg(not(windows))]
+    {
+        let Some((setuid, _)) = bowery_analysis::provenance::setid_bits(&exe) else {
             return HelperCheck::ParentGone;
         };
-        let provenance = packages.classify(&exe, &sha);
-        if bowery_analysis::provenance::is_privilege_helper(true, provenance) {
-            HelperCheck::Helper
-        } else {
-            HelperCheck::NotPackaged {
-                exe: shown,
-                provenance,
-            }
+        if !setuid {
+            return HelperCheck::NotSetuid {
+                exe: exe.display().to_string(),
+            };
         }
-    })
-    .await
-    .unwrap_or(HelperCheck::ParentGone)
+        let packages = packages.clone();
+        tokio::task::spawn_blocking(move || {
+            let shown = exe.display().to_string();
+            let Ok(sha) = bowery_events::enrich::sha256_file(&exe) else {
+                return HelperCheck::ParentGone;
+            };
+            let provenance = packages.classify(&exe, &sha);
+            if bowery_analysis::provenance::is_privilege_helper(true, provenance) {
+                HelperCheck::Helper
+            } else {
+                HelperCheck::NotPackaged {
+                    exe: shown,
+                    provenance,
+                }
+            }
+        })
+        .await
+        .unwrap_or(HelperCheck::ParentGone)
+    }
 }
 
 /// The finding that best explains the verdict's score.
@@ -3426,6 +3446,9 @@ mod helper_check_tests {
             HelperCheck::ParentGone,
             HelperCheck::NotSetuid {
                 exe: "/usr/bin/bash".into(),
+            },
+            HelperCheck::NoWindowsElevationHelper {
+                exe: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
             },
             HelperCheck::NotPackaged {
                 exe: "/tmp/sudo".into(),

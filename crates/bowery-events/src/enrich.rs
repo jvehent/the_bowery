@@ -862,8 +862,14 @@ mod win_enrich {
             token_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+        fn GetSidIdentifierAuthority(p_sid: *mut c_void) -> *const SidIdentifierAuthority;
         fn GetSidSubAuthorityCount(p_sid: *mut c_void) -> *mut u8;
         fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: u32) -> *mut u32;
+    }
+
+    #[repr(C)]
+    struct SidIdentifierAuthority {
+        value: [u8; 6],
     }
 
     #[link(name = "iphlpapi")]
@@ -1166,12 +1172,25 @@ mod win_enrich {
             return None;
         }
         let rid = unsafe { *rid_ptr };
-        // `S-1-5-18` (LocalSystem), `S-1-5-19` (LocalService), `S-1-5-20` (NetworkService)
-        // have `count == 1` and `rid` in `18..=20`; normalize `LocalSystem` (18) to `0`.
-        if count == 1 && rid == 18 {
+        let auth_ptr = unsafe { GetSidIdentifierAuthority(tu.user.sid) };
+        let is_nt_authority =
+            !auth_ptr.is_null() && unsafe { (*auth_ptr).value } == [0, 0, 0, 0, 0, 5];
+        // Map exclusively `NT AUTHORITY\SYSTEM` (`S-1-5-18`) to `0`.
+        // Other SIDs whose trailing sub-authority happens to be `0` (such as
+        // `Window Manager\DWM-0` `S-1-5-90-0` or `Font Driver Host\UMFD-0`
+        // `S-1-5-96-0`) must never collide with `0` (`root` / `SYSTEM`).
+        if is_nt_authority && count == 1 && rid == 18 {
             Some(0)
-        } else {
+        } else if rid != 0 {
             Some(rid)
+        } else {
+            let first_ptr = unsafe { GetSidSubAuthority(tu.user.sid, 0) };
+            let first = if first_ptr.is_null() {
+                1
+            } else {
+                unsafe { *first_ptr }.max(1)
+            };
+            Some(first)
         }
     }
 

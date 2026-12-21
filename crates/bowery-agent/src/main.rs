@@ -228,6 +228,11 @@ fn init_tracing(json: bool) {
             .with_span_list(false)
             .init();
     } else {
-        fmt().with_env_filter(filter).compact().init();
+        let ansi = bowery_platform::enable_ansi_support();
+        fmt()
+            .with_env_filter(filter)
+            .with_ansi(ansi)
+            .compact()
+            .init();
     }
 }

@@ -389,6 +389,19 @@ fn basename_comm(path_str: &str) -> String {
         .to_string()
 }
 
+fn resolve_exec_args(proc_id: u32, exe_path: Option<&Path>) -> Vec<String> {
+    let live_matches_image = match (exe_path, enrich::pid_exe_path(proc_id)) {
+        (Some(expected), Some(live)) => expected
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&live.to_string_lossy()),
+        _ => false,
+    };
+    if live_matches_image && let Some(argv) = enrich::pid_cmdline(proc_id) {
+        return argv;
+    }
+    exe_path.map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()])
+}
+
 fn decode_kernel_process(
     meta: RecordMeta,
     data: &[u8],
@@ -445,24 +458,15 @@ fn decode_kernel_process(
                     .or_else(|| (!mapped_image.is_empty()).then(|| PathBuf::from(&mapped_image)))
             };
             let parent_comm = enrich::pid_comm(parent_id).unwrap_or_default();
-            let uid = enrich::pid_uid(proc_id).unwrap_or(0);
-            let live_matches_image = match (&exe_path, enrich::pid_exe_path(proc_id)) {
-                (Some(expected), Some(live)) => expected
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&live.to_string_lossy()),
-                _ => false,
-            };
-            let args = if live_matches_image {
-                enrich::pid_cmdline(proc_id).unwrap_or_else(|| {
-                    exe_path
-                        .as_ref()
-                        .map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()])
-                })
-            } else {
-                exe_path
-                    .as_ref()
-                    .map_or_else(Vec::new, |p| vec![p.to_string_lossy().into_owned()])
-            };
+            // Never default an unreadable or already-exited PID to `0` (`SYSTEM` / `root`):
+            // short-lived CLI commands (`bowery.exe`, `wsl.exe`) and token-restricted
+            // sandbox children (`chrome.exe --type=renderer`) yield `pid_uid == None`,
+            // and fabricating `0` turns every one of them into a false-positive
+            // `privesc.uid_transition_no_helper` alert against their non-SYSTEM parent.
+            let uid = enrich::pid_uid(proc_id)
+                .or_else(|| enrich::pid_uid(parent_id))
+                .unwrap_or(u32::MAX);
+            let args = resolve_exec_args(proc_id, exe_path.as_deref());
             DecodedRecord::Emit {
                 probe: PROBE_EXEC,
                 event: Event::ProcessExec(ProcessExec {
@@ -1379,6 +1383,10 @@ mod tests {
         assert_eq!(probe, PROBE_EXEC);
         assert_eq!(exec.pid, 4242);
         assert_eq!(exec.ppid, 900);
+        assert_ne!(
+            exec.uid, 0,
+            "vanished or unreadable child PID must never fabricate uid 0 (SYSTEM/root)"
+        );
         assert_eq!(exec.comm, "powershell.exe");
         assert_eq!(
             exec.exe_path.as_deref(),

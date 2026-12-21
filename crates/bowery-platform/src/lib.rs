@@ -613,6 +613,27 @@ pub fn redirect_tty_stderr_to_file(log_path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Determine whether stdout supports ANSI terminal escape codes, enabling
+/// Win32 `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on classic Windows consoles
+/// (`conhost.exe` / `powershell.exe`) so `tracing_subscriber` renders colors
+/// instead of raw `\x1b[...m` sequences, and returning `false` when `NO_COLOR`
+/// is set or stdout is redirected to a pipe/file.
+#[must_use]
+pub fn enable_ansi_support() -> bool {
+    use std::io::IsTerminal as _;
+    if std::env::var_os("NO_COLOR").is_some() || !io::stdout().is_terminal() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        win32::enable_virtual_terminal_processing()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn redirect_stderr_unix(log_path: &Path) -> Option<PathBuf> {
@@ -654,7 +675,9 @@ pub mod win32 {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
     const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
     const FORBIDDEN_TRUSTEES: &[(&str, &str)] = &[
         ("WD", "Everyone"),
@@ -733,7 +756,10 @@ pub mod win32 {
             h_file: Handle,
             lp_file_information: *mut ByHandleFileInformation,
         ) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
         fn SetStdHandle(n_std_handle: u32, h_handle: Handle) -> i32;
+        fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1047,6 +1073,31 @@ pub mod win32 {
         }
         Some(log_path.to_path_buf())
     }
+
+    /// Enable ANSI VT100 escape processing (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`)
+    /// on both stdout and stderr handles when attached to a Windows console.
+    pub fn enable_virtual_terminal_processing() -> bool {
+        let enable_on = |which: u32| -> bool {
+            // SAFETY: `GetStdHandle` accepts `STD_OUTPUT_HANDLE` / `STD_ERROR_HANDLE`.
+            let h = unsafe { GetStdHandle(which) };
+            if h.is_null() || h == (-1_isize as Handle) {
+                return false;
+            }
+            let mut mode: u32 = 0;
+            // SAFETY: `h` is a non-null std handle and `mode` is stack-allocated.
+            if unsafe { GetConsoleMode(h, &raw mut mode) } == 0 {
+                return false;
+            }
+            if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+                return true;
+            }
+            // SAFETY: Enabling `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on console handle `h`.
+            unsafe { SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+        };
+        let out_ok = enable_on(STD_OUTPUT_HANDLE);
+        let _ = enable_on(STD_ERROR_HANDLE);
+        out_ok
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,6 +1110,7 @@ mod tests {
 
     #[test]
     fn expand_tilde_resolves_home_on_every_os() {
+        let _ = enable_ansi_support();
         let home = user_home_dir().expect("home or USERPROFILE must exist in test environment");
         assert_eq!(expand_tilde(Path::new("~")), home);
         assert_eq!(

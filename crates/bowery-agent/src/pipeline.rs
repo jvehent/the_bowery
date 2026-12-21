@@ -946,10 +946,18 @@ async fn process_file_open(
     .context(file_context.clone())
     .build();
     ctx.detections.record(hit.rule_id);
+    let log_comm = if open.comm.is_empty() {
+        exe.as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+    } else {
+        open.comm.as_str()
+    };
     warn!(
         rule = hit.rule_id,
         path = %path,
-        comm = %open.comm,
+        comm = %log_comm,
         pid = open.pid,
         housekeeping = housekeeping.is_some(),
         "file watch hit"
