@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# build-windows — build Windows (`x86_64-pc-windows-msvc`) binaries with
+# Vulkan GPU acceleration enabled via `scripts/xwin-cargo`.
+#
+# By default builds:
+#   - bowery-agent.exe   (--features "yara,llm-vulkan")
+#   - bowery.exe         (default features)
+#   - bowery-console.exe (--features "llm-vulkan")
+#   - bowery-web.exe     (--features "llm-vulkan")
+#
+# Flags:
+#   --cpu-only    Build with CPU-only `llm-llama-cpp` instead of `llm-vulkan`.
+#   --agent-only  Build only `bowery-agent.exe`.
+#   -- [ARGS...]  Forward extra arguments to every cargo build invocation.
+#
+# Outputs land in: target/x86_64-pc-windows-msvc/release/
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+gpu_mode="vulkan"
+agent_only=0
+extra_args=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cpu-only)
+            gpu_mode="cpu"
+            shift
+            ;;
+        --agent-only)
+            agent_only=1
+            shift
+            ;;
+        --)
+            shift
+            extra_args+=("$@")
+            break
+            ;;
+        -h|--help)
+            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            extra_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ "$gpu_mode" == "vulkan" ]]; then
+    vulkan_sdk="${VULKAN_SDK:-}"
+    if [[ -z "$vulkan_sdk" || ! -d "$vulkan_sdk" ]]; then
+        vulkan_sdk="$(ls -d /mnt/c/VulkanSDK/* 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+    if [[ -z "$vulkan_sdk" || ! -d "${vulkan_sdk}/Include" || ! -f "${vulkan_sdk}/Lib/vulkan-1.lib" ]]; then
+        cat >&2 <<'EOF'
+error: Windows Vulkan SDK not found (checked $VULKAN_SDK and /mnt/c/VulkanSDK/*).
+       Install it on Windows with:
+         winget install KhronosGroup.VulkanSDK
+       Or pass --cpu-only to build without GPU offload.
+EOF
+        exit 1
+    fi
+    echo "==> Using Windows Vulkan SDK: $vulkan_sdk"
+    llm_feat="llm-vulkan"
+else
+    echo "==> Building Windows binaries in CPU-only LLM mode (--cpu-only)"
+    llm_feat="llm-llama-cpp"
+fi
+
+echo "==> Building bowery-agent.exe (--features yara,${llm_feat})"
+./scripts/xwin-cargo build --release -p bowery-agent --features "yara,${llm_feat}" "${extra_args[@]}"
+
+if [[ "$agent_only" -eq 0 ]]; then
+    echo "==> Building bowery.exe"
+    ./scripts/xwin-cargo build --release -p bowery-cli "${extra_args[@]}"
+
+    echo "==> Building bowery-console.exe (--features ${llm_feat})"
+    ./scripts/xwin-cargo build --release -p bowery-console --features "${llm_feat}" "${extra_args[@]}"
+
+    echo "==> Building bowery-web.exe (--features ${llm_feat})"
+    ./scripts/xwin-cargo build --release -p bowery-web --features "${llm_feat}" "${extra_args[@]}"
+fi
+
+echo
+echo "Built Windows binaries in $REPO_ROOT/target/x86_64-pc-windows-msvc/release/:"
+ls -lh "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/bowery-agent.exe"
+if [[ "$agent_only" -eq 0 ]]; then
+    ls -lh \
+        "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/bowery.exe" \
+        "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/bowery-console.exe" \
+        "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/bowery-web.exe"
+fi

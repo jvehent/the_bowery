@@ -154,6 +154,12 @@ pub const ACCESS_HONEYTOKEN_INODE_READ: u8 = 3;
 /// kernel hook returned `-EACCES` (`deny-and-kill`). `path[0..16]` carries
 /// `[dev_ne_bytes, ino_ne_bytes]`.
 pub const ACCESS_HONEYTOKEN_INODE_DENIED: u8 = 4;
+/// `sys_enter_renameat2` / `renameat` / `rename` destination path.
+pub const ACCESS_RENAME: u8 = 5;
+/// `sys_enter_unlinkat` / `unlink` path.
+pub const ACCESS_UNLINK: u8 = 6;
+/// `sys_enter_fchmodat` / `chmod` adding setuid/setgid bits (`mode & 0o6000 != 0`).
+pub const ACCESS_CHMOD_SETID: u8 = 7;
 
 /// `HONEYTOKEN_INODES` value: emit event and allow read (`0`).
 pub const HT_MODE_OBSERVE: u8 = 1;
@@ -361,6 +367,32 @@ static PTRACE_EVENTS: RingBuf = RingBuf::with_byte_size(32 * 1024, 0);
 /// which is the correct behaviour in both cases.
 #[map]
 static BLOCKED_INODES: LruHashMap<[u64; 2], u8> = LruHashMap::with_max_entries(4096, 0);
+
+/// Blocked IPv4 destinations: `[ip0, ip1, ip2, ip3, port_be_hi, port_be_lo, 0, 0]`.
+/// `port == 0` blocks all ports on that address.
+#[map]
+static BLOCKED_ADDRS_V4: LruHashMap<[u8; 8], u8> = LruHashMap::with_max_entries(4096, 0);
+
+/// Blocked IPv6 destinations: `[ip0..16, port_be_hi, port_be_lo, 0, 0]`.
+/// `port == 0` blocks all ports on that address.
+#[map]
+static BLOCKED_ADDRS_V6: LruHashMap<[u8; 20], u8> = LruHashMap::with_max_entries(4096, 0);
+
+/// Host quarantine configuration:
+/// - slot 0: active flag (`0` = off, `1` = active)
+/// - slot 1: exempt agent TGID (never lock out the agent itself)
+/// - slot 2: exempt mesh gossip port (host byte order)
+/// - slot 3: exempt whisper QUIC port (host byte order)
+#[map]
+static QUARANTINE_CONFIG: Array<u32> = Array::with_max_entries(4, 0);
+
+/// IPv4 addresses exempt from host quarantine (allowlist + pinned peers).
+#[map]
+static QUARANTINE_ALLOW_V4: LruHashMap<[u8; 4], u8> = LruHashMap::with_max_entries(1024, 0);
+
+/// IPv6 addresses exempt from host quarantine (allowlist + pinned peers).
+#[map]
+static QUARANTINE_ALLOW_V6: LruHashMap<[u8; 16], u8> = LruHashMap::with_max_entries(1024, 0);
 
 /// Honeytoken decoy files keyed by `[kernel_dev, ino]` -> `HT_MODE_OBSERVE`
 /// (`1`) or `HT_MODE_DENY` (`2`), consulted by `lsm/file_open`.
@@ -905,6 +937,167 @@ fn try_openat(ctx: &TracePointContext) -> Result<(), i64> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// File lifecycle mutation tracepoints (Phase B: rename / unlink / chmod setid).
+// ---------------------------------------------------------------------------
+
+// Standard 64-bit `struct syscall_trace_enter` arg offsets: 16 + 8 * arg_index.
+const RENAMEAT_ARG_NEWNAME: usize = 40; // args[3]
+const RENAME_LEGACY_ARG_NEWNAME: usize = 24; // args[1]
+const UNLINKAT_ARG_PATHNAME: usize = 24; // args[1]
+const UNLINKAT_ARG_FLAGS: usize = 32; // args[2]
+const UNLINK_LEGACY_ARG_PATHNAME: usize = 16; // args[0]
+const FCHMODAT_ARG_FILENAME: usize = 24; // args[1]
+const FCHMODAT_ARG_MODE: usize = 32; // args[2]
+const CHMOD_LEGACY_ARG_FILENAME: usize = 16; // args[0]
+const CHMOD_LEGACY_ARG_MODE: usize = 24; // args[1]
+const S_ISUID_ISGID: u64 = 0o6000;
+
+#[inline(always)]
+fn emit_file_mut_path(filename_ptr: u64, access: u8, flags: u32) -> Result<(), i64> {
+    if filename_ptr == 0 {
+        return Ok(());
+    }
+    let Some(scratch) = PATH_SCRATCH.get_ptr_mut(0) else {
+        return Ok(());
+    };
+    // SAFETY: per-CPU scratch buffer, this CPU is the sole writer.
+    let buf = unsafe { &mut (*scratch).buf };
+    let Ok(read) = (unsafe { bpf_probe_read_user_str_bytes(filename_ptr as *const u8, buf) })
+    else {
+        return Ok(());
+    };
+    let len = read.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let Some(mut entry) = FILE_EVENTS.reserve::<FileEvent>(0) else {
+        count_drop(DROP_FILE);
+        return Err(-1);
+    };
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let comm = bpf_get_current_comm().unwrap_or([0u8; 16]);
+    let event = entry.as_mut_ptr();
+    // SAFETY: reservation guarantees sizeof(FileEvent) writable bytes.
+    unsafe {
+        (*event).pid = (pid_tgid >> 32) as u32;
+        (*event).flags = flags;
+        (*event).access = access;
+        (*event)._pad1 = 0;
+        (*event).comm = comm;
+        (*event).truncated = u8::from(len >= FILE_PATH_LEN - 1);
+        (*event).path = *buf;
+    }
+    entry.submit(0);
+    Ok(())
+}
+
+#[tracepoint]
+pub fn sys_enter_renameat2(ctx: TracePointContext) -> u32 {
+    let ptr: u64 = match unsafe { ctx.read_at(RENAMEAT_ARG_NEWNAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_RENAME, 0).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_renameat(ctx: TracePointContext) -> u32 {
+    let ptr: u64 = match unsafe { ctx.read_at(RENAMEAT_ARG_NEWNAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_RENAME, 0).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_rename(ctx: TracePointContext) -> u32 {
+    let ptr: u64 = match unsafe { ctx.read_at(RENAME_LEGACY_ARG_NEWNAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_RENAME, 0).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_unlinkat(ctx: TracePointContext) -> u32 {
+    let ptr: u64 = match unsafe { ctx.read_at(UNLINKAT_ARG_PATHNAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    let flags: u64 = unsafe { ctx.read_at(UNLINKAT_ARG_FLAGS) }.unwrap_or(0);
+    if emit_file_mut_path(ptr, ACCESS_UNLINK, flags as u32).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_unlink(ctx: TracePointContext) -> u32 {
+    let ptr: u64 = match unsafe { ctx.read_at(UNLINK_LEGACY_ARG_PATHNAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_UNLINK, 0).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_fchmodat(ctx: TracePointContext) -> u32 {
+    let mode: u64 = match unsafe { ctx.read_at(FCHMODAT_ARG_MODE) } {
+        Ok(m) => m,
+        Err(_) => return 1,
+    };
+    if mode & S_ISUID_ISGID == 0 {
+        return 0;
+    }
+    let ptr: u64 = match unsafe { ctx.read_at(FCHMODAT_ARG_FILENAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_CHMOD_SETID, mode as u32).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+#[tracepoint]
+pub fn sys_enter_chmod(ctx: TracePointContext) -> u32 {
+    let mode: u64 = match unsafe { ctx.read_at(CHMOD_LEGACY_ARG_MODE) } {
+        Ok(m) => m,
+        Err(_) => return 1,
+    };
+    if mode & S_ISUID_ISGID == 0 {
+        return 0;
+    }
+    let ptr: u64 = match unsafe { ctx.read_at(CHMOD_LEGACY_ARG_FILENAME) } {
+        Ok(p) => p,
+        Err(_) => return 1,
+    };
+    if emit_file_mut_path(ptr, ACCESS_CHMOD_SETID, mode as u32).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
 /// The kernel's `bprm_check_security` LSM hook fires *during* the
 /// `execve` syscall, before the new program image is committed.
 /// `bpf_get_current_comm()` here returns the **calling task's**
@@ -1078,6 +1271,126 @@ pub fn block_exec(ctx: LsmContext) -> i32 {
     // SAFETY: as above.
     let blocked = unsafe { BLOCKED_COMMS.get(&comm) }.is_some();
     if blocked { -1 } else { 0 }
+}
+
+const AF_INET_U16: u16 = 2;
+const AF_INET6_U16: u16 = 10;
+
+/// Enforce `BLOCKED_ADDRS_{V4,V6}` and `QUARANTINE_CONFIG` on outbound
+/// `connect(2)`. Fails open (`0`) on any error or unsupported address family,
+/// and never blocks loopback, unspecified addresses, or the agent's own TGID.
+#[lsm(hook = "socket_connect")]
+pub fn block_connect(ctx: LsmContext) -> i32 {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    if let Some(&agent_pid) = QUARANTINE_CONFIG.get(1) {
+        if agent_pid != 0 && tgid == agent_pid {
+            return 0;
+        }
+    }
+
+    // `int socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)`
+    // SAFETY: kernel-supplied LSM hook arguments.
+    let addr_ptr: *const u8 = unsafe { ctx.arg(1) };
+    let addrlen: i32 = unsafe { ctx.arg(2) };
+    if addr_ptr.is_null() || addrlen < 2 {
+        return 0;
+    }
+
+    // SAFETY: fault-tolerant read of `sa_family`.
+    let Ok(family) = (unsafe { bpf_probe_read_kernel::<u16>(addr_ptr.cast()) }) else {
+        return 0;
+    };
+
+    let quarantine_active = QUARANTINE_CONFIG.get(0).copied().unwrap_or(0) == 1;
+    let mesh_port = QUARANTINE_CONFIG.get(2).copied().unwrap_or(0);
+    let whisper_port = QUARANTINE_CONFIG.get(3).copied().unwrap_or(0);
+
+    if family == AF_INET_U16 && addrlen >= 16 {
+        // struct sockaddr_in: family(0..2), sin_port(2..4, BE), sin_addr(4..8).
+        let Ok(port_be) = (unsafe { bpf_probe_read_kernel::<[u8; 2]>(addr_ptr.add(2).cast()) })
+        else {
+            return 0;
+        };
+        let Ok(ip) = (unsafe { bpf_probe_read_kernel::<[u8; 4]>(addr_ptr.add(4).cast()) }) else {
+            return 0;
+        };
+        // Never block loopback or unspecified.
+        if ip[0] == 127 || (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) {
+            return 0;
+        }
+        let exact = [ip[0], ip[1], ip[2], ip[3], port_be[0], port_be[1], 0, 0];
+        let wild = [ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0];
+        // SAFETY: aya-ebpf LRU map lookup.
+        if unsafe { BLOCKED_ADDRS_V4.get(&exact) }.is_some()
+            || unsafe { BLOCKED_ADDRS_V4.get(&wild) }.is_some()
+        {
+            return -1;
+        }
+        if quarantine_active {
+            let port_host = u32::from(u16::from_be_bytes(port_be));
+            if (mesh_port != 0 && port_host == mesh_port)
+                || (whisper_port != 0 && port_host == whisper_port)
+                || unsafe { QUARANTINE_ALLOW_V4.get(&ip) }.is_some()
+            {
+                return 0;
+            }
+            return -1;
+        }
+        return 0;
+    }
+
+    if family == AF_INET6_U16 && addrlen >= 28 {
+        // struct sockaddr_in6: family(0..2), sin6_port(2..4, BE), flowinfo(4..8), sin6_addr(8..24).
+        let Ok(port_be) = (unsafe { bpf_probe_read_kernel::<[u8; 2]>(addr_ptr.add(2).cast()) })
+        else {
+            return 0;
+        };
+        let Ok(ip) = (unsafe { bpf_probe_read_kernel::<[u8; 16]>(addr_ptr.add(8).cast()) }) else {
+            return 0;
+        };
+        // Never block :: or ::1.
+        let mut all_zero_prefix = true;
+        let mut i = 0usize;
+        while i < 15 {
+            if ip[i] != 0 {
+                all_zero_prefix = false;
+                break;
+            }
+            i += 1;
+        }
+        if all_zero_prefix && (ip[15] == 0 || ip[15] == 1) {
+            return 0;
+        }
+        let mut exact = [0u8; 20];
+        let mut wild = [0u8; 20];
+        let mut j = 0usize;
+        while j < 16 {
+            exact[j] = ip[j];
+            wild[j] = ip[j];
+            j += 1;
+        }
+        exact[16] = port_be[0];
+        exact[17] = port_be[1];
+        // SAFETY: aya-ebpf LRU map lookup.
+        if unsafe { BLOCKED_ADDRS_V6.get(&exact) }.is_some()
+            || unsafe { BLOCKED_ADDRS_V6.get(&wild) }.is_some()
+        {
+            return -1;
+        }
+        if quarantine_active {
+            let port_host = u32::from(u16::from_be_bytes(port_be));
+            if (mesh_port != 0 && port_host == mesh_port)
+                || (whisper_port != 0 && port_host == whisper_port)
+                || unsafe { QUARANTINE_ALLOW_V6.get(&ip) }.is_some()
+            {
+                return 0;
+            }
+            return -1;
+        }
+        return 0;
+    }
+
+    0
 }
 
 /// Kernel `(dev, ino)` sensor and optional `-EACCES` read-blocker for

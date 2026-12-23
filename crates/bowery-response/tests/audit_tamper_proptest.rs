@@ -59,7 +59,9 @@ fn arb_record(host_fp_hex: String) -> impl Strategy<Value = AuditRecord> {
             let record_episode = match &action {
                 Action::KillProcess { episode_id, .. }
                 | Action::BlockExec { episode_id, .. }
-                | Action::BlockExecByInode { episode_id, .. } => episode_id.clone(),
+                | Action::BlockExecByInode { episode_id, .. }
+                | Action::BlockConnect { episode_id, .. }
+                | Action::QuarantineHost { episode_id, .. } => episode_id.clone(),
             };
             AuditRecord {
                 version: AuditRecord::VERSION,

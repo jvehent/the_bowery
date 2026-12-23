@@ -19,9 +19,9 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Enable the real Qwen3-0.6B inference path (llama.cpp). Adds a C++
-# build dep (cmake + clang). Without this feature the agent only has
-# the mock LLM backend.
+# Enable real local LLM inference (llama.cpp; Qwen3.5-0.8B / Qwen3.5-2B
+# recommended). Adds a C++ build dep (cmake + clang). Without this
+# feature the agent only has the mock LLM backend.
 llm-llama-cpp = ["bowery-llm/llama-cpp"]
 llm-vulkan = ["llm-llama-cpp", "bowery-llm/llama-cpp-vulkan"]
 llm-cuda = ["llm-llama-cpp", "bowery-llm/llama-cpp-cuda"]

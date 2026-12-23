@@ -1021,24 +1021,31 @@ Default config: capacity 32, deadline 10s. Tunable per-deployment.
 
 ### 12.4 Prompt + parse
 
-[`prompt.rs`](crates/bowery-llm/src/prompt.rs) builds a Qwen3-style
-chatml prompt with the AnalysisContext rendered as fields. We ask
-the model for a JSON object with four keys:
+[`prompt.rs`](crates/bowery-llm/src/prompt.rs) builds a multi-template
+prompt (`ChatML` with pre-closed `<think>` for Qwen3/3.5/`QwQ`, native
+`<|turn>` for Gemma 4) with the `AnalysisContext` — including the
+inferred host role summary and bounded 60s `bowery_eventlog` window —
+rendered as sanitised fields. We constrain output with a GBNF grammar
+to a four-key JSON object:
 
 ```json
 {
   "suspicion": 0.0–1.0,
+  "disposition": "benign_admin" | "needs_review" | "likely_malicious",
   "rationale": "one or two sentences",
-  "suggested_actions": ["alert", "kill_process", "snapshot"],
-  "whisper_query": "optional follow-up question to peers"
+  "suggested_actions": ["kill_process", "block_exec_by_inode"]
 }
 ```
 
+(This replaces the previously unused `whisper_query` field.)
+
 [`parse.rs`](crates/bowery-llm/src/parse.rs) is lenient on framing
 (we handle ` ```json … ``` ` fences, leading prose like "Here's my
-assessment:") but strict on structure. Unknown action ids are
-filtered out; suspicion is clamped to [0, 1]. Malformed JSON returns
-`Err(BadResponse)` and the agent emits `LlmShed::Failed`.
+assessment:", and `<think>` / `<|channel>thought` blocks) but strict on
+structure. Unknown action ids are filtered out, `suspicion` is clamped
+to `[0, 1]`, and missing/unrecognised `disposition` falls back cleanly
+from `suspicion`. Malformed JSON returns `Err(BadResponse)` and the
+agent emits `LlmShed::Failed`.
 
 ### 12.5 llama.cpp backend
 

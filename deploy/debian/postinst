@@ -51,7 +51,7 @@ bowery-agent installed. To start the agent:
 
   1. install -m 0600 /etc/bowery/agent.toml.example /etc/bowery/agent.toml
   2. edit /etc/bowery/agent.toml — set [mesh] seeds + [operators] pubkeys
-  3. (optional) bowery model fetch qwen3-0.6b-q4_k_m
+  3. (optional) bowery model fetch qwen3.5-0.8b-q4_k_m   # or qwen3.5-2b-q4_k_m on servers
   4. systemctl enable --now bowery-agent
 
 The LLM model is intentionally not bundled. Without it the agent

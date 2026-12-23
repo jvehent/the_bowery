@@ -576,17 +576,20 @@ async fn handle_operator_command(
         Some(OperatorCommandBody::Sql(query)) => {
             handle_single_target_sql(conn, ctx, operator_fp, &cmd, query).await
         }
-        Some(OperatorCommandBody::YaraPush(_) | OperatorCommandBody::SilencePush(_)) | None => {
-            send_operator_error(
-                conn,
-                &ctx.sealer,
-                &operator_fp,
-                &cmd.request_id,
-                "policy_denied",
-                "bowery-dropbox refuses YARA, silence, or empty commands toward untrusted edge hosts",
-            )
-            .await
-        }
+        Some(
+            OperatorCommandBody::YaraPush(_)
+            | OperatorCommandBody::SilencePush(_)
+            | OperatorCommandBody::ResponseControl(_),
+        )
+        | None => send_operator_error(
+            conn,
+            &ctx.sealer,
+            &operator_fp,
+            &cmd.request_id,
+            "policy_denied",
+            "bowery-dropbox refuses YARA, silence, or empty commands toward untrusted edge hosts",
+        )
+        .await,
     }
 }
 

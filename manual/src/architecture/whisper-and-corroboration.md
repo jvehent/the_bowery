@@ -135,3 +135,12 @@ file.access          14      0            3        11      4             0      
 ```
 
 Look how clearly that table reads: 87 inbound connections came from external workstations (`no_audience`, dropped cleanly without network traffic), 2 came from mesh peers and were `corroborated`, and 11 file-access alerts were explained by neighbors (`4` simultaneously, `7` habitually on staggered timers)!
+
+## 4. Peer Self-Attestation & Off-Box Audit Witnessing
+
+To catch an agent left *running* and still gossiping while tampered with, agents periodically gossip signed `PeerAttestation` statements (`KEY_ATTESTATION`) carrying:
+- On-disk executable SHA-256 and `binary_modified_on_disk` (compared against the startup digest)
+- Loaded BPF object SHA-256 and `probes_attached` / `probes_expected`
+- Event-log sequence height (`event_log_seq`) and response audit-log chain tip (`audit_log_seq`, `audit_tip_sha256`)
+
+Alongside passive gossip, peers issue periodic active nonce-bound `"agent.attest"` QUIC challenges (`[detection] peer_attestation = true`). Regressions or three consecutive active failures on a still-gossiping peer emit `evade.agent_binary_changed`, `evade.agent_bpf_changed`, `evade.audit_log_rollback`, or `evade.attestation_failed`. Inspect the latest witnessed state across the fleet with `bowery_peer_attestations`.

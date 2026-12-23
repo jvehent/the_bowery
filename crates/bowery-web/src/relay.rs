@@ -20,6 +20,9 @@ pub(crate) struct Relay {
     pub timeout: Duration,
     pub archive_path: PathBuf,
     pub version: &'static str,
+    pub chat: crate::chat::ChatRuntime,
+    pub default_fanout: bool,
+    pub host_info: tokio::sync::OnceCell<(Option<String>, Option<String>)>,
 }
 
 /// A query result in the shape the browser wants: named columns and
@@ -106,6 +109,36 @@ impl Relay {
                 .map(|r| r.values.iter().map(value_to_json).collect())
                 .collect(),
         })
+    }
+
+    /// Best-effort cached probe of the connected relay's hostname and OS
+    /// pretty name for grounding the Chat system prompt.
+    pub(crate) async fn relay_info(&self) -> (Option<String>, Option<String>) {
+        self.host_info
+            .get_or_init(|| async {
+                let Ok(t) = self
+                    .query(
+                        "SELECT s.hostname, o.pretty_name \
+                         FROM system_info s CROSS JOIN os_version o LIMIT 1",
+                        false,
+                    )
+                    .await
+                else {
+                    return (None, None);
+                };
+                let Some(row) = t.rows.first() else {
+                    return (None, None);
+                };
+                let text_at = |idx: usize| -> Option<String> {
+                    match row.get(idx) {
+                        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    }
+                };
+                (text_at(0), text_at(1))
+            })
+            .await
+            .clone()
     }
 }
 

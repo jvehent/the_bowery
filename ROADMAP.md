@@ -14,7 +14,7 @@ project like this fools itself.
 
 ## 1. What the agent can see today
 
-**Kernel sensors** (eBPF, seven tracepoints across six probe slots):
+**Kernel sensors** (eBPF, eleven tracepoints + two LSM enforcement hooks across eight probe slots):
 
 | probe | yields |
 | --- | --- |
@@ -22,9 +22,14 @@ project like this fools itself.
 | `sched_process_exit` | pid, comm |
 | `sock/inet_sock_set_state` | TCP connect, both directions, addrs + ports |
 | `syscalls/sys_enter_openat` | path, flags, write-intent and sensitive-read opens |
+| `syscalls/sys_enter_renameat2` / `renameat` / `rename` | rename destination path |
+| `syscalls/sys_enter_unlinkat` / `unlink` | unlinked path and flags |
+| `syscalls/sys_enter_fchmodat` / `chmod` | setuid/setgid chmod (`mode & 0o6000 != 0`) |
 | `module/module_load` | module name, loader, kernel taint bits |
 | `syscalls/sys_enter_ptrace` | tracer, target, request |
 | `syscalls/sys_enter_process_vm_writev` | shares the ptrace record via a sentinel request |
+| `lsm/bprm_check_security` | comm and BTF-resolved `(dev, ino)` exec blocking |
+| `lsm/socket_connect` | per-destination `(ip, port)` blocking and TTL-bounded host quarantine |
 
 Each attachment verifies the tracepoint's argument layout against the
 running kernel before arming, and the loaded object's SHA-256 is exposed
@@ -59,12 +64,14 @@ from it.
 
 ### What it can do about any of it
 
-Three actions: `kill_process`, `block_exec` (by `comm`), and
-`block_exec_by_inode` — the last keyed on the filesystem inode, so
-renaming or copying the binary does not escape it and a 16-byte `comm`
-cannot be spoofed past it.
+Five actions: `kill_process`, `block_exec` (by `comm`),
+`block_exec_by_inode` (keyed on filesystem inode so renaming or copying
+does not escape it), `block_connect` (by remote IP and optional port),
+and `quarantine_host` (TTL-bounded outbound isolation that always
+exempts loopback, the agent's own TGID, mesh/whisper ports, pinned
+peers, and operator `network_allowlist`).
 
-All of it is gated off. `[response] mode` defaults to `Off` and the
+All of it is gated off. `[response] mode` defaults to `off` and the
 policy defaults to deny-all; the whole fleet runs `engine = "noop"`.
 
 ---
@@ -80,14 +87,14 @@ now.
 | --- | --- | --- |
 | Initial access | nothing | nothing — no visibility into the vector |
 | Execution | partial | partial + provenance and lineage damp the noise |
-| **Persistence** | **nothing** | rules for units, cron, `authorized_keys`, `ld.so.preload`, PAM, udev, shell rc, **untrusted kernel modules** |
-| **Privilege escalation** | almost nothing | `sudoers`, set-id binaries no package owns, uid transitions to root outside the sanctioned path |
-| **Defense evasion** | **nothing** | auth/wtmp tampering; **ptrace injection**; inode-keyed blocking now unspoofable |
+| **Persistence** | **nothing** | rules for units, cron, `authorized_keys`, `ld.so.preload`, PAM, udev, shell rc, **untrusted kernel modules**, **boot-time unit/cron sweep** |
+| **Privilege escalation** | almost nothing | `sudoers`, set-id binaries no package owns (at exec, via `chmod`, and **boot-time sweep**), uid transitions to root outside the sanctioned path |
+| **Defense evasion** | **nothing** | auth/wtmp/**journald** tampering; **sensitive unlinks**; **ptrace injection**; inode-keyed blocking; **attested liveness & audit-log witnessing** |
 | **Credential access** | **nothing** | writes *and* reads: `shadow`, SSH keys, `~/.aws`, `~/.kube`, `.pgpass`, and eleven more |
 | **Discovery** | **nothing** | recon bursts — five distinct discovery commands from one parent in a minute |
-| **Lateral movement** | partial, genuinely ahead | unchanged — the corroboration work |
+| **Lateral movement** | partial, genuinely ahead | unchanged — the corroboration work (now also **cross-OS Linux ↔ Windows**) |
 | Collection / exfil | partial | **C2 beaconing scored**: a timer to a destination this host has not known long |
-| **Impact (ransomware)** | **nothing** | write sweeps that rename what they encrypt, **plus the ransom note itself** — one filename fanned across unrelated directories, which does not depend on renaming and so catches the in-place families |
+| **Impact (ransomware)** | **nothing** | write sweeps that rename what they encrypt, **`rename` sweeps**, **mass `unlink` wipes**, **sampled Shannon-entropy in-place encryption detection**, **plus the ransom note itself** |
 
 Per-technique detail, generated from the rule tables so it cannot drift
 from the code, is in [`docs/ATTACK-COVERAGE.md`](docs/ATTACK-COVERAGE.md).
@@ -233,7 +240,7 @@ Still open: an agent left *running* but tampered with still gossips, so
 it looks alive to every peer watching for silence. That needs attested
 liveness, not observed liveness — Phase F.
 
-### Phase B — Close the file gap *(BUILT: sensor + persistence/credential rules)*
+### Phase B — Close the file gap *(BUILT & CLOSED)*
 
 Add file operations to the kernel sensor: open-for-write, create,
 rename, unlink, chmod/chown, with path resolution. Then ship
@@ -272,13 +279,11 @@ in the *existing* sweep rule — `dpkg` unpacking 70 `.dpkg-new` files
 across 20 directories inside one 60-second window, which would have read
 as "possible ransomware" during an ordinary `apt upgrade`.
 
-**Still open in this phase:** mass-write rate detection for ransomware.
-Credential reads landed — matched in the kernel by path suffix, since
-scanning for the basename produced a program the verifier rejected. Package-manager writes will produce
-hits — deliberately not suppressed by process name, since `comm` is
-attacker-controlled and a suppression list is an evasion recipe. Fleet
-corroboration is the right answer there and the substrate already
-exists.
+**Closed since (Phase B wrap-up):**
+- Kernel file-lifecycle tracepoints (`sys_enter_renameat2`/`renameat`/`rename`, `sys_enter_unlinkat`/`unlink`, and `sys_enter_fchmodat`/`chmod` filtered in-kernel to `mode & 0o6000 != 0`) emit `Event::FileMut` on `PROBE_FILE_MUT` with tracefs layout verification before attach.
+- Journald binary log monitoring (`evade.journal_log`, `evade.journal_log_volatile`), sensitive unlinks (`evade.sensitive_unlink`), and set-id `chmod` (`privesc.chmod_setid`), all using provenance-anchored exemptions.
+- Mass `rename` encryption (`impact.mass_rename_encrypt`), mass `unlink` wiper detection (`impact.mass_unlink_wipe`), and bounded `O_NOFOLLOW` Shannon-entropy sampling for in-place encryption of non-compressed files (`impact.high_entropy_sweep`).
+- Bounded Linux boot-time persistence & set-id sweep (`persist.startup_suspicious_unit`, `privesc.startup_unowned_setid`, gated by `[detection] startup_sweep = true`) running right after package provenance finishes loading.
 
 *Note the kernel constraint discovered on the Pis: `CONFIG_BPF_LSM` is
 off on Raspberry Pi kernels, so LSM-hook-based file monitoring won't run
@@ -334,7 +339,7 @@ No new sensors required:
 [`docs/ATTACK-COVERAGE.md`]: docs/ATTACK-COVERAGE.md
 [`attack.rs`]: crates/bowery-analysis/src/attack.rs
 
-### Phase D — Make response worth arming *(dry-run + mode gate BUILT)*
+### Phase D — Make response worth arming *(BUILT & CLOSED)*
 
 - **Dry-run mode** *(built)* — the missing middle. Arming an EDR is a
   step operators are right to be slow about, and nothing in an
@@ -391,7 +396,16 @@ No new sensors required:
   block**, a **copy does run** because it is a different inode, and
   unblocking restores execution. The first run failed, which is the
   point of having written it — see the `dev_t` note below.
-- **Network isolation** as an action.
+- **Network isolation** *(built)* — `Action::BlockConnect` (`block_connect`)
+  and `Action::QuarantineHost` (`quarantine_host`, TTL clamped to
+  `1..=3600s`, default `900s`) enforced by a fail-open
+  `lsm/socket_connect` BPF hook. Loopback, unspecified addresses, the
+  agent's own TGID, configured mesh/whisper ports, live pinned peer IPs,
+  and operator `network_allowlist` CIDRs are always exempt.
+  `ResponseEngineKind::Full` (`engine = "full"`) combines
+  `process-kill` + `bpf-lsm` on Linux. Active state is queryable in
+  `bowery_response_state` and controllable remotely via signed
+  `ResponseControl` (`bowery exec response`).
 - **Quorum-gated enforcement** *(built)* — `DESIGN.md` specified from the
   start that a hard action needs standing authorization *or* k-of-n peer
   agreement. The signal had been trustworthy for a while and the
@@ -419,7 +433,7 @@ No new sensors required:
   partitioned host, or a sub-threshold episode — after an operator had
   deliberately armed it.
 
-### Phase E — The things only this architecture can do
+### Phase E — The things only this architecture can do *(BUILT & CLOSED)*
 
 Deliberately after the fundamentals, because a distributed detection
 built on a blind sensor is still blind.
@@ -465,16 +479,37 @@ built on a blind sensor is still blind.
   database lowers it. And the alert says plainly that reinstalling the
   agent or restoring an older image produces identical evidence — it
   reports that history was lost, not that someone took it.
-- **Herd immunity**: one agent confirms a bad artifact, the fleet blocks
-  it within seconds, no console round trip. This is Phase D's response
-  engine plus Phase E's quorum, and it is the single most compelling
-  thing the architecture can offer.
+- **Herd immunity** *(built)* — when a whisper Q&A round confirms an
+  anomaly, unseen comparable peers sign an ML-DSA-65 `HerdWitness` bound
+  to the privacy-preserving 8-byte `tier1_fp` and `episode_id`. Once
+  `min_quorum` distinct witnesses are collected and
+  `[response.herd_immunity] enabled = true`, the originator signs and
+  floods a `HerdBlock` across the mesh (`Body::HerdBlock`, bounded
+  `ttl_hops` and dedup seen-set). Every receiver independently verifies
+  originator + distinct pinned witness signatures, freshness, and its
+  own local safety veto (never blocking `PackagedIntact`, protected
+  paths, or locally prevalent binaries) before activating the block and
+  exposing it in `bowery_herd_blocks`.
 
-### Phase F — Self-protection
+### Phase F — Self-protection *(BUILT & CLOSED)*
 
-- Agent liveness and integrity witnessed by peers (a stopped agent is an
-  event on *other* machines).
-- Off-box witnessing of the event log so local deletion is detectable.
+- **Agent liveness and integrity witnessed by peers** *(built)* — in
+  addition to `peer_watchdog` silence detection (`peer.silent`), agents
+  periodically gossip signed `PeerAttestation` statements
+  (`KEY_ATTESTATION`) covering on-disk executable SHA-256 (vs startup
+  digest), loaded BPF object SHA-256, attached/expected probe counts,
+  event-log sequence height, and response audit-log sequence + chain-tip
+  digest. Neighbours also send periodic active nonce-bound
+  `"agent.attest"` QUIC challenges (`[detection] peer_attestation =
+  true`). Findings emit `evade.agent_binary_changed`,
+  `evade.agent_bpf_changed`, `evade.audit_log_rollback`, and
+  `evade.attestation_failed`, and live witness state is queryable in
+  `bowery_peer_attestations`.
+- **Off-box witnessing of both event log and audit log** *(built)* —
+  peers remember `event_log_seq` (`evade.event_log_rollback`) as well as
+  `audit_log_seq` and `audit_tip_sha256` (`evade.audit_log_rollback`),
+  catching truncation, restore, or same-sequence chain forks. Hardware
+  TPM attestation against a kernel-level rootkit remains future work.
 
 ---
 
@@ -597,3 +632,217 @@ If only one thing gets done: **C's package provenance**, because an
 operator who has learned to ignore the alerts is a defence that has
 already failed — and a notifier bolted onto untrustworthy alerts makes
 that worse, not better.
+
+---
+
+## 7. Future: scaling the whisper network without manual per-host config
+
+*Deferred — not yet scheduled for implementation.*
+
+The cryptographic foundation is already the right shape: `chitchat`
+gossip discovery (UDP/9901) is decoupled from trust (ML-DSA-65
+`MembershipGrant` + pinned QUIC mTLS on UDP/9902). Under
+`enrollment = "grant"`, existing peers already pin a new agent
+automatically without any edit to existing configs.
+
+What still makes growing the mesh manual is four operational
+bottlenecks:
+
+1. **Per-host `advertise_addr`** — wildcard binds (`0.0.0.0`) advertise
+   an unroutable address unless `[mesh]` and `[whisper]` `advertise_addr`
+   are hand-edited on every host.
+2. **Static `mesh.seeds` IP lists** — every new agent needs explicit
+   neighbor IPs in `agent.toml`, and `known_neighbors.json` does not
+   cache peer addresses across restarts.
+3. **Two-round-trip grant enrollment** — boot agent, SSH in for its
+   fingerprint, mint `grant.b64` offline with `bowery trust grant`,
+   `scp` it back, edit `agent.toml`, and restart (or fall back to
+   brittle `tofu` bootstrap windows).
+4. **Manual `~/.bowery/peers.toml` updates** — new agents must also be
+   added to the operator manifest before `--fanout` and `bowery notify`
+   verify their response signatures.
+
+Because discovery carries zero authority when `enrollment = "grant"` is
+enforced, all four can be removed in three independent layers without
+weakening the threat model.
+
+### Layer 1 — Zero-config neighbor & address discovery
+
+Goal: every node in a cluster ships the exact same
+`/etc/bowery/agent.toml`.
+
+- **Auto-resolve `advertise_addr`** via `advertise_interface` (e.g.
+  `"tailscale0"`) or `advertise_cidr` (e.g. `"100.64.0.0/10"`),
+  deriving `[whisper] advertise_addr`'s IP from it with the configured
+  bind port. Wait briefly with backoff at startup if the overlay
+  interface does not yet have an address.
+- **Dynamic seed discovery**:
+  - `seeds_dns` (SRV or multi-A records), periodically re-resolved so
+    seed hosts can be replaced without touching agent configs.
+  - Optional Tailscale LocalAPI tag discovery (`tailscale_tag` via
+    `tailscaled.sock`) for tailnet fleets with zero external
+    infrastructure.
+  - Opt-in, interface-scoped LAN multicast beacons for bare-metal / L2
+    subnets where `seeds = []`.
+  - **Self-healing peer-address cache** persisted alongside
+    `known_neighbors.json` for *pinned* peers and merged into
+    `seed_nodes` on restart, so agents rejoin even after original seeds
+    are retired.
+
+*Security boundary:* all Layer 1 mechanisms feed untrusted gossip hints
+only. Under `enrollment = "grant"`, a spoofed DNS record, multicast
+beacon, or rogue seed can at worst cause DoS or eclipse attempts — it
+cannot earn a pin or gain Whisper, Q&A, quorum, or SQL access.
+
+### Layer 2 — Frictionless, cryptographically secure admission
+
+Three complementary paths depending on how hosts are provisioned:
+
+- **Pending-peer approval (`bowery trust pending` / `approve` +
+  `OperatorCommandBody::GrantPush`)** *(preferred P2P default)* — new
+  agents boot with the golden config (`enrollment = "grant"`,
+  `[operators] pubkeys_b64`, no `grant.b64` yet) and appear in
+  `bowery_mesh_peers` as `pinned = 0, grant_state = "missing"`,
+  quarantined from Whisper/QUIC. The operator runs
+  `bowery trust pending` and `bowery trust approve <fp...>`, signing a
+  standard `MembershipGrant` locally and relaying it via `GrantPush`
+  (verified by every hop against `[operators] pubkeys_b64`, matching
+  `RevokePush` and `SilencePush`). Existing peers call
+  `pin_authorized(...)`; the new agent accepts a valid `GrantPush`
+  matching its own `self_fp`, persists `grant.b64`, and gossips
+  `KEY_MEMBERSHIP_GRANT` itself thereafter.
+  - *Anti-spoofing guardrails:* display verified `whisper_addr`,
+    `platform`, and a short fingerprint SAS during approval (source IPs
+    on WireGuard/Tailscale are already tunnel-authenticated); optionally
+    pair with an install-time claim tag / verification nonce on
+    untrusted L2 LANs.
+- **Pre-minted single-file enrollment bundle (`bowery trust bundle` +
+  `install-agent.sh --bundle`)** *(Terraform / Ansible / Packer)* —
+  generate `identity.key`, `grant.b64`, and base config offline in one
+  command with zero wire-protocol changes. Pair with Ansible Vault,
+  Secrets Manager, or `systemd`'s `LoadCredentialEncrypted=` because
+  the private key crosses the provisioning channel once.
+- **Delegated `Enroller` sub-key (`DelegationCert`) + platform
+  attestation** *(optional, for elastic cloud autoscaling)* — an
+  operator-signed, time-bounded, independently revocable delegation
+  scoped strictly to `GrantRole::MeshPeer` and a single `cluster_id`
+  (no SQL, YARA, silence, or revocation authority). A lightweight
+  `bowery-enroller` verifies AWS IMDSv2 PKCS#7, GCP OIDC, Azure MSI, or
+  TPM EK attestation and returns a chained
+  `(DelegationCert, MembershipGrant)` verified offline by all peers,
+  keeping the root `operator.key` air-gapped.
+
+**Explicitly rejected shortcuts:**
+
+- No long-lived shared join password / PSK in `agent.toml` — a single
+  host compromise would let an attacker mint arbitrary Sybil peers and
+  defeat quorum and single-host blast-radius containment.
+- Do not widen the `tofu` `bootstrap_window` as a scaling mechanism.
+
+### Layer 3 — Zero-touch operator manifest (`bowery peers sync`)
+
+Expose `verifying_key_b64` and `membership_grant_b64` in
+`bowery_mesh_peers`. Add `bowery peers sync` (and/or dynamic
+grant-verified resolution during `--fanout`) to pull peer records from
+any relay and **locally re-verify each `MembershipGrant`** against the
+operator's own key and revocation list before updating
+`~/.bowery/peers.toml`. A compromised relay can omit peers, but cannot
+inject a rogue verifying key.
+
+### Phased rollout (when prioritized)
+
+1. **Phase 1 (zero-config networking):** `advertise_interface` /
+   `advertise_cidr`, `seeds_dns`, optional Tailscale/LAN discovery, and
+   persisted pinned-peer address cache.
+2. **Phase 2 (one-command admission):** `OperatorCommandBody::GrantPush`
+   + `bowery trust pending` / `bowery trust approve`, plus
+   `bowery trust bundle` for IaC.
+3. **Phase 3 (zero-touch operator CLI):** `bowery peers sync` backed by
+   local `MembershipGrant` re-verification.
+4. **Phase 4 (optional autoscaling):** `DelegationCert` + attested
+   `bowery-enroller`.
+
+---
+
+## 8. Future: remote host forensics without a central server
+
+*Deferred — not yet scheduled for implementation.*
+
+Retrieving raw artifacts (dropped binaries, logs, configs) or taking a
+bounded live network trace on a host fits The Bowery's existing
+operator-command architecture **without standing up a central server**,
+provided bulk payloads stay strictly on point-to-point or 1-hop QUIC
+streams and never enter gossip or multi-hop flooding.
+
+### Mesh transport model
+
+| Path | Best fit | Trust / security property | Constraints |
+|---|---|---|---|
+| **Direct QUIC** (`OperatorCommand` → chunked `OperatorResult`) | Operator can reach target host directly | Existing mTLS + ML-DSA-65 signed command & response; zero extra hops | Requires direct reachability to the target whisper port |
+| **1-hop relay via nearby agent** | Target sits on an internal subnet reachable from a jump/relay agent | Forwarded with `OperatorAuthorization` + **end-to-end ML-KEM-768 sealing** of payload chunks to the *operator's* public key — a compromised relay sees only opaque ciphertext and framing metadata | Strict hop limit = 1, per-relay byte/concurrency quota, streaming pipe only (no disk buffering on relay) |
+| **Async edge drop-off (`bowery-dropbox`)** | NAT/DMZ edge hosts that only dial outbound | Edge host uploads ML-KEM-768-sealed chunks to the dropbox; operator pulls later | Higher latency; requires storage quota and TTL expiry on the dropbox |
+| **Gossip / multi-hop flood** | **Explicitly excluded** | `chitchat` UDP (`ChunkedUdpTransport`, 65 KB max message) is unauthenticated and prone to flood amplification | Never carry raw files or packet captures |
+
+### Remote file retrieval
+
+- **Opt-in gate:** Disabled by default behind `[forensics]`
+  (`file_fetch_enabled = false`), and disabled on edge hosts unless
+  explicitly turned on.
+- **Safe open semantics:** Reuse `bowery_platform::open_nofollow_read`
+  (`O_NOFOLLOW`) and require `is_file()` (regular files only — reject
+  symlinks, FIFOs, device nodes, and sockets).
+- **Default deny-list:** Block agent secrets and sensitive OS credential
+  stores (`identity.key`, `/etc/shadow`, SSH private keys, etc.) unless
+  explicitly overridden via break-glass config.
+- **Systemd hardening interaction:** `deploy/systemd/bowery-agent.service`
+  sets `ProtectHome=yes`, `PrivateTmp=yes`, and `PrivateDevices=yes`,
+  which naturally limits what the agent can read; retrieving files from
+  `/home` or `/tmp` requires explicit unit overrides and should be
+  documented as a deliberate weakening of sandboxing.
+- **Wire shape & limits:** Stream **64 KiB chunks** with sequence
+  numbers and a trailing SHA-256 manifest, capped by total file size
+  (e.g., 64 MiB default) and concurrency (1–2 fetches per agent).
+- **Auditability:** Record every attempt — allowed *and* denied — in the
+  hash-chained `AuditSink` (operator fingerprint, requested path,
+  resolved inode, bytes sent, and SHA-256).
+
+### Live network trace (`pcapng`)
+
+- **Linux privilege constraint:** `deploy/systemd/bowery-agent.service`
+  grants `CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_KILL CAP_SYS_PTRACE` and
+  `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK` — it
+  intentionally **omits `CAP_NET_RAW` and `AF_PACKET`**. Classic
+  `libpcap` / `AF_PACKET` would require weakening both.
+- **Preferred capture backends:**
+  - **Linux:** eBPF `tc` ingress/egress or socket filter writing bounded
+    packet slices into a ring buffer — reuses `CAP_BPF` +
+    `CAP_NET_ADMIN`, filters in-kernel before userspace copy, and adds no
+    new capabilities or `AF_PACKET`.
+  - **Windows:** Native NDIS-ETW (`Microsoft-Windows-NDIS-PacketCapture`
+    via `bowery-etw-loader`) with no Npcap driver dependency.
+- **Mandatory self-traffic exclusion & bounds:**
+  - Always exclude the agent's own gossip and whisper QUIC ports (**UDP
+    9901 / 9902**, or the configured `mesh.listen_addr` /
+    `whisper.bind_addr` ports) inside the kernel filter to prevent
+    infinite capture feedback loops.
+  - Require an explicit filter (IP, CIDR, port, or PID-scoped) so 1-hop
+    relays only ever carry targeted incident traces, never unfiltered
+    line-rate dumps.
+  - Enforce hard ceilings on duration (e.g., 60–300 s max), snaplen
+    (e.g., 128 B headers default, opt-in full frame), total bytes (e.g.,
+    32 MiB), and concurrent captures (1 per host).
+- **Format:** Emit standard **pcapng** blocks (annotated with host
+  fingerprint, filter, dropped-packet count, and start/stop timestamps)
+  sealed in 64 KiB chunks directly to the operator.
+
+### Phased rollout (when prioritized)
+
+1. **Phase 1 — Remote file retrieval (direct + 1-hop ML-KEM-768
+   relay):** Reuses `OperatorCommand` / `OperatorResult`,
+   `open_nofollow_read`, and `AuditSink`.
+2. **Phase 2 — Bounded, filtered live capture:** eBPF `tc`/socket filter
+   on Linux and NDIS-ETW on Windows, with mandatory mesh/whisper port
+   exclusion and streaming `pcapng` output.
+3. **Phase 3 — Optional `bowery-dropbox` async collection:** For
+   isolated NAT/DMZ edge hosts without direct or 1-hop relay
+   reachability.

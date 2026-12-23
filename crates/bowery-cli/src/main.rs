@@ -497,6 +497,32 @@ enum ExecCommand {
         #[arg(long = "peer-pubkey-b64")]
         peer_pubkeys_b64: Vec<String>,
     },
+    /// Inspect or lift active response blocks (exec/network/quarantine)
+    /// directly on a target agent over signed Whisper.
+    Response {
+        /// Path to the operator's identity key file.
+        #[arg(long)]
+        operator_key: PathBuf,
+        /// Agent's whisper bind address (e.g. `127.0.0.1:9902`).
+        #[arg(long)]
+        agent_addr: SocketAddr,
+        /// Hex-encoded fingerprint of the agent's identity key.
+        #[arg(long)]
+        agent_fp: String,
+        /// Base64-encoded ML-DSA-65 verifying key of the agent.
+        #[arg(long)]
+        agent_pubkey_b64: String,
+        /// Operation: `list`, `lift_quarantine`, `unblock_connect`,
+        /// `unblock_comm`, or `unblock_inode`.
+        #[arg(long, default_value = "list")]
+        op: String,
+        /// Optional target (`ip:port`, `ip`, `comm`, or `dev:ino`).
+        #[arg(long, default_value = "")]
+        target: String,
+        /// Wall-clock deadline.
+        #[arg(long, default_value = "15s", value_parser = parse_duration)]
+        timeout: Duration,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -535,7 +561,8 @@ enum ModelCommand {
     /// when the registry pins one, the sha256 hash.
     Fetch {
         /// Registry name (see `bowery model list`). E.g.
-        /// `qwen3-0.6b-q4_k_m`.
+        /// `qwen3.5-2b-q4_k_m`, `qwen3.5-0.8b-q4_k_m`, or
+        /// `qwen3.5-4b-q4_k_m`.
         name: String,
         /// Output directory. Defaults to `$HOME/.bowery/models/`.
         #[arg(long)]
@@ -1311,6 +1338,33 @@ impl Cli {
                     timeout,
                     fanout,
                     ttl,
+                ))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Exec {
+                sub:
+                    ExecCommand::Response {
+                        operator_key,
+                        agent_addr,
+                        agent_fp,
+                        agent_pubkey_b64,
+                        op,
+                        target,
+                        timeout,
+                    },
+            } => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("building tokio runtime")?;
+                runtime.block_on(exec::response_control(
+                    operator_key,
+                    agent_addr,
+                    agent_fp,
+                    agent_pubkey_b64,
+                    op,
+                    target,
+                    timeout,
                 ))?;
                 Ok(ExitCode::SUCCESS)
             }

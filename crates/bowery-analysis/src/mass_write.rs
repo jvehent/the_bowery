@@ -306,6 +306,108 @@ impl ImpactFinding {
     }
 }
 
+/// Rule ID for mass `rename` sweeps into an uncommon extension.
+pub const MASS_RENAME_RULE_ID: &str = "impact.mass_rename_encrypt";
+/// Rule ID for mass `unlink` wipes across unrelated directories.
+pub const MASS_UNLINK_RULE_ID: &str = "impact.mass_unlink_wipe";
+/// Rule ID for multi-directory write sweeps producing high-entropy files.
+pub const HIGH_ENTROPY_RULE_ID: &str = "impact.high_entropy_sweep";
+
+/// Default thresholds for mass-unlink wiper detection.
+pub const DEFAULT_MIN_UNLINK_FILES: usize = 100;
+pub const DEFAULT_MIN_UNLINK_DIRS: usize = 8;
+/// Entropy threshold (bits/byte, out of 8.0) indicating likely encryption.
+pub const HIGH_ENTROPY_THRESHOLD: f64 = 7.5;
+/// Maximum candidate paths returned for bounded `O_NOFOLLOW` sampling.
+pub const MAX_ENTROPY_CANDIDATES: usize = 8;
+
+/// Compute Shannon entropy (0.0..=8.0 bits/byte) of a byte slice.
+#[must_use]
+pub fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let total = bytes.len() as f64;
+    let mut ent = 0.0f64;
+    for &c in &counts {
+        if c == 0 {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let p = c as f64 / total;
+        ent -= p * p.log2();
+    }
+    ent
+}
+
+/// Extensions that are legitimately high-entropy (compressed/media/archives).
+#[must_use]
+pub fn is_naturally_compressed_ext(path: &str) -> bool {
+    let Some(ext) = final_extension(path.rsplit('/').next().unwrap_or(path)) else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "gz" | "bz2"
+            | "xz"
+            | "zst"
+            | "zip"
+            | "tar"
+            | "7z"
+            | "rar"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "mp3"
+            | "mp4"
+            | "mkv"
+            | "mov"
+            | "webm"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "woff"
+            | "woff2"
+            | "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "pack"
+            | "jar"
+            | "whl"
+            | "iso"
+            | "img"
+            | "gpg"
+            | "enc"
+    )
+}
+
+/// Directories excluded from mass-unlink wiper detection (caches, temp, build).
+const UNLINK_IGNORED_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/var/cache/"];
+const UNLINK_IGNORED_SEGMENTS: &[&str] = &["/target/", "/.git/", "/node_modules/"];
+
+/// Mass-unlink wiper burst finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlinkBurst {
+    pub pid: u32,
+    pub files: usize,
+    pub dirs: usize,
+    pub samples: Vec<String>,
+}
+
 /// A run of writes that looks like encryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MassWriteBurst {
@@ -338,6 +440,7 @@ struct NameWatch {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent per-detector report-once latches
 struct Window {
     started: Instant,
     paths: HashSet<u64>,
@@ -345,8 +448,19 @@ struct Window {
     extensions: HashMap<Box<str>, usize>,
     names: HashMap<Box<str>, NameWatch>,
     samples: Vec<String>,
+    rename_paths: HashSet<u64>,
+    rename_dirs: HashSet<u64>,
+    rename_extensions: HashMap<Box<str>, usize>,
+    rename_samples: Vec<String>,
+    unlink_paths: HashSet<u64>,
+    unlink_dirs: HashSet<u64>,
+    unlink_samples: Vec<String>,
+    entropy_candidates: Vec<String>,
     reported: bool,
     note_reported: bool,
+    rename_reported: bool,
+    unlink_reported: bool,
+    entropy_sampled: bool,
 }
 
 impl Window {
@@ -358,8 +472,19 @@ impl Window {
             extensions: HashMap::new(),
             names: HashMap::new(),
             samples: Vec::new(),
+            rename_paths: HashSet::new(),
+            rename_dirs: HashSet::new(),
+            rename_extensions: HashMap::new(),
+            rename_samples: Vec::new(),
+            unlink_paths: HashSet::new(),
+            unlink_dirs: HashSet::new(),
+            unlink_samples: Vec::new(),
+            entropy_candidates: Vec::new(),
             reported: false,
             note_reported: false,
+            rename_reported: false,
+            unlink_reported: false,
+            entropy_sampled: false,
         }
     }
 }
@@ -549,6 +674,160 @@ impl MassWriteTracker {
             guard.remove(&pid);
         }
     }
+
+    /// Observe a `rename`/`renameat2` destination path for mass-rename encryption.
+    pub fn observe_rename(&self, pid: u32, path: &str, now: Instant) -> Option<MassWriteBurst> {
+        if !path.starts_with('/') {
+            return None;
+        }
+        let (dir, file) = match path.rfind('/') {
+            Some(0) => ("/", &path[1..]),
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => return None,
+        };
+        if PSEUDO_FS.iter().any(|pre| path.starts_with(pre)) {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let w = self.window_for(&mut guard, pid, now);
+        if w.rename_reported {
+            return None;
+        }
+        if !w.rename_paths.insert(hash(path)) {
+            return None;
+        }
+        w.rename_dirs.insert(hash(dir));
+        if let Some(ext) = final_extension(file) {
+            *w.rename_extensions.entry(ext.into()).or_insert(0) += 1;
+        }
+        if w.rename_samples.len() < 5 {
+            w.rename_samples.push(path.to_string());
+        }
+        if w.rename_paths.len() < self.min_files || w.rename_dirs.len() < self.min_dirs {
+            return None;
+        }
+        let (ext, count) = w.rename_extensions.iter().max_by_key(|(_, n)| **n)?;
+        #[allow(clippy::cast_precision_loss)]
+        let share = *count as f32 / w.rename_paths.len() as f32;
+        if share < self.min_share || is_common(ext) {
+            return None;
+        }
+        w.rename_reported = true;
+        Some(MassWriteBurst {
+            pid,
+            files: w.rename_paths.len(),
+            dirs: w.rename_dirs.len(),
+            extension: ext.to_string(),
+            extension_files: *count,
+            samples: w.rename_samples.clone(),
+        })
+    }
+
+    /// Observe an `unlink`/`unlinkat` path for mass-deletion wiper activity.
+    pub fn observe_unlink(&self, pid: u32, path: &str, now: Instant) -> Option<UnlinkBurst> {
+        if !path.starts_with('/') {
+            return None;
+        }
+        if PSEUDO_FS.iter().any(|pre| path.starts_with(pre))
+            || UNLINK_IGNORED_PREFIXES
+                .iter()
+                .any(|pre| path.starts_with(pre))
+            || UNLINK_IGNORED_SEGMENTS.iter().any(|seg| path.contains(seg))
+        {
+            return None;
+        }
+        let dir = match path.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &path[..i],
+            None => return None,
+        };
+        let mut guard = self.inner.lock().ok()?;
+        let w = self.window_for(&mut guard, pid, now);
+        if w.unlink_reported {
+            return None;
+        }
+        if !w.unlink_paths.insert(hash(path)) {
+            return None;
+        }
+        w.unlink_dirs.insert(hash(dir));
+        if w.unlink_samples.len() < 5 {
+            w.unlink_samples.push(path.to_string());
+        }
+        if w.unlink_paths.len() < DEFAULT_MIN_UNLINK_FILES
+            || w.unlink_dirs.len() < DEFAULT_MIN_UNLINK_DIRS
+        {
+            return None;
+        }
+        w.unlink_reported = true;
+        Some(UnlinkBurst {
+            pid,
+            files: w.unlink_paths.len(),
+            dirs: w.unlink_dirs.len(),
+            samples: w.unlink_samples.clone(),
+        })
+    }
+
+    /// Track non-compressed write-intent opens for in-place ransomware
+    /// entropy sampling. Once `min_files` across `min_dirs` is crossed
+    /// (and the extension rule did not fire), returns up to 8 candidate
+    /// paths once per window for bounded `O_NOFOLLOW` entropy inspection.
+    pub fn observe_inplace_write_candidates(
+        &self,
+        pid: u32,
+        path: &str,
+        now: Instant,
+    ) -> Option<Vec<String>> {
+        if !path.starts_with('/')
+            || PSEUDO_FS.iter().any(|pre| path.starts_with(pre))
+            || UNLINK_IGNORED_PREFIXES
+                .iter()
+                .any(|pre| path.starts_with(pre))
+            || UNLINK_IGNORED_SEGMENTS.iter().any(|seg| path.contains(seg))
+            || is_naturally_compressed_ext(path)
+        {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let w = self.window_for(&mut guard, pid, now);
+        if w.reported || w.entropy_sampled {
+            return None;
+        }
+        if w.entropy_candidates.len() < MAX_ENTROPY_CANDIDATES
+            && !w.entropy_candidates.iter().any(|p| p == path)
+        {
+            w.entropy_candidates.push(path.to_string());
+        }
+        if w.paths.len() >= self.min_files
+            && w.dirs.len() >= self.min_dirs
+            && w.entropy_candidates.len() >= 6
+        {
+            w.entropy_sampled = true;
+            return Some(w.entropy_candidates.clone());
+        }
+        None
+    }
+
+    fn window_for<'a>(
+        &self,
+        guard: &'a mut HashMap<u32, Window>,
+        pid: u32,
+        now: Instant,
+    ) -> &'a mut Window {
+        if guard.len() >= self.max_tracked && !guard.contains_key(&pid) {
+            guard.retain(|_, w| now.saturating_duration_since(w.started) < self.window);
+            if guard.len() >= self.max_tracked
+                && let Some(oldest) = guard.iter().min_by_key(|(_, w)| w.started).map(|(k, _)| *k)
+            {
+                guard.remove(&oldest);
+            }
+        }
+        let window_dur = self.window;
+        let w = guard.entry(pid).or_insert_with(|| Window::new(now));
+        if now.saturating_duration_since(w.started) >= window_dur {
+            *w = Window::new(now);
+        }
+        w
+    }
 }
 
 fn hash(s: &str) -> u64 {
@@ -593,7 +872,13 @@ pub const NOTE_RULE_ID: &str = "impact.ransom_note_fanout";
 /// Every rule id this module can produce.
 #[must_use]
 pub const fn rule_ids() -> &'static [&'static str] {
-    &[RULE_ID, NOTE_RULE_ID]
+    &[
+        RULE_ID,
+        NOTE_RULE_ID,
+        MASS_RENAME_RULE_ID,
+        MASS_UNLINK_RULE_ID,
+        HIGH_ENTROPY_RULE_ID,
+    ]
 }
 
 /// Operator-facing text for a burst.
@@ -949,5 +1234,55 @@ mod tests {
             t.observe(pid, "/a/b/c.locked", now);
         }
         assert!(t.inner.lock().unwrap().len() <= 512);
+    }
+
+    #[test]
+    fn shannon_entropy_separates_plaintext_from_encrypted_bytes() {
+        let zeros = [0u8; 4096];
+        assert!(shannon_entropy(&zeros) < 0.01);
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(100);
+        assert!(shannon_entropy(text.as_bytes()) < 5.0);
+        let mut pseudo_rand = Vec::with_capacity(4096);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pseudo_rand.push((x & 0xff) as u8);
+        }
+        assert!(shannon_entropy(&pseudo_rand) > 7.5);
+    }
+
+    #[test]
+    fn mass_rename_and_mass_unlink_fire_once_per_window() {
+        let t = tracker();
+        let now = Instant::now();
+        let mut renames = 0;
+        for i in 0..80 {
+            let p = format!("/home/j/d{}/file{i}.cryptx", i % 10);
+            if t.observe_rename(99, &p, now).is_some() {
+                renames += 1;
+            }
+        }
+        assert_eq!(renames, 1);
+
+        let mut unlinks = 0;
+        for i in 0..120 {
+            let p = format!("/srv/data/d{}/file{i}.docx", i % 10);
+            if t.observe_unlink(99, &p, now).is_some() {
+                unlinks += 1;
+            }
+        }
+        assert_eq!(unlinks, 1);
+
+        // Cache/temp/build trees must not trip mass unlink.
+        let mut ignored = 0;
+        for i in 0..150 {
+            let p = format!("/tmp/build/d{}/f{i}.o", i % 15);
+            if t.observe_unlink(100, &p, now).is_some() {
+                ignored += 1;
+            }
+        }
+        assert_eq!(ignored, 0);
     }
 }

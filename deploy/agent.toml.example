@@ -92,14 +92,16 @@ queue_capacity = 32
 # Per-request deadline; requests slower than this are abandoned.
 request_deadline = "10s"
 
-# Uncomment to switch from the mock to a real Qwen3-0.6B local LLM.
+# Uncomment to switch from the mock to a real Qwen3.5 local LLM.
 # Requires the binary to be built with `--features llm-llama-cpp`.
+# Use `qwen3.5-0.8b-q4_k_m.gguf` on Raspberry Pi / <=2G edge hosts, or
+# `qwen3.5-2b-q4_k_m.gguf` on standard x86 / 4+ GiB servers.
 #
 # [llm.llama_cpp]
-# model_path = "/var/lib/bowery/models/qwen3-0.6b-instruct-q4_k_m.gguf"
+# model_path = "/var/lib/bowery/models/qwen3.5-0.8b-q4_k_m.gguf"
 # n_ctx = 4096
 # n_threads = 0       # 0 = llama.cpp default
-# n_gpu_layers = 0    # 0 = pure CPU
+# n_gpu_layers = 0    # 0 = pure CPU (defaults to 999 on GPU builds)
 # max_tokens = 256
 # temperature = 0.2   # low temp keeps JSON output stable
 
@@ -142,14 +144,30 @@ request_deadline = "10s"
 # Phase-7 response engine. Default-deny: with `mode = "off"` and
 # `engine = "noop"`, the agent observes and alerts but takes no
 # enforcement action. Use `mode = "dry-run"` to audit `would_execute`
-# outcomes before switching to `mode = "enforce"` with `process-kill` or
-# `bpf-lsm`.
+# outcomes before switching to `mode = "enforce"` with `process-kill`,
+# `bpf-lsm`, or `full` (kill + exec blocking + network isolation on Linux).
 mode   = "off"
 engine = "noop"
-# Path to a TOML file listing `allowed_actions = [...]`. Missing file
-# means deny-all (the safe default). Existing entries that don't match
-# a known action id are flagged in startup logs.
+# Path to a TOML file listing `allowed_actions = [...]`, optional
+# `network_allowlist = ["100.64.0.0/10"]`, and `require_corroboration`.
+# Missing file means deny-all (the safe default).
 # policy_path = "/etc/bowery/response-policy.toml"
+
+# Peer-to-peer herd immunity (Phase E): when enabled, quorum-confirmed
+# whisper rounds carrying enough distinct signed peer witnesses broadcast
+# a `HerdBlock` across the mesh. Receiving peers always re-verify all
+# signatures and apply local provenance/prevalence safety vetoes.
+# [response.herd_immunity]
+# enabled               = false
+# min_quorum            = 2
+# max_ttl               = "30m"
+# local_veto_seen_count = 5
+# max_hops              = 3
+
+# Built-in behavioral detections (all enabled by default).
+# [detection]
+# peer_attestation = true   # signed runtime/BPF/audit attestations + active challenges
+# startup_sweep    = true   # bounded boot-time systemd/cron/set-id sweep (Linux)
 
 # Phase-8 H9: signed audit log. Every action attempt produces an
 # ML-DSA-65-signed envelope with a hash-chain (per-host monotonic seq +

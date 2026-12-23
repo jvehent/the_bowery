@@ -29,6 +29,10 @@ pub struct AnalysisContext {
     /// Free-form additional context the agent wants to surface (e.g.
     /// recent peer answers when whisper Q&A lands).
     pub extra: Vec<(String, String)>,
+    /// Bounded recent event history (last ~60s for the same process tree)
+    /// drawn from `bowery-eventlog` so the model judges sequences rather
+    /// than a single isolated event.
+    pub recent_events: Vec<String>,
     /// PID of the rooting process, if known. Phase 7's response
     /// engine uses this when materialising a `KillProcess` action
     /// from the LLM's `suggested_actions`. Optional because some
@@ -85,6 +89,7 @@ impl AnalysisContext {
             args: Vec::new(),
             local_role_summary: "host".to_string(),
             extra: Vec::new(),
+            recent_events: Vec::new(),
             exe_pid: None,
             exe_comm: None,
             exe_start_ticks: None,
@@ -163,6 +168,13 @@ impl AnalysisContext {
     #[must_use]
     pub fn with_exe_file_inode(mut self, inode: Option<(u64, u64)>) -> Self {
         self.exe_file_inode = inode;
+        self
+    }
+
+    /// Attach bounded recent process activity summaries from `bowery-eventlog`.
+    #[must_use]
+    pub fn with_recent_events(mut self, events: Vec<String>) -> Self {
+        self.recent_events = events;
         self
     }
 }

@@ -205,8 +205,9 @@ fn run(
         let event_source = attach_default_event_source();
 
         // Pick the LLM backend. With `--features llm-llama-cpp` and a
-        // `[llm.llama_cpp]` block in the config, we load Qwen3-0.6B
-        // via llama.cpp; otherwise the Agent's default mock is used.
+        // `[llm.llama_cpp]` block in the config, we load the configured
+        // GGUF (Qwen3.5-0.8B / Qwen3.5-2B recommended) via llama.cpp;
+        // otherwise the Agent's default mock is used.
         let agent = match build_llm(&config).await? {
             Some(llm) => Agent::start_with_llm(config, identity, event_source, llm)
                 .await
@@ -253,10 +254,32 @@ async fn build_llm(config: &Config) -> Result<Option<Arc<dyn bowery_llm::LlmAnal
         n_gpu_layers = llama_cfg.n_gpu_layers,
         "loading GGUF model via llama-cpp"
     );
-    let analyzer = LlamaCppAnalyzer::new(llama_cfg)
+    #[cfg(windows)]
+    if bowery_llm::gpu_backend_name().is_none() {
+        tracing::warn!(
+            "this Windows bowery-agent.exe was compiled without a GPU backend; rebuild with \
+             `--features llm-vulkan` (or `llm-cuda`) or `./scripts/build-windows` to enable GPU offload"
+        );
+    }
+    let analyzer = LlamaCppAnalyzer::new(llama_cfg.clone())
         .await
-        .context("loading Qwen3 model")?;
-    info!(runtime = %analyzer.runtime_summary(), "GGUF model loaded");
+        .context("loading GGUF model")?;
+    let gpu_offload = analyzer.gpu_offload_active();
+    info!(
+        runtime = %analyzer.runtime_summary(),
+        gpu_offload,
+        "GGUF model loaded"
+    );
+    #[cfg(windows)]
+    if bowery_llm::gpu_backend_name().is_some() && !gpu_offload && llama_cfg.n_gpu_layers > 0 {
+        tracing::warn!(
+            n_gpu_layers = llama_cfg.n_gpu_layers,
+            gpu_backend = bowery_llm::gpu_backend_name().unwrap_or("unknown"),
+            "Windows GPU offload did not activate; check GPU driver / Vulkan runtime, and if \
+             running as a Windows Service under LocalSystem (Session 0), check whether the GPU \
+             ICD allows headless Session 0 compute"
+        );
+    }
     Ok(Some(Arc::new(analyzer) as Arc<dyn bowery_llm::LlmAnalyzer>))
 }
 

@@ -197,6 +197,36 @@ pub struct AccessHabit {
     pub last_unix_ms: u64,
 }
 
+/// Compact summary of one recent event drawn from [`EventLog::recent_process_window`]
+/// for feeding a bounded behavioral timeline to the local LLM triage stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEventSummary {
+    pub ts_unix_ms: u64,
+    pub kind: String,
+    pub pid: Option<u32>,
+    pub ppid: Option<u32>,
+    pub comm: Option<String>,
+    pub detail: String,
+}
+
+impl RecentEventSummary {
+    /// Format as a single concise prompt line relative to `ref_ts_unix_ms`.
+    #[must_use]
+    pub fn format_for_prompt(&self, ref_ts_unix_ms: u64) -> String {
+        let delta_s = ref_ts_unix_ms.saturating_sub(self.ts_unix_ms) / 1000;
+        let pid_str = self.pid.map_or_else(String::new, |p| format!(" pid={p}"));
+        let comm_str = self
+            .comm
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map_or_else(String::new, |c| format!(" ({c})"));
+        format!(
+            "[t-{delta_s}s] {}{pid_str}{comm_str} {}",
+            self.kind, self.detail
+        )
+    }
+}
+
 /// Pre-encoded wide-table row for [`EventLog::append_raw_rows`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawEventRow {
@@ -745,6 +775,78 @@ impl EventLog {
         Ok(())
     }
 
+    /// Return up to `limit` (clamped to `1..=12`) recent events since
+    /// `since_unix_ms` involving `pid` (as actor or parent) or `ppid` (as actor),
+    /// ordered chronologically (oldest → newest).
+    ///
+    /// Uses `idx_events_ts` so a bounded 60-second window stays cheap even on
+    /// busy hosts and Raspberry Pis.
+    pub fn recent_process_window(
+        &self,
+        pid: u32,
+        parent_pid: Option<u32>,
+        since_unix_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<RecentEventSummary>> {
+        let clamped_limit = i64::try_from(limit.clamp(1, 12)).unwrap_or(12);
+        let since_i64 = i64::try_from(since_unix_ms).unwrap_or(i64::MAX);
+        let actor_id = i64::from(pid);
+        let parent_filter = parent_pid.filter(|&p| p > 0).map(i64::from);
+        let conn = self.inner.lock().expect("event log mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT ts_unix_ms, kind, pid, ppid, comm, exe_path, args,
+                    direction, dst_addr, dst_port, path, file_op, exit_code
+             FROM events
+             WHERE ts_unix_ms >= ?1
+               AND (pid = ?2 OR ppid = ?2 OR (?3 IS NOT NULL AND pid = ?3))
+             ORDER BY seq DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![since_i64, actor_id, parent_filter, clamped_limit],
+                |r| {
+                    let ts_raw: i64 = r.get(0)?;
+                    let kind: String = r.get(1)?;
+                    let row_actor: Option<i64> = r.get(2)?;
+                    let row_parent: Option<i64> = r.get(3)?;
+                    let comm: Option<String> = r.get(4)?;
+                    let exe_path: Option<String> = r.get(5)?;
+                    let args: Option<String> = r.get(6)?;
+                    let direction: Option<String> = r.get(7)?;
+                    let dst_addr: Option<String> = r.get(8)?;
+                    let dst_port: Option<i64> = r.get(9)?;
+                    let path: Option<String> = r.get(10)?;
+                    let file_op: Option<String> = r.get(11)?;
+                    let exit_code: Option<i64> = r.get(12)?;
+
+                    let detail = format_recent_detail(
+                        &kind,
+                        exe_path.as_deref(),
+                        args.as_deref(),
+                        direction.as_deref(),
+                        dst_addr.as_deref(),
+                        dst_port,
+                        path.as_deref(),
+                        file_op.as_deref(),
+                        exit_code,
+                    );
+                    Ok(RecentEventSummary {
+                        ts_unix_ms: u64::try_from(ts_raw).unwrap_or(0),
+                        kind,
+                        pid: row_actor.and_then(|v| u32::try_from(v).ok()),
+                        ppid: row_parent.and_then(|v| u32::try_from(v).ok()),
+                        comm,
+                        detail,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = rows;
+        out.reverse();
+        Ok(out)
+    }
+
     /// Checkpoint the WAL into the main file.
     ///
     /// This is about bounding WAL growth, *not* visibility: a read-only
@@ -760,6 +862,54 @@ impl EventLog {
         let conn = self.inner.lock().expect("event log mutex poisoned");
         conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(())
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_recent_detail(
+    kind: &str,
+    exe_path: Option<&str>,
+    args: Option<&str>,
+    direction: Option<&str>,
+    dst_addr: Option<&str>,
+    dst_port: Option<i64>,
+    path: Option<&str>,
+    file_op: Option<&str>,
+    exit_code: Option<i64>,
+) -> String {
+    match kind {
+        KIND_EXEC => {
+            let exe = exe_path.unwrap_or("<unknown>");
+            if let Some(a) = args.filter(|a| !a.is_empty()) {
+                format!("{exe} {}", truncate_chars(a, 80))
+            } else {
+                exe.to_string()
+            }
+        }
+        KIND_CONNECT => {
+            let dir = direction.unwrap_or("?");
+            let addr = dst_addr.unwrap_or("?");
+            let port = dst_port.unwrap_or(0);
+            format!("{dir} {addr}:{port}")
+        }
+        KIND_FILE_OPEN | KIND_FILE_ACCESS | KIND_FILE_CHANGE => {
+            let op = file_op.unwrap_or("access");
+            let p = path.unwrap_or("?");
+            format!("{op} {}", truncate_chars(p, 96))
+        }
+        KIND_PTRACE => path.unwrap_or("ptrace").to_string(),
+        KIND_MODULE_LOAD => path.or(exe_path).unwrap_or("module").to_string(),
+        KIND_EXIT => format!("code={}", exit_code.unwrap_or(0)),
+        _ => path.or(exe_path).unwrap_or("").to_string(),
     }
 }
 
@@ -786,6 +936,7 @@ struct Row {
 }
 
 impl Row {
+    #[allow(clippy::too_many_lines)] // one match arm per Event variant
     fn from_event(event: &Event) -> Self {
         let ts = system_time_to_unix_ms(event.timestamp());
         let mut r = Self {
@@ -892,6 +1043,22 @@ impl Row {
                     FileOp::Move => "move",
                     FileOp::Create => "create",
                 });
+            }
+            Event::FileMut(e) => {
+                r.kind = match e.op {
+                    bowery_events::FileMutOp::Rename => "file_rename",
+                    bowery_events::FileMutOp::Unlink => "file_unlink",
+                    bowery_events::FileMutOp::ChmodSetid => "file_chmod",
+                };
+                r.pid = Some(i64::from(e.pid));
+                r.comm = Some(e.comm.clone());
+                r.path = Some(if e.truncated {
+                    format!("{}\u{2026}", e.path.display())
+                } else {
+                    e.path.display().to_string()
+                });
+                r.file_op = Some(e.op.label());
+                r.open_flags = Some(i64::from(e.mode));
             }
         }
         r
@@ -1567,6 +1734,112 @@ mod correlation_tests {
             EventLog::open(&link).is_err(),
             "opening EventLog through a symlink must fail closed"
         );
+    }
+
+    #[test]
+    fn recent_process_window_filters_orders_and_caps() {
+        let log = EventLog::open_in_memory().unwrap();
+        // Empty log returns empty vec cleanly.
+        assert!(
+            log.recent_process_window(100, Some(50), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+
+        let now = 1_700_000_060_000_i64;
+        let rows = vec![
+            // Outside window (older than since)
+            RawEventRow {
+                ts_unix_ms: now - 120_000,
+                kind: KIND_EXEC.into(),
+                pid: Some(100),
+                ppid: Some(50),
+                comm: Some("sh".into()),
+                exe_path: Some("/bin/sh".into()),
+                args: Some("-c old".into()),
+                ..Default::default()
+            },
+            // Unrelated pid
+            RawEventRow {
+                ts_unix_ms: now - 10_000,
+                kind: KIND_EXEC.into(),
+                pid: Some(999),
+                ppid: Some(1),
+                comm: Some("cron".into()),
+                exe_path: Some("/usr/sbin/cron".into()),
+                ..Default::default()
+            },
+            // Parent exec (matched via ppid)
+            RawEventRow {
+                ts_unix_ms: now - 20_000,
+                kind: KIND_EXEC.into(),
+                pid: Some(50),
+                ppid: Some(1),
+                comm: Some("nginx".into()),
+                exe_path: Some("/usr/sbin/nginx".into()),
+                ..Default::default()
+            },
+            // Target pid exec with long args (truncated)
+            RawEventRow {
+                ts_unix_ms: now - 12_000,
+                kind: KIND_EXEC.into(),
+                pid: Some(100),
+                ppid: Some(50),
+                comm: Some("curl".into()),
+                exe_path: Some("/usr/bin/curl".into()),
+                args: Some(format!("https://evil.example/{}", "a".repeat(120))),
+                ..Default::default()
+            },
+            // Target pid outbound connect
+            RawEventRow {
+                ts_unix_ms: now - 5_000,
+                kind: KIND_CONNECT.into(),
+                pid: Some(100),
+                comm: Some("curl".into()),
+                direction: Some("outbound".into()),
+                dst_addr: Some("203.0.113.5".into()),
+                dst_port: Some(443),
+                ..Default::default()
+            },
+            // Child spawned by target pid (matched via ppid == 100)
+            RawEventRow {
+                ts_unix_ms: now - 2_000,
+                kind: KIND_FILE_OPEN.into(),
+                pid: Some(101),
+                ppid: Some(100),
+                comm: Some("cat".into()),
+                file_op: Some("read".into()),
+                path: Some("/home/user/.aws/credentials".into()),
+                ..Default::default()
+            },
+        ];
+        log.append_raw_rows(&rows).unwrap();
+
+        let window = log
+            .recent_process_window(100, Some(50), (now - 60_000).cast_unsigned(), 10)
+            .unwrap();
+        assert_eq!(window.len(), 4);
+        assert_eq!(window[0].kind, KIND_EXEC);
+        assert_eq!(window[0].pid, Some(50));
+        assert!(window[1].detail.contains('…'), "long args must truncate");
+        assert_eq!(window[2].kind, KIND_CONNECT);
+        assert_eq!(window[2].detail, "outbound 203.0.113.5:443");
+        assert_eq!(window[3].kind, KIND_FILE_OPEN);
+        assert_eq!(window[3].pid, Some(101));
+
+        let line = window[2].format_for_prompt(now.cast_unsigned());
+        assert_eq!(
+            line,
+            "[t-5s] connect pid=100 (curl) outbound 203.0.113.5:443"
+        );
+
+        // Capping returns the newest `limit` rows, still in chronological order.
+        let capped = log
+            .recent_process_window(100, Some(50), (now - 60_000).cast_unsigned(), 2)
+            .unwrap();
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].kind, KIND_CONNECT);
+        assert_eq!(capped[1].kind, KIND_FILE_OPEN);
     }
 }
 

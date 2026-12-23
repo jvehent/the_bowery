@@ -742,6 +742,7 @@ dependencies = [
  "axum",
  "bowery-buildinfo",
  "bowery-cli",
+ "bowery-llm",
  "bowery-platform",
  "bowery-proto",
  "clap",

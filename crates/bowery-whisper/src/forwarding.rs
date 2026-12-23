@@ -147,6 +147,12 @@ pub fn command_body_digest(body: &OperatorCommandBody) -> [u8; 32] {
                 ttl: 0,
             })
         }
+        OperatorCommandBody::ResponseControl(c) => {
+            OperatorCommandBody::ResponseControl(bowery_proto::ResponseControl {
+                op: c.op.clone(),
+                target: c.target.clone(),
+            })
+        }
     };
     let wrapper = OperatorCommand {
         request_id: String::new(),

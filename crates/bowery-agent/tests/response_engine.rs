@@ -41,9 +41,9 @@ impl LlmAnalyzer for AlwaysKillAnalyzer {
     async fn analyze(&self, ctx: &AnalysisContext) -> Result<LlmVerdict, LlmError> {
         Ok(LlmVerdict {
             suspicion: ctx.pre_verdict.suspicion,
+            disposition: bowery_llm::Disposition::from_suspicion(ctx.pre_verdict.suspicion),
             rationale: "test analyzer: always suggests kill_process".into(),
             suggested_actions: vec!["kill_process".into()],
-            whisper_query: String::new(),
             backend: "test/always-kill".into(),
         })
     }
@@ -256,6 +256,7 @@ async fn process_kill_engine_actually_kills_a_real_child() {
             policy_path: Some(policy_path),
             engine: ResponseEngineKind::ProcessKill,
             audit_log_path: None,
+            herd_immunity: bowery_agent::config::HerdImmunityConfig::default(),
         },
     );
     // Gated rather than delayed: `Agent::start_with_llm` spawns the
@@ -321,6 +322,7 @@ async fn permissive_policy_routes_through_observe_only_engine() {
         policy_path: Some(policy_path),
         engine: ResponseEngineKind::Noop,
         audit_log_path: None,
+        herd_immunity: bowery_agent::config::HerdImmunityConfig::default(),
     };
     let attempted = run_scenario(response).await;
     assert_eq!(attempted.len(), 1);
@@ -355,6 +357,7 @@ async fn audit_log_records_signed_envelope_per_action() {
         policy_path: None,
         engine: ResponseEngineKind::Noop,
         audit_log_path: Some(audit_path.clone()),
+        herd_immunity: bowery_agent::config::HerdImmunityConfig::default(),
     };
     let cfg = build_config(workdir.path(), reserve_udp_port(), response);
     // Gated rather than delayed: `Agent::start_with_llm` spawns the

@@ -16,10 +16,10 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Real Gemma 4 chatbot via llama.cpp. Off by default so a console
-# binary built for "just the panes" stays small (~few MB instead of
-# ~30 MB once llama.cpp is linked) and doesn't require a C++
-# toolchain at build time.
+# Real local chatbot (Qwen3.5-4B by default, Gemma 4 / ChatML also
+# supported) via llama.cpp. Off by default so a console binary built
+# for "just the panes" stays small (~few MB instead of ~30 MB once
+# llama.cpp is linked) and doesn't require a C++ toolchain at build time.
 llm-llama-cpp = ["bowery-llm/llama-cpp"]
 llm-vulkan = ["llm-llama-cpp", "bowery-llm/llama-cpp-vulkan"]
 llm-cuda = ["llm-llama-cpp", "bowery-llm/llama-cpp-cuda"]

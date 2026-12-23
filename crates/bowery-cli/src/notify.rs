@@ -465,6 +465,15 @@ pub fn subject(hosts: &[HostAlerts], vt: &VerdictMap) -> String {
 
 /// Plain-text digest body.
 #[must_use]
+fn disposition_tag(alert: &Alert, render: impl FnOnce(&str) -> String) -> String {
+    alert
+        .context
+        .iter()
+        .find(|attr| attr.key == "disposition" && !attr.value.is_empty())
+        .map(|attr| format!("[{}] ", render(&attr.value)))
+        .unwrap_or_default()
+}
+
 pub fn body(hosts: &[HostAlerts], vt: &VerdictMap) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -533,11 +542,9 @@ pub fn body(hosts: &[HostAlerts], vt: &VerdictMap) -> String {
                 labelled("why", &sanitize(&a.rationale, RATIONALE_CAP))
             );
             if !a.model_explanation.is_empty() {
-                let _ = write!(
-                    out,
-                    "{}",
-                    labelled("model says", &sanitize(&a.model_explanation, RATIONALE_CAP))
-                );
+                let disp = disposition_tag(a, |v| sanitize(v, 32));
+                let text = format!("{disp}{}", sanitize(&a.model_explanation, RATIONALE_CAP));
+                let _ = write!(out, "{}", labelled("model says", &text));
             }
             // Per alert, not just as a digest total: an operator triaging
             // one finding needs the verdict for *that* binary.
@@ -917,10 +924,11 @@ fn alert_card(a: &Alert, vt: &VerdictMap) -> String {
     // what a language model inferred from attacker-influenced strings,
     // and an operator deciding at 03:00 needs to know which is which.
     if !a.model_explanation.is_empty() {
+        let disp = disposition_tag(a, |v| field(v, 32));
         row(
             &mut out,
             "model says",
-            &field(&a.model_explanation, RATIONALE_CAP),
+            &format!("{disp}{}", field(&a.model_explanation, RATIONALE_CAP)),
             false,
         );
     }

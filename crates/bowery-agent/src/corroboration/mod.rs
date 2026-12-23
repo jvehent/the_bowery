@@ -48,6 +48,7 @@
 //! provides no default policy on purpose; see
 //! [`CorroborationResponder::respond`].
 
+pub mod attest;
 pub mod file_access;
 pub mod net_inbound;
 pub mod stats;
@@ -526,6 +527,8 @@ pub struct CorroborationContext {
     pub backend_label: String,
     /// So a round can tell the local model what the neighbours said.
     pub llm_submitter: bowery_llm::Submitter,
+    pub llm_threshold: f32,
+    pub role_summary: Arc<std::sync::RwLock<String>>,
     pub config: CorroborationConfig,
     pub events_tx: broadcast::Sender<AgentEvent>,
     /// Per-kind claim outcomes. Filled by `spawn`; detectors never set
@@ -804,6 +807,7 @@ async fn run_round(ctx: &CorroborationContext, claim: Claim, targets: Vec<PeerIn
         "corroboration round complete"
     );
 
+    let role = crate::agent::current_role_summary(&ctx.role_summary);
     if confirmed {
         let confirmation = tally.to_confirmation(claim.rule, true);
         let episode_id = format!("corr-{}-{}", claim.kind, query_id);
@@ -826,9 +830,25 @@ async fn run_round(ctx: &CorroborationContext, claim: Claim, targets: Vec<PeerIn
         let appended = ctx.inbox.append(alert);
         if appended.stored() {
             let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-                episode_id,
+                episode_id: episode_id.clone(),
                 suspicion: claim.suspicion,
             });
+            // Let the local LLM explain confirmed corroboration alerts
+            // (including denied `net.inbound_connect`) in place.
+            if claim.suspicion >= ctx.llm_threshold
+                && let Err(reason) = ctx.llm_submitter.submit(neighbourhood_context(
+                    &claim,
+                    &episode_id,
+                    &tally,
+                    &role,
+                    claim.suspicion,
+                ))
+            {
+                let _ = ctx.events_tx.send(AgentEvent::LlmShed {
+                    episode_id,
+                    reason: reason.into(),
+                });
+            }
         }
     }
     // The neighbourhood explained it: same behaviour, other hosts.
@@ -892,9 +912,13 @@ async fn run_round(ctx: &CorroborationContext, claim: Claim, targets: Vec<PeerIn
     let answered = tally.corroborated + tally.denied + tally.refused + tally.habitual;
     if answered > 0
         && let Some(episode_id) = claim.supersedes.as_ref()
-        && let Err(reason) = ctx
-            .llm_submitter
-            .submit(neighbourhood_context(&claim, episode_id, &tally))
+        && let Err(reason) = ctx.llm_submitter.submit(neighbourhood_context(
+            &claim,
+            episode_id,
+            &tally,
+            &role,
+            claim.explained_suspicion,
+        ))
     {
         // Shed rather than swallowed: the queue is the backpressure
         // and an operator has to be able to see it bite.
@@ -932,13 +956,15 @@ fn neighbourhood_context(
     claim: &Claim,
     episode_id: &str,
     tally: &Tally,
+    role_summary: &str,
+    suspicion: f32,
 ) -> bowery_llm::AnalysisContext {
     let rule_id = rule_id_for_kind(claim.kind);
     let mut ctx = bowery_llm::AnalysisContext::new(bowery_analysis::Verdict {
         episode_id: episode_id.to_string(),
-        suspicion: claim.explained_suspicion,
+        suspicion,
         score: bowery_analysis::BinaryScore {
-            value: claim.explained_suspicion,
+            value: suspicion,
             baseline_seen_count: 0,
             reason: format!("corroboration round for `{}`", claim.kind),
         },
@@ -948,6 +974,7 @@ fn neighbourhood_context(
             reason: claim.summary.clone(),
         }],
     })
+    .with_role_summary(role_summary)
     .refining_in_place();
     // Every bucket, not just the agreeing one. "Nobody answered" and
     // "everybody denied" are opposite facts and the model has to be
@@ -1213,6 +1240,7 @@ mod tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            attestation: None,
             location: None,
         }
     }
@@ -1398,7 +1426,13 @@ mod neighbourhood_prompt_tests {
             no_reply: 1,
             habitual: 3,
         };
-        let ctx = neighbourhood_context(&claim(), "file-recon.read_sudoers-1", &tally);
+        let ctx = neighbourhood_context(
+            &claim(),
+            "file-recon.read_sudoers-1",
+            &tally,
+            "linux/x86_64 host",
+            0.3,
+        );
         let hood = ctx
             .extra
             .iter()
@@ -1432,7 +1466,13 @@ mod neighbourhood_prompt_tests {
     /// Another reading of the same episode, not a second finding.
     #[test]
     fn the_second_pass_refines_in_place() {
-        let ctx = neighbourhood_context(&claim(), "file-recon.read_sudoers-1", &Tally::default());
+        let ctx = neighbourhood_context(
+            &claim(),
+            "file-recon.read_sudoers-1",
+            &Tally::default(),
+            "linux/x86_64 host",
+            0.3,
+        );
         assert!(
             ctx.refine_in_place,
             "appending would undo the repeat fold and duplicate the episode"

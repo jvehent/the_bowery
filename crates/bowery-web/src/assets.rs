@@ -8,6 +8,7 @@
 
 pub(crate) const INDEX_HTML: &str = include_str!("../web/index.html");
 pub(crate) const APP_CSS: &str = include_str!("../web/app.css");
+pub(crate) const WORLD_JS: &str = include_str!("../web/world.js");
 pub(crate) const APP_JS: &str = include_str!("../web/app.js");
 
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod tests {
         for (what, text) in [
             ("index.html", INDEX_HTML),
             ("app.css", APP_CSS),
+            ("world.js", WORLD_JS),
             ("app.js", APP_JS),
         ] {
             // The SVG and XHTML namespaces are identifiers, not
@@ -93,6 +95,66 @@ mod tests {
     fn the_assets_are_not_empty() {
         assert!(INDEX_HTML.contains("<html"), "index is not a document");
         assert!(APP_CSS.len() > 500, "stylesheet looks empty");
+        assert!(WORLD_JS.len() > 10_000, "world coastlines look empty");
+        assert!(
+            WORLD_JS.contains("WORLD_LAND_PATH"),
+            "world.js does not define WORLD_LAND_PATH"
+        );
         assert!(APP_JS.contains("fetch("), "the page never talks to the API");
+    }
+
+    /// The mesh world map is wired offline with no innerHTML assignments.
+    #[test]
+    fn the_mesh_world_map_is_wired() {
+        assert!(
+            INDEX_HTML.contains("/world.js"),
+            "index.html must load /world.js"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"mesh-view-map\""),
+            "missing world map view toggle"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"mesh-view-graph\""),
+            "missing topology graph view toggle"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"mesh-unlocated\""),
+            "missing unlocated nodes bar"
+        );
+        assert!(
+            APP_JS.contains("drawWorldMap"),
+            "app.js missing drawWorldMap"
+        );
+        assert!(
+            APP_JS.contains("WORLD_LAND_PATH"),
+            "app.js does not reference WORLD_LAND_PATH"
+        );
+        assert!(
+            !APP_JS.contains(".innerHTML"),
+            "app.js must not assign to .innerHTML"
+        );
+    }
+
+    /// The Chat pane is wired to `/api/chat` with no innerHTML assignments.
+    #[test]
+    fn the_chat_pane_is_wired() {
+        for id in [
+            "id=\"c-log\"",
+            "id=\"c-input\"",
+            "id=\"c-send\"",
+            "id=\"c-backend\"",
+        ] {
+            assert!(INDEX_HTML.contains(id), "index.html missing {id}");
+        }
+        assert!(
+            !INDEX_HTML.contains("Not wired in this build"),
+            "stale placeholder notice still present in index.html"
+        );
+        assert!(APP_JS.contains("/api/chat"), "app.js must call /api/chat");
+        assert!(
+            !APP_JS.contains(".innerHTML"),
+            "app.js must not assign to .innerHTML"
+        );
     }
 }

@@ -1,6 +1,7 @@
-//! `llama.cpp`-backed [`Chat`] for the operator console — same
-//! worker-thread architecture as [`crate::llama_cpp::LlamaCppAnalyzer`]
-//! but tailored to multi-turn free-form chat (Gemma 4 by default).
+//! `llama.cpp`-backed [`Chat`] for the operator console and web UI —
+//! same worker-thread architecture as [`crate::llama_cpp::LlamaCppAnalyzer`]
+//! but tailored to multi-turn free-form chat (Qwen3.5-4B by default, with
+//! automatic template dispatch for Gemma 4 and standard `ChatML` models).
 //!
 //! This module is gated behind the `llama-cpp` feature so consoles
 //! that don't want the C++ build dep stay lean.
@@ -13,26 +14,21 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::backend::LlmError;
-use crate::chat::{Chat, ChatMessage, render_gemma_prompt};
-
-/// Backend tag embedded in [`Chat::name`] for log/audit purposes.
-const BACKEND_TAG: &str = "llama-cpp/gemma-4";
+use crate::chat::{Chat, ChatMessage, ChatPromptStyle, strip_chat_markers};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaCppChatConfig {
-    /// Path to the Gemma 4 GGUF file (or any other GGUF that uses
-    /// the `<|turn>` chat template).
+    /// Path to the chat GGUF file (Qwen3.5-4B by default; also supports
+    /// Gemma 4 `<|turn>` and generic `ChatML` models).
     pub model_path: PathBuf,
-    /// Context window in tokens. Gemma 4 E2B supports 128K but we
-    /// default to 8K which fits the schema-grounded chat prompt
-    /// comfortably and keeps RAM usage bounded.
+    /// Context window in tokens. Default 8K fits the schema-grounded
+    /// chat prompt comfortably while keeping RAM usage bounded.
     pub n_ctx: u32,
     /// CPU threads. `0` auto-scales to host cores (decode capped at `4..=8`,
     /// prompt batch capped at `16`).
@@ -58,7 +54,7 @@ impl Default for LlamaCppChatConfig {
             .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
             .map_or_else(std::env::temp_dir, PathBuf::from);
         Self {
-            model_path: home.join(".bowery/models/gemma-4-e2b-it-q4_k_m.gguf"),
+            model_path: home.join(".bowery/models/qwen3.5-4b-q4_k_m.gguf"),
             n_ctx: 8192,
             n_threads: 0,
             n_gpu_layers: crate::default_n_gpu_layers(),
@@ -68,9 +64,10 @@ impl Default for LlamaCppChatConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RuntimeInfo {
     gpu_offload_active: bool,
+    gpu_device: Option<String>,
     n_gpu_layers: u32,
     n_threads: i32,
     n_threads_batch: i32,
@@ -84,6 +81,7 @@ struct RuntimeInfo {
 pub struct LlamaCppChat {
     request_tx: mpsc::Sender<Request>,
     backend_tag: String,
+    prompt_style: ChatPromptStyle,
     max_tokens: usize,
     runtime_info: RuntimeInfo,
 }
@@ -112,7 +110,7 @@ impl LlamaCppChat {
             model = %config.model_path.display(),
             backend = crate::gpu_backend_name().unwrap_or("cpu"),
             n_gpu_layers = config.n_gpu_layers,
-            "loading Gemma 4 GGUF for chat"
+            "loading GGUF model for chat"
         );
 
         let (request_tx, mut request_rx) = mpsc::channel::<Request>(REQUEST_CHANNEL_DEPTH);
@@ -150,7 +148,8 @@ impl LlamaCppChat {
 
         Ok(Self {
             request_tx,
-            backend_tag: BACKEND_TAG.to_string(),
+            backend_tag: crate::backend::backend_tag_for(&config.model_path),
+            prompt_style: ChatPromptStyle::for_model(&config.model_path),
             max_tokens,
             runtime_info,
         })
@@ -165,12 +164,18 @@ impl LlamaCppChat {
     /// Human-readable summary of the active backend, offload, and thread counts.
     #[must_use]
     pub fn runtime_summary(&self) -> String {
-        let info = self.runtime_info;
+        let info = &self.runtime_info;
+        let device_part = info
+            .gpu_device
+            .as_deref()
+            .map(|d| format!(", device={d}"))
+            .unwrap_or_default();
         format!(
-            "backend={}, gpu_layers={}, gpu_offload={}, threads={}/{}",
+            "backend={}, gpu_layers={}, gpu_offload={}{}, threads={}/{}",
             crate::gpu_backend_name().unwrap_or("cpu"),
             info.n_gpu_layers,
             if info.gpu_offload_active { "yes" } else { "no" },
+            device_part,
             info.n_threads,
             info.n_threads_batch,
         )
@@ -180,7 +185,7 @@ impl LlamaCppChat {
 #[async_trait]
 impl Chat for LlamaCppChat {
     async fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
-        let prompt = render_gemma_prompt(messages);
+        let prompt = self.prompt_style.render(messages);
         let (responder, response_rx) = oneshot::channel();
         self.request_tx
             .try_send(Request {
@@ -190,28 +195,12 @@ impl Chat for LlamaCppChat {
             })
             .map_err(|_| LlmError::Cancelled)?;
         let raw = response_rx.await.map_err(|_| LlmError::Cancelled)??;
-        Ok(strip_gemma_end_marker(&raw))
+        Ok(strip_chat_markers(&raw))
     }
 
     fn name(&self) -> &str {
         &self.backend_tag
     }
-}
-
-/// Strip any leading Gemma 4 `<|channel>thought...<channel|>` block and
-/// trailing `<turn|>` / legacy `<end_of_turn>` stop markers if emitted as
-/// literal text.
-fn strip_gemma_end_marker(s: &str) -> String {
-    let body = if let Some(rest) = s.trim_start().strip_prefix("<|channel>thought") {
-        rest.split_once("<channel|>").map_or(s, |(_, after)| after)
-    } else {
-        s
-    };
-    body.trim()
-        .trim_end_matches("<turn|>")
-        .trim_end_matches("<end_of_turn>")
-        .trim()
-        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -239,18 +228,21 @@ impl Worker {
         // surface as `LlmError`s, which the console shows in its own
         // chrome.
         backend.void_logs();
-        let gpu_offload_active = config.n_gpu_layers > 0 && backend.supports_gpu_offload();
+        let (model_params, gpu_offload_active, selected_gpu) =
+            crate::configure_gpu_model_params(config.n_gpu_layers, &backend);
         let (n_threads, n_threads_batch) = crate::resolve_threads(config.n_threads);
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
         let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
             .map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
         let n_ctx = NonZeroU32::new(config.n_ctx).unwrap_or(NonZeroU32::new(2048).unwrap());
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
             .with_n_threads(n_threads)
-            .with_n_threads_batch(n_threads_batch);
+            .with_n_threads_batch(n_threads_batch)
+            .with_offload_kqv(gpu_offload_active)
+            .with_op_offload(gpu_offload_active);
         let info = RuntimeInfo {
             gpu_offload_active,
+            gpu_device: selected_gpu.map(|d| d.summary_label()),
             n_gpu_layers: config.n_gpu_layers,
             n_threads,
             n_threads_batch,
@@ -325,8 +317,9 @@ impl Worker {
         let max_total = (prompt_len + max_tokens).min(self.n_ctx) as i32;
 
         while n_cur < max_total {
+            // `llama_sampler_sample` already calls `llama_sampler_accept` internally;
+            // accepting twice double-counts tokens in the repeat-penalty sampler.
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-            sampler.accept(token);
             if vocab.is_eog(token) {
                 break;
             }
@@ -372,14 +365,18 @@ mod tests {
 
     #[test]
     fn end_marker_stripped() {
-        assert_eq!(strip_gemma_end_marker("hello<turn|>"), "hello");
-        assert_eq!(strip_gemma_end_marker("hello<turn|>\n"), "hello");
+        assert_eq!(strip_chat_markers("hello<turn|>"), "hello");
+        assert_eq!(strip_chat_markers("hello<turn|>\n"), "hello");
         assert_eq!(
-            strip_gemma_end_marker("<|channel>thought\nplan\n<channel|>SELECT 1;<turn|>"),
+            strip_chat_markers("<|channel>thought\nplan\n<channel|>SELECT 1;<turn|>"),
             "SELECT 1;"
         );
-        assert_eq!(strip_gemma_end_marker("hello<end_of_turn>"), "hello");
-        assert_eq!(strip_gemma_end_marker("hello<end_of_turn>\n"), "hello");
-        assert_eq!(strip_gemma_end_marker("hello"), "hello");
+        assert_eq!(
+            strip_chat_markers("<think>\nplan\n</think>\n\nSELECT 1;<|im_end|>"),
+            "SELECT 1;"
+        );
+        assert_eq!(strip_chat_markers("hello<end_of_turn>"), "hello");
+        assert_eq!(strip_chat_markers("hello<end_of_turn>\n"), "hello");
+        assert_eq!(strip_chat_markers("hello"), "hello");
     }
 }

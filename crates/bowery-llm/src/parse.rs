@@ -9,7 +9,7 @@
 
 use serde::Deserialize;
 
-use crate::backend::{LlmError, LlmVerdict, SUGGESTED_ACTIONS};
+use crate::backend::{Disposition, LlmError, LlmVerdict, SUGGESTED_ACTIONS};
 
 /// How much of an unparseable response to quote back in the error.
 ///
@@ -17,30 +17,41 @@ use crate::backend::{LlmError, LlmVerdict, SUGGESTED_ACTIONS};
 /// glance, bounded because it is model output and ends up in a log.
 const MAX_EXCERPT: usize = 240;
 
-/// Strip a reasoning model's `<think>…</think>` preamble.
+/// Strip a reasoning model's preamble before extracting JSON.
 ///
-/// Qwen3 — which is what the Pis run — thinks out loud before
-/// answering, and the thinking is prose. [`extract_json_object`] is
-/// deliberately lenient about framing, but a preamble that happens to
-/// contain a brace would hand it the wrong substring, and one that
-/// contains none makes it report that the model produced no JSON when
-/// what really happened is that it never got as far as answering.
+/// Handles both:
+/// - Qwen3 / Qwen3.5 `<think>…</think>` blocks
+/// - Gemma 4 `<|channel>thought…<channel|>` blocks
 ///
-/// The answer follows the *last* closing tag: the opening one is often
-/// injected by the chat template rather than generated, so keying on
-/// the close is the reliable half.
+/// Reasoning text is prose that can contain braces (fooling
+/// [`extract_json_object`]) or truncate before the JSON starts. The
+/// answer follows the *last* closing tag because the opening tag may be
+/// pre-filled by the prompt template.
 ///
-/// An opening tag with no close is its own diagnosis — generation
-/// stopped inside the preamble, which means `max_tokens` is too small
-/// for this model, and saying so beats reporting missing JSON.
+/// An opening tag with no close diagnoses `max_tokens` exhaustion
+/// inside the preamble rather than reporting generic missing JSON.
 fn without_reasoning(raw: &str) -> Result<&str, LlmError> {
-    const CLOSE: &str = "</think>";
-    if let Some(i) = raw.rfind(CLOSE) {
-        return Ok(&raw[i + CLOSE.len()..]);
+    const THINK_CLOSE: &str = "</think>";
+    const CHANNEL_OPEN: &str = "<|channel>thought";
+    const CHANNEL_CLOSE: &str = "<channel|>";
+
+    if let Some(i) = raw.rfind(THINK_CLOSE) {
+        return Ok(&raw[i + THINK_CLOSE.len()..]);
     }
     if raw.contains("<think>") {
         return Err(LlmError::BadResponse(format!(
             "model output was still inside its <think> preamble after {} chars; \
+             raise max_tokens or disable thinking: {}",
+            raw.chars().count(),
+            crate::prompt::sanitise(raw, MAX_EXCERPT)
+        )));
+    }
+    if let Some(i) = raw.rfind(CHANNEL_CLOSE) {
+        return Ok(&raw[i + CHANNEL_CLOSE.len()..]);
+    }
+    if raw.contains(CHANNEL_OPEN) {
+        return Err(LlmError::BadResponse(format!(
+            "model output was still inside its {CHANNEL_OPEN} preamble after {} chars; \
              raise max_tokens or disable thinking: {}",
             raw.chars().count(),
             crate::prompt::sanitise(raw, MAX_EXCERPT)
@@ -52,11 +63,11 @@ fn without_reasoning(raw: &str) -> Result<&str, LlmError> {
 #[derive(Debug, Deserialize)]
 struct Raw {
     suspicion: f32,
+    #[serde(default)]
+    disposition: Option<String>,
     rationale: String,
     #[serde(default)]
     suggested_actions: Vec<String>,
-    #[serde(default)]
-    whisper_query: String,
 }
 
 /// Parse the model's raw text output into a typed [`LlmVerdict`].
@@ -121,11 +132,17 @@ pub fn parse_verdict(raw: &str, backend_tag: &str) -> Result<LlmVerdict, LlmErro
     suggested_actions.sort();
     suggested_actions.dedup();
 
+    let disposition = parsed
+        .disposition
+        .as_deref()
+        .and_then(Disposition::parse)
+        .unwrap_or_else(|| Disposition::from_suspicion(suspicion));
+
     Ok(LlmVerdict {
         suspicion,
+        disposition,
         rationale: parsed.rationale.trim().to_string(),
         suggested_actions,
-        whisper_query: parsed.whisper_query.trim().to_string(),
         backend: backend_tag.to_string(),
     })
 }
@@ -150,18 +167,18 @@ mod tests {
     fn happy_path_parses_clean_json() {
         let raw = r#"{
             "suspicion": 0.85,
+            "disposition": "likely_malicious",
             "rationale": "Unsigned binary in /tmp invoked bash -i",
-            "suggested_actions": ["block_exec_by_inode", "kill_process"],
-            "whisper_query": "have peers seen this hash?"
+            "suggested_actions": ["block_exec_by_inode", "kill_process"]
         }"#;
         let v = parse_verdict(raw, "test").unwrap();
         assert_eq!(v.suspicion, 0.85);
+        assert_eq!(v.disposition, Disposition::LikelyMalicious);
         assert!(v.rationale.contains("Unsigned"));
         assert_eq!(
             v.suggested_actions,
             vec!["block_exec_by_inode", "kill_process"]
         );
-        assert_eq!(v.whisper_query, "have peers seen this hash?");
         assert_eq!(v.backend, "test");
     }
 
@@ -234,7 +251,19 @@ mod tests {
         let raw = r#"{"suspicion": 0.5, "rationale": "x"}"#;
         let v = parse_verdict(raw, "test").unwrap();
         assert!(v.suggested_actions.is_empty());
-        assert_eq!(v.whisper_query, "");
+        assert_eq!(v.disposition, Disposition::NeedsReview);
+
+        let benign = r#"{"suspicion": 0.1, "disposition": "BENIGN_ADMIN", "rationale": "ok"}"#;
+        assert_eq!(
+            parse_verdict(benign, "test").unwrap().disposition,
+            Disposition::BenignAdmin
+        );
+
+        let invalid = r#"{"suspicion": 0.9, "disposition": "bogus", "rationale": "bad"}"#;
+        assert_eq!(
+            parse_verdict(invalid, "test").unwrap().disposition,
+            Disposition::LikelyMalicious
+        );
     }
 
     #[test]
@@ -367,5 +396,21 @@ mod reasoning_tests {
         assert!(parse_verdict(OK_JSON, "test").is_ok());
         let fenced = format!("```json\n{OK_JSON}\n```");
         assert!(parse_verdict(&fenced, "test").is_ok());
+    }
+
+    #[test]
+    fn gemma4_thought_channel_is_stripped() {
+        let raw = format!("<|channel>thought\nLet me inspect {{foo}}.\n<channel|>{OK_JSON}");
+        let v = parse_verdict(&raw, "test").expect("must parse after channel close");
+        assert!((v.suspicion - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unfinished_gemma4_thought_channel_reports_max_tokens() {
+        let raw = "<|channel>thought\nStill reasoning about the event";
+        let err = parse_verdict(raw, "test").expect_err("must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("max_tokens"), "got: {msg}");
+        assert!(msg.contains("<|channel>thought"), "got: {msg}");
     }
 }

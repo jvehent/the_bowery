@@ -15,9 +15,15 @@
 //!    `allowed_actions` to opt in.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Component;
 use std::sync::OnceLock;
 use std::time::SystemTime;
+
+/// Default TTL for [`Action::QuarantineHost`] when not specified (15 minutes).
+pub const DEFAULT_QUARANTINE_TTL_SECS: u64 = 900;
+/// Hard ceiling for [`Action::QuarantineHost`] TTL (1 hour).
+pub const MAX_QUARANTINE_TTL_SECS: u64 = 3600;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -81,11 +87,17 @@ pub enum Action {
         path: String,
         episode_id: String,
     },
-    // Future variants — keep this comment up to date as Phase 7
-    // progresses:
-    //   BlockOpen      { path: PathBuf,    ttl: Duration }
-    //   BlockConnect   { addr: IpAddr,     port: u16, ttl: Duration }
-    //   QuarantineHost { ttl: Duration }
+    /// Block outbound TCP/UDP connections to `addr` (and `port`, or all
+    /// ports when `port == 0`) via the `lsm/socket_connect` kernel hook.
+    BlockConnect {
+        addr: IpAddr,
+        port: u16,
+        episode_id: String,
+    },
+    /// Quarantine the host's outbound network connections for `ttl_secs`
+    /// while preserving loopback, the agent's own TGID, configured mesh/whisper
+    /// ports, and operator allowlisted IPs.
+    QuarantineHost { ttl_secs: u64, episode_id: String },
 }
 
 impl Action {
@@ -97,6 +109,8 @@ impl Action {
             Action::KillProcess { .. } => "kill_process",
             Action::BlockExec { .. } => "block_exec",
             Action::BlockExecByInode { .. } => "block_exec_by_inode",
+            Action::BlockConnect { .. } => "block_connect",
+            Action::QuarantineHost { .. } => "quarantine_host",
         }
     }
 
@@ -104,7 +118,34 @@ impl Action {
     /// policy parsing to reject typos in `allowed_actions` early.
     #[must_use]
     pub const fn known_ids() -> &'static [&'static str] {
-        &["kill_process", "block_exec", "block_exec_by_inode"]
+        &[
+            "kill_process",
+            "block_exec",
+            "block_exec_by_inode",
+            "block_connect",
+            "quarantine_host",
+        ]
+    }
+
+    /// Construct a [`Action::BlockConnect`] action for a remote IP and optional port.
+    /// `port == 0` blocks all ports on `addr`.
+    #[must_use]
+    pub fn block_connect(addr: IpAddr, port: u16, episode_id: impl Into<String>) -> Self {
+        Self::BlockConnect {
+            addr,
+            port,
+            episode_id: episode_id.into(),
+        }
+    }
+
+    /// Construct a [`Action::QuarantineHost`] action with `ttl_secs` clamped
+    /// to `1..=MAX_QUARANTINE_TTL_SECS`.
+    #[must_use]
+    pub fn quarantine_host(ttl_secs: u64, episode_id: impl Into<String>) -> Self {
+        Self::QuarantineHost {
+            ttl_secs: ttl_secs.clamp(1, MAX_QUARANTINE_TTL_SECS),
+            episode_id: episode_id.into(),
+        }
     }
 
     /// Construct an unpinned `KillProcess` action (used in tests and
@@ -255,12 +296,39 @@ pub fn from_id(id: &str, episode_id: &str, pid: Option<u32>, comm: Option<&str>)
             comm: comm?.to_string(),
             episode_id: episode_id.to_string(),
         }),
-        // `block_exec_by_inode` is deliberately absent: it needs a path
-        // to stat, and resolving one here would mean trusting whatever
-        // string reached this function. Callers build it with
-        // `block_exec_by_inode_for`, which is where the refusal to
-        // unexecutable a critical system binary lives.
+        "quarantine_host" => Some(Action::quarantine_host(
+            DEFAULT_QUARANTINE_TTL_SECS,
+            episode_id,
+        )),
+        // `block_exec_by_inode` and `block_connect` are deliberately absent:
+        // they need a verified path or remote IpAddr from observed telemetry.
+        // Callers build them directly (e.g., `block_exec_by_inode_for`,
+        // `Action::block_connect`) so untrusted strings are never guessed.
         _ => None,
+    }
+}
+
+/// Returns `true` for addresses that must never be added to `BLOCKED_ADDRS_*`:
+/// loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), multicast,
+/// and link-local addresses (`169.254.0.0/16`, `fe80::/10`).
+#[must_use]
+pub fn is_protected_network_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                        || v4.is_link_local()
+                })
+        }
     }
 }
 

@@ -77,6 +77,8 @@ pub(crate) struct PipelineContext {
     // -- LLM + mesh ---------------------------------------------------
     pub llm_submitter: Submitter,
     pub llm_threshold: f32,
+    pub role_summary: Arc<std::sync::RwLock<String>>,
+    pub bundler: Arc<crate::bundler::AlertBundler>,
     pub whisper_threshold: f32,
     pub whisper_qa_tx: mpsc::Sender<WhisperQaTrigger>,
     pub claims: Option<crate::corroboration::ClaimSink>,
@@ -93,6 +95,10 @@ pub(crate) struct PipelineContext {
     pub beacons: Option<Arc<bowery_analysis::BeaconTracker>>,
     pub honeytokens: Option<Arc<crate::honeytokens::HoneytokenManager>>,
     pub edge_tap: Option<crate::edge::EdgeEventTap>,
+    pub herd_store: Option<crate::herd::HerdBlockStore>,
+    pub response_engine: Option<Arc<dyn bowery_response::ResponseEngine>>,
+    pub audit_sink: Option<Arc<dyn bowery_response::AuditSink>>,
+    pub identity: Option<Arc<bowery_crypto::Identity>>,
 }
 
 impl std::fmt::Debug for PipelineContext {
@@ -224,13 +230,16 @@ async fn process_event(ctx: &PipelineContext, mut event: Event) {
         Event::FileChange(change) => {
             process_file_change(ctx, change).await;
         }
-        Event::ModuleLoad(m) => process_module_load(ctx, &m),
+        Event::ModuleLoad(m) => process_module_load(ctx, &m).await,
         Event::Ptrace(t) => process_ptrace(ctx, &t).await,
         Event::NetworkConnect(conn) => {
             process_network_connect(ctx, &conn).await;
         }
         Event::FileOpen(open) => {
             process_file_open(ctx, &open, matched_ht_open).await;
+        }
+        Event::FileMut(fmut) => {
+            process_file_mut(ctx, &fmut).await;
         }
         // Both are recorded above and have no analyzer path. A fork is
         // attribution for something that execs later, not an
@@ -383,22 +392,23 @@ async fn process_ptrace(ctx: &PipelineContext, t: &bowery_events::Ptrace) {
         "process injection attempt"
     );
     let episode_id = format!("inject-{}-{}", t.pid, current_unix_ms());
+    let summary = format!(
+        "{} (pid {}) issued ptrace {request} against pid {} and is not a packaged \
+         debugger. Code injected this way inherits the identity of the process it \
+         lands in, so every provenance and lineage check here would keep vouching \
+         for that process afterwards — which is what makes this worth reading even \
+         though the target may be entirely ordinary{note}",
+        exe_str.as_deref().unwrap_or(&t.comm),
+        t.pid,
+        t.target_pid
+    );
     let alert = crate::alert_builder::AlertBuilder::new(
         ctx.originator_fp,
         &ctx.backend_label,
         bowery_analysis::injection::RULE_ID,
         episode_id.clone(),
         0.9,
-        format!(
-            "{} (pid {}) issued ptrace {request} against pid {} and is not a packaged \
-             debugger. Code injected this way inherits the identity of the process it \
-             lands in, so every provenance and lineage check here would keep vouching \
-             for that process afterwards — which is what makes this worth reading even \
-             though the target may be entirely ordinary{note}",
-            exe_str.as_deref().unwrap_or(&t.comm),
-            t.pid,
-            t.target_pid
-        ),
+        summary.clone(),
     )
     .subject(exe_str.clone().unwrap_or_else(|| t.comm.clone()))
     .context(vec![
@@ -411,9 +421,41 @@ async fn process_ptrace(ctx: &PipelineContext, t: &bowery_events::Ptrace) {
     let appended = ctx.inbox.append(alert);
     if appended.stored() {
         let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-            episode_id,
+            episode_id: episode_id.clone(),
             suspicion: 0.9,
         });
+        submit_in_place_triage(
+            ctx,
+            InPlaceTriage {
+                rule_id: bowery_analysis::injection::RULE_ID,
+                episode_id: &episode_id,
+                suspicion: 0.9,
+                why: &summary,
+                subject: Some(exe_str.clone().unwrap_or_else(|| t.comm.clone())),
+                pid: Some(t.pid),
+                ppid: None,
+                exe_path: exe.clone(),
+                comm: Some(t.comm.clone()),
+                extra: vec![
+                    ("target_pid".to_string(), t.target_pid.to_string()),
+                    ("request".to_string(), request.to_string()),
+                ],
+            },
+        )
+        .await;
+        maybe_emit_bundle(
+            ctx,
+            crate::bundler::BundleObservation {
+                episode_id,
+                rule_id: bowery_analysis::injection::RULE_ID.to_string(),
+                suspicion: 0.9,
+                summary: format!("ptrace {request} against pid {}", t.target_pid),
+                pid: Some(t.pid),
+                exe_path: exe_str,
+                ts: std::time::Instant::now(),
+            },
+        )
+        .await;
     }
 }
 
@@ -431,7 +473,7 @@ async fn process_ptrace(ctx: &PipelineContext, t: &bowery_events::Ptrace) {
 /// load is the last moment anything here is trustworthy about it.
 use bowery_analysis::kmod::RULE_ID as MODULE_RULE_ID;
 
-fn process_module_load(ctx: &PipelineContext, m: &bowery_events::ModuleLoad) {
+async fn process_module_load(ctx: &PipelineContext, m: &bowery_events::ModuleLoad) {
     let Some(reason) = m.taint_reason() else {
         return;
     };
@@ -445,16 +487,22 @@ fn process_module_load(ctx: &PipelineContext, m: &bowery_events::ModuleLoad) {
         "untrusted kernel module loaded"
     );
     let episode_id = format!("mod-{}-{}", m.name, current_unix_ms());
+    let summary = format!(
+        "kernel module `{}` was loaded by {} (pid {}) and is {reason}. A module runs in \
+         kernel context: it can hide processes, files and sockets from every other \
+         detection here, including the probe that reported it, so this is the last \
+         point at which anything this agent says about it can be trusted. A stock host \
+         loads only in-tree signed modules, so this is either a driver someone \
+         installed deliberately or something that should not be there",
+        m.name, m.comm, m.pid
+    );
     let alert = crate::alert_builder::AlertBuilder::new(
         ctx.originator_fp,
         &ctx.backend_label,
         bowery_analysis::kmod::RULE_ID,
         episode_id.clone(),
         0.95,
-        format!(
-            "kernel module `{}` was loaded by {} (pid {}) and is {reason}. A module runs in              kernel context: it can hide processes, files and sockets from every other              detection here, including the probe that reported it, so this is the last              point at which anything this agent says about it can be trusted. A stock host              loads only in-tree signed modules, so this is either a driver someone              installed deliberately or something that should not be there",
-            m.name, m.comm, m.pid
-        ),
+        summary.clone(),
     )
     .subject(m.name.clone())
     .context(vec![
@@ -468,12 +516,45 @@ fn process_module_load(ctx: &PipelineContext, m: &bowery_events::ModuleLoad) {
     let appended = ctx.inbox.append(alert);
     if appended.stored() {
         let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-            episode_id,
+            episode_id: episode_id.clone(),
             suspicion: 0.95,
         });
+        submit_in_place_triage(
+            ctx,
+            InPlaceTriage {
+                rule_id: bowery_analysis::kmod::RULE_ID,
+                episode_id: &episode_id,
+                suspicion: 0.95,
+                why: &summary,
+                subject: Some(m.name.clone()),
+                pid: (m.pid > 0).then_some(m.pid),
+                ppid: None,
+                exe_path: None,
+                comm: Some(m.comm.clone()),
+                extra: vec![
+                    ("module".to_string(), m.name.clone()),
+                    ("taint_reason".to_string(), reason.to_string()),
+                ],
+            },
+        )
+        .await;
+        maybe_emit_bundle(
+            ctx,
+            crate::bundler::BundleObservation {
+                episode_id,
+                rule_id: bowery_analysis::kmod::RULE_ID.to_string(),
+                suspicion: 0.95,
+                summary: format!("loaded kernel module {} ({reason})", m.name),
+                pid: (m.pid > 0).then_some(m.pid),
+                exe_path: Some(m.name.clone()),
+                ts: std::time::Instant::now(),
+            },
+        )
+        .await;
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn process_network_connect(ctx: &PipelineContext, conn: &bowery_events::NetworkConnect) {
     if conn.direction != bowery_events::NetDirection::Outbound {
         if let Some(claims) = ctx.claims.as_ref()
@@ -546,7 +627,7 @@ async fn process_network_connect(ctx: &PipelineContext, conn: &bowery_events::Ne
                 bowery_analysis::beacon::RULE_ID,
                 episode_id.clone(),
                 0.85,
-                why,
+                why.clone(),
             )
             .subject(format!("{}:{}", beacon.dst_addr, beacon.dst_port))
             .context(vec![
@@ -560,9 +641,54 @@ async fn process_network_connect(ctx: &PipelineContext, conn: &bowery_events::Ne
             let appended = ctx.inbox.append(alert);
             if appended.stored() {
                 let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-                    episode_id,
+                    episode_id: episode_id.clone(),
                     suspicion: 0.85,
                 });
+                let conn_pid = (conn.pid > 0).then_some(conn.pid);
+                let conn_exe = conn_pid.and_then(bowery_events::enrich::pid_exe_path);
+                let conn_exe_str = conn_exe.as_ref().map(|p| p.display().to_string());
+                let dst_label = format!("{}:{}", beacon.dst_addr, beacon.dst_port);
+                submit_in_place_triage(
+                    ctx,
+                    InPlaceTriage {
+                        rule_id: bowery_analysis::beacon::RULE_ID,
+                        episode_id: &episode_id,
+                        suspicion: 0.85,
+                        why: &why,
+                        subject: Some(dst_label.clone()),
+                        pid: conn_pid,
+                        ppid: None,
+                        exe_path: conn_exe,
+                        comm: (!conn.comm.is_empty()).then(|| conn.comm.clone()),
+                        extra: vec![
+                            ("remote_addr".to_string(), beacon.dst_addr.clone()),
+                            ("remote_port".to_string(), beacon.dst_port.to_string()),
+                            (
+                                "interval_s".to_string(),
+                                beacon.interval.as_secs().to_string(),
+                            ),
+                            (
+                                "jitter_pct".to_string(),
+                                format!("{:.0}", beacon.jitter * 100.0),
+                            ),
+                            ("connections".to_string(), beacon.samples.to_string()),
+                        ],
+                    },
+                )
+                .await;
+                maybe_emit_bundle(
+                    ctx,
+                    crate::bundler::BundleObservation {
+                        episode_id,
+                        rule_id: bowery_analysis::beacon::RULE_ID.to_string(),
+                        suspicion: 0.85,
+                        summary: format!("beaconing to {dst_label}"),
+                        pid: conn_pid,
+                        exe_path: conn_exe_str.or(Some(dst_label)),
+                        ts: std::time::Instant::now(),
+                    },
+                )
+                .await;
             }
         }
     }
@@ -700,6 +826,286 @@ async fn hash_and_classify(
 }
 
 #[allow(clippy::too_many_lines)] // one linear scoring path
+/// Read up to 4 KiB of each candidate regular file (refusing symlinks on
+/// Unix via `O_NOFOLLOW`) and return paths whose Shannon entropy meets
+/// [`bowery_analysis::mass_write::HIGH_ENTROPY_THRESHOLD`].
+fn sample_high_entropy_files(candidates: &[String]) -> Vec<String> {
+    use std::io::Read as _;
+    let mut hits = Vec::new();
+    for p in candidates {
+        let Ok(md) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !md.is_file() || md.len() < 256 {
+            continue;
+        }
+        let Ok(mut f) = bowery_platform::open_nofollow_read(std::path::Path::new(p)) else {
+            continue;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(n) = f.read(&mut buf) else {
+            continue;
+        };
+        if n >= 256
+            && bowery_analysis::mass_write::shannon_entropy(&buf[..n])
+                >= bowery_analysis::mass_write::HIGH_ENTROPY_THRESHOLD
+        {
+            hits.push(p.clone());
+        }
+    }
+    hits
+}
+
+/// Score kernel-observed file mutations (`rename`, `unlink`, set-id `chmod`).
+#[allow(clippy::too_many_lines)]
+async fn process_file_mut(ctx: &PipelineContext, fmut: &bowery_events::FileMut) {
+    use bowery_events::FileMutOp;
+    let path = fmut.path.display().to_string();
+    let now = std::time::Instant::now();
+
+    // 1. Mass rename / unlink wiper tracking.
+    if let Some(mass) = ctx.mass_writes.as_ref() {
+        match fmut.op {
+            FileMutOp::Rename => {
+                if let Some(burst) = mass.observe_rename(fmut.pid, &path, now) {
+                    let rule_id = bowery_analysis::mass_write::MASS_RENAME_RULE_ID;
+                    ctx.detections.record(rule_id);
+                    let episode_id = format!("file-{rule_id}-{}", current_unix_ms());
+                    let why = format!(
+                        "process {} (pid {}) renamed {} files across {} directories into `.{}` \
+                         (possible ransomware). Samples: {}",
+                        fmut.comm,
+                        fmut.pid,
+                        burst.files,
+                        burst.dirs,
+                        burst.extension,
+                        burst
+                            .samples
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                    let appended = ctx.inbox.append(
+                        crate::alert_builder::AlertBuilder::new(
+                            ctx.originator_fp,
+                            &ctx.backend_label,
+                            rule_id,
+                            episode_id.clone(),
+                            0.95,
+                            why.clone(),
+                        )
+                        .subject(path.clone())
+                        .build(),
+                    );
+                    if appended.stored() {
+                        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+                            episode_id: episode_id.clone(),
+                            suspicion: 0.95,
+                        });
+                        submit_in_place_triage(
+                            ctx,
+                            InPlaceTriage {
+                                rule_id,
+                                episode_id: &episode_id,
+                                suspicion: 0.95,
+                                why: &why,
+                                subject: Some(path.clone()),
+                                pid: Some(fmut.pid),
+                                ppid: None,
+                                exe_path: None,
+                                comm: Some(fmut.comm.clone()),
+                                extra: vec![("file".to_string(), path.clone())],
+                            },
+                        )
+                        .await;
+                        maybe_emit_bundle(
+                            ctx,
+                            crate::bundler::BundleObservation {
+                                episode_id,
+                                rule_id: rule_id.to_string(),
+                                suspicion: 0.95,
+                                summary: format!("mass rename touching {path}"),
+                                pid: Some(fmut.pid),
+                                exe_path: Some(path.clone()),
+                                ts: std::time::Instant::now(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            FileMutOp::Unlink => {
+                if let Some(burst) = mass.observe_unlink(fmut.pid, &path, now) {
+                    let rule_id = bowery_analysis::mass_write::MASS_UNLINK_RULE_ID;
+                    ctx.detections.record(rule_id);
+                    let episode_id = format!("file-{rule_id}-{}", current_unix_ms());
+                    let why = format!(
+                        "process {} (pid {}) unlinked {} files across {} directories (possible wiper \
+                         or destructive cleanup). Samples: {}",
+                        fmut.comm,
+                        fmut.pid,
+                        burst.files,
+                        burst.dirs,
+                        burst
+                            .samples
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                    let appended = ctx.inbox.append(
+                        crate::alert_builder::AlertBuilder::new(
+                            ctx.originator_fp,
+                            &ctx.backend_label,
+                            rule_id,
+                            episode_id.clone(),
+                            0.92,
+                            why.clone(),
+                        )
+                        .subject(path.clone())
+                        .build(),
+                    );
+                    if appended.stored() {
+                        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+                            episode_id: episode_id.clone(),
+                            suspicion: 0.92,
+                        });
+                        submit_in_place_triage(
+                            ctx,
+                            InPlaceTriage {
+                                rule_id,
+                                episode_id: &episode_id,
+                                suspicion: 0.92,
+                                why: &why,
+                                subject: Some(path.clone()),
+                                pid: Some(fmut.pid),
+                                ppid: None,
+                                exe_path: None,
+                                comm: Some(fmut.comm.clone()),
+                                extra: vec![("file".to_string(), path.clone())],
+                            },
+                        )
+                        .await;
+                        maybe_emit_bundle(
+                            ctx,
+                            crate::bundler::BundleObservation {
+                                episode_id,
+                                rule_id: rule_id.to_string(),
+                                suspicion: 0.92,
+                                summary: format!("mass unlink touching {path}"),
+                                pid: Some(fmut.pid),
+                                exe_path: Some(path.clone()),
+                                ts: std::time::Instant::now(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            FileMutOp::ChmodSetid => {}
+        }
+    }
+
+    // 2. Targeted watch rules (rename over watched path, sensitive unlink, set-id chmod).
+    let hit = match fmut.op {
+        FileMutOp::Rename => bowery_analysis::file_watch::classify(&path),
+        FileMutOp::Unlink => bowery_analysis::file_watch::classify_unlink(&path),
+        FileMutOp::ChmodSetid => {
+            bowery_analysis::file_watch::classify_chmod_setid(&path, fmut.mode)
+        }
+    };
+    let Some(hit) = hit else {
+        return;
+    };
+
+    let exe = bowery_events::enrich::pid_exe_path(fmut.pid)
+        .or_else(|| ctx.procs.exe_at(fmut.pid, fmut.ts));
+    let (_, provenance) = hash_and_classify(ctx, exe.as_ref()).await;
+    let exe_str = exe.as_ref().map(|p| p.display().to_string());
+
+    if bowery_analysis::file_watch::reader_is_sanctioned(&hit, exe_str.as_deref(), provenance) {
+        return;
+    }
+    if fmut.op == FileMutOp::ChmodSetid
+        && ctx.packages.transaction_active()
+        && provenance == bowery_analysis::provenance::Provenance::PackagedIntact
+    {
+        return;
+    }
+    let folded = match ctx
+        .suppressor
+        .observe(hit.rule_id, &path, exe_str.as_deref(), now)
+    {
+        bowery_analysis::SuppressDecision::Suppress => return,
+        bowery_analysis::SuppressDecision::Report { folded } => folded,
+    };
+    let note = bowery_analysis::suppress::folded_note(folded, ctx.suppress_window);
+    ctx.detections.record(hit.rule_id);
+    let episode_id = format!("fmut-{}-{}", hit.rule_id, current_unix_ms());
+    let why = format!(
+        "{} (pid {}, exe {}) performed {} on {path}: {}{note}",
+        fmut.comm,
+        fmut.pid,
+        exe_str.as_deref().unwrap_or("<unresolved>"),
+        fmut.op.label(),
+        hit.why,
+    );
+    let appended = ctx.inbox.append(
+        crate::alert_builder::AlertBuilder::new(
+            ctx.originator_fp,
+            &ctx.backend_label,
+            hit.rule_id,
+            episode_id.clone(),
+            hit.severity,
+            why.clone(),
+        )
+        .subject(path.clone())
+        .build(),
+    );
+    if appended.stored() {
+        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+            episode_id: episode_id.clone(),
+            suspicion: hit.severity,
+        });
+        submit_in_place_triage(
+            ctx,
+            InPlaceTriage {
+                rule_id: hit.rule_id,
+                episode_id: &episode_id,
+                suspicion: hit.severity,
+                why: &why,
+                subject: Some(path.clone()),
+                pid: Some(fmut.pid),
+                ppid: None,
+                exe_path: exe,
+                comm: Some(fmut.comm.clone()),
+                extra: vec![
+                    ("file".to_string(), path.clone()),
+                    ("op".to_string(), fmut.op.label().to_string()),
+                ],
+            },
+        )
+        .await;
+        maybe_emit_bundle(
+            ctx,
+            crate::bundler::BundleObservation {
+                episode_id,
+                rule_id: hit.rule_id.to_string(),
+                suspicion: hit.severity,
+                summary: format!("{} on {path}", fmut.op.label()),
+                pid: Some(fmut.pid),
+                exe_path: exe_str,
+                ts: std::time::Instant::now(),
+            },
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn process_file_open(
     ctx: &PipelineContext,
     open: &bowery_events::FileOpen,
@@ -719,33 +1125,133 @@ async fn process_file_open(
     // looks for produces an alert.
     if !open.sensitive_read
         && let Some(mass) = ctx.mass_writes.as_ref()
-        && let Some(finding) = mass.observe(open.pid, &path, std::time::Instant::now())
-        && let Some((rule_id, why)) = impact_finding_to_report(ctx, open, &finding).await
     {
-        ctx.detections.record(rule_id);
-        let episode_id = format!("file-{rule_id}-{}", current_unix_ms());
-        let alert = crate::alert_builder::AlertBuilder::new(
-            ctx.originator_fp,
-            &ctx.backend_label,
-            rule_id,
-            episode_id.clone(),
-            0.95,
-            why,
-        )
-        .subject(path.clone())
-        .context(file_open_context(
-            open,
-            bowery_events::enrich::pid_exe_path(open.pid)
-                .map(|p| p.display().to_string())
-                .as_deref(),
-        ))
-        .build();
-        let appended = ctx.inbox.append(alert);
-        if appended.stored() {
-            let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-                episode_id,
-                suspicion: 0.95,
-            });
+        let now = std::time::Instant::now();
+        if let Some(finding) = mass.observe(open.pid, &path, now)
+            && let Some((rule_id, why)) = impact_finding_to_report(ctx, open, &finding).await
+        {
+            ctx.detections.record(rule_id);
+            let episode_id = format!("file-{rule_id}-{}", current_unix_ms());
+            let exe_opt = bowery_events::enrich::pid_exe_path(open.pid);
+            let exe_str_opt = exe_opt.as_ref().map(|p| p.display().to_string());
+            let alert = crate::alert_builder::AlertBuilder::new(
+                ctx.originator_fp,
+                &ctx.backend_label,
+                rule_id,
+                episode_id.clone(),
+                0.95,
+                why.clone(),
+            )
+            .subject(path.clone())
+            .context(file_open_context(open, exe_str_opt.as_deref()))
+            .build();
+            let appended = ctx.inbox.append(alert);
+            if appended.stored() {
+                let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+                    episode_id: episode_id.clone(),
+                    suspicion: 0.95,
+                });
+                submit_in_place_triage(
+                    ctx,
+                    InPlaceTriage {
+                        rule_id,
+                        episode_id: &episode_id,
+                        suspicion: 0.95,
+                        why: &why,
+                        subject: Some(path.clone()),
+                        pid: Some(open.pid),
+                        ppid: None,
+                        exe_path: exe_opt,
+                        comm: Some(open.comm.clone()),
+                        extra: vec![("file".to_string(), path.clone())],
+                    },
+                )
+                .await;
+                maybe_emit_bundle(
+                    ctx,
+                    crate::bundler::BundleObservation {
+                        episode_id,
+                        rule_id: rule_id.to_string(),
+                        suspicion: 0.95,
+                        summary: format!("mass write impact on {path}"),
+                        pid: Some(open.pid),
+                        exe_path: exe_str_opt,
+                        ts: std::time::Instant::now(),
+                    },
+                )
+                .await;
+            }
+        } else if let Some(candidates) = mass.observe_inplace_write_candidates(open.pid, &path, now)
+        {
+            let high_ent =
+                tokio::task::spawn_blocking(move || sample_high_entropy_files(&candidates))
+                    .await
+                    .unwrap_or_default();
+            if high_ent.len() >= 6 {
+                let rule_id = bowery_analysis::mass_write::HIGH_ENTROPY_RULE_ID;
+                ctx.detections.record(rule_id);
+                let episode_id = format!("file-{rule_id}-{}", current_unix_ms());
+                let why = format!(
+                    "process {} (pid {}) wrote {} non-compressed files across multiple directories \
+                     with Shannon entropy >= {:.1} bits/byte (possible in-place ransomware). Samples: {}",
+                    open.comm,
+                    open.pid,
+                    high_ent.len(),
+                    bowery_analysis::mass_write::HIGH_ENTROPY_THRESHOLD,
+                    high_ent
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                let alert = crate::alert_builder::AlertBuilder::new(
+                    ctx.originator_fp,
+                    &ctx.backend_label,
+                    rule_id,
+                    episode_id.clone(),
+                    0.93,
+                    why.clone(),
+                )
+                .subject(path.clone())
+                .build();
+                let appended = ctx.inbox.append(alert);
+                if appended.stored() {
+                    let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+                        episode_id: episode_id.clone(),
+                        suspicion: 0.93,
+                    });
+                    submit_in_place_triage(
+                        ctx,
+                        InPlaceTriage {
+                            rule_id,
+                            episode_id: &episode_id,
+                            suspicion: 0.93,
+                            why: &why,
+                            subject: Some(path.clone()),
+                            pid: Some(open.pid),
+                            ppid: None,
+                            exe_path: None,
+                            comm: Some(open.comm.clone()),
+                            extra: vec![("file".to_string(), path.clone())],
+                        },
+                    )
+                    .await;
+                    maybe_emit_bundle(
+                        ctx,
+                        crate::bundler::BundleObservation {
+                            episode_id,
+                            rule_id: rule_id.to_string(),
+                            suspicion: 0.93,
+                            summary: format!("high-entropy writes touching {path}"),
+                            pid: Some(open.pid),
+                            exe_path: Some(path.clone()),
+                            ts: std::time::Instant::now(),
+                        },
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -1015,6 +1521,8 @@ async fn process_file_open(
         .with_exe_start_ticks(open_start_ticks)
         .with_exe_proc_inode(open_proc_inode)
         .with_exe_file_inode(open_proc_inode)
+        .with_role_summary(crate::agent::current_role_summary(&ctx.role_summary))
+        .with_recent_events(fetch_recent_events(ctx, open.pid, None).await)
         .with_subject(path.clone())
         .refining_in_place();
         if let Some(exe) = exe.as_ref() {
@@ -1043,6 +1551,25 @@ async fn process_file_open(
                 reason: reason.into(),
             });
         }
+    }
+    if appended.stored() && housekeeping.is_none() {
+        maybe_emit_bundle(
+            ctx,
+            crate::bundler::BundleObservation {
+                episode_id: episode_id.clone(),
+                rule_id: hit.rule_id.to_string(),
+                suspicion: severity,
+                summary: format!(
+                    "{} {}",
+                    if open.sensitive_read { "read" } else { "write" },
+                    path
+                ),
+                pid: Some(open.pid),
+                exe_path: exe.as_ref().map(|p| p.display().to_string()),
+                ts: std::time::Instant::now(),
+            },
+        )
+        .await;
     }
 
     // Ask the neighbourhood whether this is just what the fleet does.
@@ -1623,6 +2150,100 @@ async fn process_exec(
     // Phase 3 ordering: build the episode and analyze BEFORE upserting,
     // so the ctx.baseline scorer sees the prior history (count = 0 for a
     // first-time exec, not 1).
+    if let (Some(sha), Some(herd_store)) = (sha_opt, ctx.herd_store.as_ref())
+        && let Some(active) = herd_store.get(&sha)
+    {
+        ctx.detections.record(crate::herd::RULE_BLOCKED);
+        let sha_hex = hex::encode(sha);
+        let exe_str = exec
+            .exe_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let why = format!(
+            "executable {} ({}) matched an active mesh herd-immunity block from {} ({} witness(es), episode {})",
+            if exe_str.is_empty() {
+                &exec.comm
+            } else {
+                &exe_str
+            },
+            &sha_hex[..16],
+            &active.originator_fp_hex[..16.min(active.originator_fp_hex.len())],
+            active.witness_count,
+            active.episode_id,
+        );
+        let alert = crate::alert_builder::AlertBuilder::new(
+            ctx.originator_fp,
+            &ctx.backend_label,
+            crate::herd::RULE_BLOCKED,
+            episode.id.clone(),
+            0.95,
+            why,
+        )
+        .subject(exe_str.clone())
+        .exe_sha256_hex(sha_hex)
+        .build();
+        let appended = ctx.inbox.append(alert);
+        if appended.stored() {
+            let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+                episode_id: episode.id.clone(),
+                suspicion: 0.95,
+            });
+        }
+        if let (Some(engine), Some(audit_sink), Some(identity)) = (
+            ctx.response_engine.as_ref(),
+            ctx.audit_sink.as_ref(),
+            ctx.identity.as_ref(),
+        ) {
+            let mut actions = Vec::new();
+            if let Some((dev, ino)) = exe_file_inode
+                && let Some(a) = bowery_response::action::block_exec_by_resolved_inode(
+                    dev,
+                    ino,
+                    &exe_str,
+                    &episode.id,
+                )
+            {
+                actions.push(a);
+            }
+            actions.push(bowery_response::Action::kill_process_verified(
+                exec.pid,
+                &episode.id,
+                exe_start_ticks,
+                exe_proc_inode,
+            ));
+            for action in actions {
+                let engine = engine.clone();
+                let audit_sink = audit_sink.clone();
+                let identity = identity.clone();
+                let events_tx = ctx.events_tx.clone();
+                let ep = episode.id.clone();
+                tokio::spawn(async move {
+                    let id = action.id();
+                    let engine_name = engine.name();
+                    let outcome = match engine.execute(&action).await {
+                        Ok(o) => o,
+                        Err(e) => bowery_response::ActionOutcome::failed(e.to_string()),
+                    };
+                    let _ = events_tx.send(AgentEvent::ActionAttempted {
+                        episode_id: ep.clone(),
+                        action_id: id,
+                        outcome: outcome.clone(),
+                    });
+                    bowery_response::audit::record(
+                        &audit_sink,
+                        &identity,
+                        engine_name,
+                        &ep,
+                        action,
+                        outcome,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
     let analyzer_for_call = ctx.analyzer.clone();
     let episode_for_call = episode.clone();
     let verdict = match tokio::task::spawn_blocking(move || match sha_opt {
@@ -2046,7 +2667,12 @@ async fn process_exec(
         .with_exe_comm(exec.comm.clone())
         .with_exe_start_ticks(exe_start_ticks)
         .with_exe_proc_inode(exe_proc_inode)
-        .with_exe_file_inode(exe_file_inode.or(exe_proc_inode));
+        .with_exe_file_inode(exe_file_inode.or(exe_proc_inode))
+        .with_role_summary(crate::agent::current_role_summary(&ctx.role_summary));
+    if verdict.suspicion >= ctx.llm_threshold || verdict.suspicion >= ctx.whisper_threshold {
+        llm_ctx =
+            llm_ctx.with_recent_events(fetch_recent_events(ctx, exec.pid, Some(exec.ppid)).await);
+    }
     if let Some(sha) = sha_opt.as_ref() {
         llm_ctx = llm_ctx.with_exe_sha256(sha);
     }
@@ -2112,13 +2738,184 @@ async fn process_exec(
         let appended = ctx.inbox.append(alert);
         if appended.stored() {
             let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
-                episode_id,
+                episode_id: episode_id.clone(),
                 suspicion,
             });
+            maybe_emit_bundle(
+                ctx,
+                crate::bundler::BundleObservation {
+                    episode_id,
+                    rule_id: leading_rule_id(&verdict).clone(),
+                    suspicion,
+                    summary: leading_rule_message(&verdict)
+                        .unwrap_or_else(|| "suspicious exec".to_string()),
+                    pid: Some(exec.pid),
+                    exe_path: exec.exe_path.as_ref().map(|p| p.display().to_string()),
+                    ts: std::time::Instant::now(),
+                },
+            )
+            .await;
         }
     }
 
     let _ = ctx.events_tx.send(AgentEvent::EpisodeAnalyzed { verdict });
+}
+
+struct InPlaceTriage<'a> {
+    rule_id: &'static str,
+    episode_id: &'a str,
+    suspicion: f32,
+    why: &'a str,
+    subject: Option<String>,
+    pid: Option<u32>,
+    ppid: Option<u32>,
+    exe_path: Option<std::path::PathBuf>,
+    comm: Option<String>,
+    extra: Vec<(String, String)>,
+}
+
+/// Fetch a bounded 60-second process-tree window from `bowery_eventlog`.
+/// Returns an empty vector cleanly if the event log is disabled or busy.
+async fn fetch_recent_events(
+    ctx: &PipelineContext,
+    pid: u32,
+    parent_pid: Option<u32>,
+) -> Vec<String> {
+    let Some(store) = ctx.eventlog_store.clone() else {
+        return Vec::new();
+    };
+    let ref_ts = current_unix_ms();
+    let since_ts = ref_ts.saturating_sub(60_000);
+    tokio::task::spawn_blocking(move || {
+        store
+            .recent_process_window(pid, parent_pid, since_ts, 8)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| r.format_for_prompt(ref_ts))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Submit a secondary, non-blocking `refine_in_place` LLM triage pass with
+/// real host role summary and recent process activity.
+async fn submit_in_place_triage(ctx: &PipelineContext, req: InPlaceTriage<'_>) {
+    if req.suspicion < ctx.llm_threshold {
+        return;
+    }
+    let mut llm_ctx = AnalysisContext::new(bowery_analysis::Verdict {
+        episode_id: req.episode_id.to_string(),
+        suspicion: req.suspicion,
+        score: bowery_analysis::BinaryScore {
+            value: req.suspicion,
+            baseline_seen_count: 0,
+            reason: format!("rule `{}`", req.rule_id),
+        },
+        rule_hits: vec![bowery_analysis::RuleHit {
+            rule_id: req.rule_id,
+            severity: bowery_analysis::RuleSeverity::from_weight(req.suspicion),
+            reason: req.why.to_string(),
+        }],
+    })
+    .with_role_summary(crate::agent::current_role_summary(&ctx.role_summary))
+    .refining_in_place();
+
+    if let Some(pid) = req.pid {
+        llm_ctx = llm_ctx
+            .with_exe_pid(pid)
+            .with_recent_events(fetch_recent_events(ctx, pid, req.ppid).await);
+    }
+    if let Some(comm) = req.comm {
+        llm_ctx = llm_ctx.with_exe_comm(comm);
+    }
+    if let Some(exe) = req.exe_path {
+        llm_ctx = llm_ctx.with_exe_path(exe);
+    }
+    if let Some(subject) = req.subject {
+        llm_ctx = llm_ctx.with_subject(subject);
+    }
+    llm_ctx.extra = req.extra;
+
+    if let Err(reason) = ctx.llm_submitter.submit(llm_ctx) {
+        let _ = ctx.events_tx.send(AgentEvent::LlmShed {
+            episode_id: req.episode_id.to_string(),
+            reason: reason.into(),
+        });
+    }
+}
+
+/// Feed an alert into [`crate::bundler::AlertBundler`], emitting a single
+/// deterministic `incident.bundle` alert when a multi-rule burst crosses the
+/// threshold and optionally asking the LLM for one cohesive incident summary.
+async fn maybe_emit_bundle(ctx: &PipelineContext, obs: crate::bundler::BundleObservation) {
+    let Some(bundle) = ctx.bundler.observe(obs) else {
+        return;
+    };
+    ctx.detections.record(crate::bundler::BUNDLE_RULE_ID);
+    let count = bundle.member_episodes.len();
+    let rules_csv = bundle.rules.join(", ");
+    let episodes_csv = bundle.member_episodes.join(", ");
+    let why = format!(
+        "correlated {count} alerts across {} rules for {} within 60s: {rules_csv}",
+        bundle.rules.len(),
+        bundle.key
+    );
+    let alert = crate::alert_builder::AlertBuilder::new(
+        ctx.originator_fp,
+        &ctx.backend_label,
+        crate::bundler::BUNDLE_RULE_ID,
+        bundle.episode_id.clone(),
+        bundle.max_suspicion,
+        why.clone(),
+    )
+    .subject(
+        bundle
+            .exe_path
+            .clone()
+            .unwrap_or_else(|| bundle.key.clone()),
+    )
+    .context(vec![
+        bowery_proto::Attribute::new("bundle_key", bundle.key.clone()),
+        bowery_proto::Attribute::new("bundle_count", count.to_string()),
+        bowery_proto::Attribute::new("bundle_rules", rules_csv.clone()),
+        bowery_proto::Attribute::new("bundle_episodes", episodes_csv.clone()),
+    ])
+    .build();
+    let appended = ctx.inbox.append(alert);
+    if appended.stored() {
+        let _ = ctx.events_tx.send(AgentEvent::AlertEmitted {
+            episode_id: bundle.episode_id.clone(),
+            suspicion: bundle.max_suspicion,
+        });
+        let mut extra = vec![
+            ("bundle_key".to_string(), bundle.key),
+            ("bundle_count".to_string(), count.to_string()),
+            ("bundle_rules".to_string(), rules_csv),
+            ("bundle_episodes".to_string(), episodes_csv),
+        ];
+        for (i, s) in bundle.summaries.iter().take(6).enumerate() {
+            extra.push((format!("member_{}", i + 1), s.clone()));
+        }
+        submit_in_place_triage(
+            ctx,
+            InPlaceTriage {
+                rule_id: crate::bundler::BUNDLE_RULE_ID,
+                episode_id: &bundle.episode_id,
+                suspicion: bundle.max_suspicion,
+                why: &why,
+                subject: bundle.exe_path.clone(),
+                pid: bundle.pid,
+                ppid: None,
+                exe_path: bundle.exe_path.map(std::path::PathBuf::from),
+                comm: None,
+                extra,
+            },
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]

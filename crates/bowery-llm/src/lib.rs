@@ -33,15 +33,18 @@ pub mod parse;
 pub mod prompt;
 pub mod queue;
 
-pub use backend::{LlmAnalyzer, LlmError, LlmVerdict, MockLlmAnalyzer, MockMode};
-pub use chat::{Chat, ChatMessage, ChatRole, MockChat, render_gemma_prompt};
+pub use backend::{Disposition, LlmAnalyzer, LlmError, LlmVerdict, MockLlmAnalyzer, MockMode};
+pub use chat::{
+    Chat, ChatMessage, ChatPromptStyle, ChatRole, MockChat, render_chatml_prompt,
+    render_gemma_prompt, strip_chat_markers,
+};
 #[cfg(feature = "llama-cpp")]
 pub use chat_llama_cpp::{LlamaCppChat, LlamaCppChatConfig};
 pub use context::AnalysisContext;
 #[cfg(feature = "llama-cpp")]
 pub use llama_cpp::{LlamaCppAnalyzer, LlamaCppConfig};
 pub use parse::parse_verdict;
-pub use prompt::PromptStyle;
+pub use prompt::{PromptStyle, verdict_gbnf_grammar};
 pub use queue::{InferenceOutcome, InferenceQueue, QueueConfig, ShedReason, Submitter};
 
 /// Compiled GPU offload backend name, if a GPU backend feature is active.
@@ -119,6 +122,138 @@ pub(crate) fn prompt_chunk_ranges(
 pub(crate) fn resolve_threads(requested: i32) -> (i32, i32) {
     let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     resolve_threads_for_cpus(requested, avail)
+}
+
+/// Metadata for the GPU device selected for layer offload.
+#[cfg(feature = "llama-cpp")]
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedGpuDevice {
+    pub index: usize,
+    pub name: String,
+    pub description: String,
+    pub backend: String,
+    pub memory_total_mib: usize,
+    pub is_discrete: bool,
+}
+
+#[cfg(feature = "llama-cpp")]
+impl SelectedGpuDevice {
+    #[must_use]
+    pub(crate) fn summary_label(&self) -> String {
+        if self.description.is_empty() {
+            format!("{} ({} MiB)", self.name, self.memory_total_mib)
+        } else {
+            format!(
+                "{}: {} ({} MiB)",
+                self.name, self.description, self.memory_total_mib
+            )
+        }
+    }
+}
+
+/// Pick the best available GPU device enumerated by ggml.
+///
+/// Prefers discrete GPUs (`LlamaBackendDeviceType::Gpu`) with the most VRAM
+/// and falls back to integrated GPUs (`IntegratedGpu`) with the most memory.
+/// This avoids multi-GPU Windows machines splitting layers across an iGPU
+/// and a discrete GPU or defaulting to a low-power integrated adapter.
+#[cfg(feature = "llama-cpp")]
+pub(crate) fn select_preferred_gpu_device() -> Option<SelectedGpuDevice> {
+    use llama_cpp_2::LlamaBackendDeviceType;
+
+    let devices = llama_cpp_2::list_llama_ggml_backend_devices();
+    let best = devices
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.device_type,
+                LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+            )
+        })
+        .max_by_key(|d| (d.device_type == LlamaBackendDeviceType::Gpu, d.memory_total))?;
+
+    Some(SelectedGpuDevice {
+        index: best.index,
+        name: best.name,
+        description: best.description,
+        backend: best.backend,
+        memory_total_mib: best.memory_total / (1024 * 1024),
+        is_discrete: best.device_type == LlamaBackendDeviceType::Gpu,
+    })
+}
+
+/// Build `LlamaModelParams` configured to offload onto the best detected GPU
+/// when `n_gpu_layers > 0`, returning `(params, offload_active, selected_device)`.
+#[cfg(feature = "llama-cpp")]
+pub(crate) fn configure_gpu_model_params(
+    n_gpu_layers: u32,
+    backend: &llama_cpp_2::llama_backend::LlamaBackend,
+) -> (
+    llama_cpp_2::model::params::LlamaModelParams,
+    bool,
+    Option<SelectedGpuDevice>,
+) {
+    use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
+
+    let base_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
+    if n_gpu_layers == 0 {
+        return (base_params, false, None);
+    }
+
+    if let Some(dev) = select_preferred_gpu_device() {
+        tracing::info!(
+            device_index = dev.index,
+            device = %dev.summary_label(),
+            backend = %dev.backend,
+            discrete = dev.is_discrete,
+            n_gpu_layers,
+            "selected GPU device for llama.cpp offload"
+        );
+        let bound = LlamaModelParams::default()
+            .with_n_gpu_layers(n_gpu_layers)
+            .with_split_mode(LlamaSplitMode::None)
+            .with_devices(&[dev.index]);
+        return match bound {
+            Ok(params) => (params, true, Some(dev)),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    device_index = dev.index,
+                    "failed binding llama.cpp to preferred GPU device; falling back to default device selection"
+                );
+                (base_params, true, Some(dev))
+            }
+        };
+    }
+
+    if backend.supports_gpu_offload() {
+        return (base_params, true, None);
+    }
+
+    if gpu_backend_name().is_none() {
+        tracing::warn!(
+            n_gpu_layers,
+            "n_gpu_layers > 0 requested, but this binary was compiled without a GPU backend \
+             (rebuild with --features llm-vulkan, llm-cuda, or llm-metal); running on CPU"
+        );
+    } else {
+        #[cfg(windows)]
+        tracing::warn!(
+            n_gpu_layers,
+            compiled_backend = gpu_backend_name().unwrap_or("unknown"),
+            "n_gpu_layers > 0 requested, but ggml enumerated no GPU device; check GPU drivers / \
+             Vulkan runtime (and if running as a Windows Service under LocalSystem in Session 0, \
+             verify whether the GPU ICD allows headless Session 0 compute). Running on CPU"
+        );
+        #[cfg(not(windows))]
+        tracing::warn!(
+            n_gpu_layers,
+            compiled_backend = gpu_backend_name().unwrap_or("unknown"),
+            "n_gpu_layers > 0 requested, but ggml enumerated no GPU device; running on CPU"
+        );
+    }
+
+    (base_params, false, None)
 }
 
 #[cfg(any(feature = "llama-cpp", test))]

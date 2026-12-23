@@ -8,9 +8,9 @@
 //! relay (Query pane gets the result).
 //!
 //! Backend selection:
-//! - With `--features llm-llama-cpp` and a configured `[chat]`
-//!   block on the console launch (see `--chat-model`), this pane
-//!   loads Gemma 4 E2B-it via `LlamaCppChat`.
+//! - With `--features llm-llama-cpp` and a configured `--chat-model`
+//!   (default `qwen3.5-4b-q4_k_m.gguf`), this pane loads the model via
+//!   `LlamaCppChat` (supporting Qwen3.5, Gemma 4, and `ChatML` templates).
 //! - Otherwise it falls back to the deterministic `MockChat` so the
 //!   pane is reachable + testable without a model file.
 //!
@@ -153,8 +153,8 @@ impl ChatPane {
         self.in_flight = true;
 
         // Snapshot the conversation for the backend. We seed every
-        // call with the system prompt + live relay context — Gemma's
-        // template folds it into the first user turn (see `bowery_llm::chat`).
+        // call with the system prompt + live relay context;
+        // `LlamaCppChat` selects the template matching the loaded GGUF.
         let mut messages = Vec::with_capacity(self.turns.len() + 1);
         messages.push(ChatMessage::system(build_system_prompt(ctx)));
         for turn in &self.turns {

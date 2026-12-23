@@ -209,8 +209,8 @@ pub trait Analyzer: Send + Sync {
 
 pub struct Verdict {
     pub suspicion: f32,
+    pub disposition: Disposition,
     pub rationale: String,
-    pub whisper_query: Option<WhisperQuery>,
     pub suggested_actions: Vec<ActionHint>,
 }
 ```
@@ -222,7 +222,7 @@ pub struct Verdict {
 
 ### 6.3 Models
 
-Default: small instruction-tuned, 1–3B params, 4-bit quantized. Candidates: Gemma-3-1B-it, Phi-3.5-mini, Qwen2.5-1.5B. Output is grammar-constrained JSON. The LLM is invoked at most a few times per minute on a healthy host.
+Default: small instruction-tuned `Qwen3.5` models (`qwen3.5-0.8b-q4_k_m` on Pi/edge, `qwen3.5-2b-q4_k_m` on servers/Windows GPU, `qwen3.5-4b-q4_k_m` for operator console/web SQL chat; legacy `qwen3-0.6b` and `gemma-4-e2b-it` remain supported via multi-template dispatch). Output is GBNF grammar-constrained JSON including `disposition` (`benign_admin` | `needs_review` | `likely_malicious`). The LLM receives the host's inferred role summary plus a bounded 60-second `bowery_eventlog` process-tree window and is invoked across high-suspicion alerts (except honeytokens) without blocking deterministic detections or `incident.bundle` correlation when disabled.
 
 ### 6.4 Resource control
 

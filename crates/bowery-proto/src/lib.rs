@@ -73,7 +73,7 @@ pub const CANONICAL_SIG_DOMAIN: &[u8] = b"bowery/whisper/envelope/v2";
 pub struct WhisperPayload {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18"
     )]
     pub body: Option<Body>,
 }
@@ -117,6 +117,10 @@ pub enum Body {
     DropboxDrainRequest(DropboxDrainRequest),
     #[prost(message, tag = "17")]
     DropboxDrainChunk(DropboxDrainChunk),
+    /// Peer-to-peer signed herd-immunity artifact block carrying k-of-n
+    /// peer witness signatures from a confirmed whisper Q&A round.
+    #[prost(message, tag = "18")]
+    HerdBlock(HerdBlock),
 }
 
 impl Body {
@@ -145,6 +149,7 @@ impl Body {
             Self::EdgeBatch(_) => "EdgeBatch",
             Self::DropboxDrainRequest(_) => "DropboxDrainRequest",
             Self::DropboxDrainChunk(_) => "DropboxDrainChunk",
+            Self::HerdBlock(_) => "HerdBlock",
         }
     }
 }
@@ -513,6 +518,109 @@ pub struct Answer {
     /// write. Never sufficient on its own to explain a finding away.
     #[prost(bool, tag = "11")]
     pub path_match: bool,
+
+    /// ML-DSA-65 signature over [`HerdBlock::witness_signing_input`] when
+    /// `seen_count == 0 && refused.is_empty()` so an asker that reaches
+    /// quorum can assemble a verifiable [`HerdBlock`] without trusting any
+    /// relay. Empty when the peer saw the binary or refused.
+    #[prost(bytes = "vec", tag = "12")]
+    pub witness_sig: Vec<u8>,
+
+    /// Timestamp bound into [`Self::witness_sig`] (Unix milliseconds).
+    #[prost(uint64, tag = "13")]
+    pub witness_ts_unix_ms: u64,
+}
+
+/// Domain separation for herd-immunity witness signatures inside `Answer`.
+pub const HERD_WITNESS_DOMAIN: &[u8] = b"bowery/herd-witness/v1";
+/// Domain separation for originator signatures on `HerdBlock`.
+pub const HERD_BLOCK_DOMAIN: &[u8] = b"bowery/herd-block/v1";
+
+/// One peer's signed attestation that it had never observed `tier1_fp`
+/// during a whisper Q&A round.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct HerdWitness {
+    #[prost(bytes = "vec", tag = "1")]
+    pub peer_fp: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub ts_unix_ms: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub signature: Vec<u8>,
+}
+
+/// Quorum-confirmed bad artifact broadcast across the mesh ("herd immunity").
+/// Every receiving peer independently verifies the originator signature,
+/// `min_quorum` distinct pinned witness signatures over the derived tier-1
+/// fingerprint, freshness, and its own local provenance/baseline veto before
+/// activating or enforcing the block.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct HerdBlock {
+    #[prost(bytes = "vec", tag = "1")]
+    pub artifact_sha256: Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub exe_path_hint: String,
+    #[prost(string, tag = "3")]
+    pub platform: String,
+    #[prost(string, tag = "4")]
+    pub episode_id: String,
+    #[prost(string, tag = "5")]
+    pub rule_id: String,
+    #[prost(bytes = "vec", tag = "6")]
+    pub originator_fp: Vec<u8>,
+    #[prost(uint64, tag = "7")]
+    pub issued_unix_ms: u64,
+    #[prost(uint64, tag = "8")]
+    pub ttl_secs: u64,
+    #[prost(uint32, tag = "9")]
+    pub ttl_hops: u32,
+    #[prost(bytes = "vec", tag = "10")]
+    pub originator_sig: Vec<u8>,
+    #[prost(message, repeated, tag = "11")]
+    pub witnesses: Vec<HerdWitness>,
+}
+
+impl HerdBlock {
+    /// Bytes each unseen peer signs in `Answer.witness_sig`.
+    /// Bound to `tier1_fp` (8 bytes) so whisper Q&A preserves two-tier privacy.
+    #[must_use]
+    pub fn witness_signing_input(
+        tier1_fp: &[u8; 8],
+        episode_id: &[u8],
+        ts_unix_ms: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(HERD_WITNESS_DOMAIN.len() + 8 + 4 + episode_id.len() + 8);
+        buf.extend_from_slice(HERD_WITNESS_DOMAIN);
+        buf.extend_from_slice(tier1_fp);
+        buf.extend_from_slice(&(u32::try_from(episode_id.len()).unwrap_or(u32::MAX)).to_be_bytes());
+        buf.extend_from_slice(episode_id);
+        buf.extend_from_slice(&ts_unix_ms.to_be_bytes());
+        buf
+    }
+
+    /// Bytes the originator signs in `HerdBlock.originator_sig`.
+    /// `ttl_hops` is deliberately excluded so relays can decrement hops.
+    #[must_use]
+    pub fn originator_signing_input(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128 + self.episode_id.len() + self.rule_id.len());
+        buf.extend_from_slice(HERD_BLOCK_DOMAIN);
+        buf.extend_from_slice(&self.artifact_sha256);
+        buf.extend_from_slice(&self.originator_fp);
+        buf.extend_from_slice(
+            &(u32::try_from(self.platform.len()).unwrap_or(u32::MAX)).to_be_bytes(),
+        );
+        buf.extend_from_slice(self.platform.as_bytes());
+        buf.extend_from_slice(
+            &(u32::try_from(self.episode_id.len()).unwrap_or(u32::MAX)).to_be_bytes(),
+        );
+        buf.extend_from_slice(self.episode_id.as_bytes());
+        buf.extend_from_slice(
+            &(u32::try_from(self.rule_id.len()).unwrap_or(u32::MAX)).to_be_bytes(),
+        );
+        buf.extend_from_slice(self.rule_id.as_bytes());
+        buf.extend_from_slice(&self.issued_unix_ms.to_be_bytes());
+        buf.extend_from_slice(&self.ttl_secs.to_be_bytes());
+        buf
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -848,7 +956,7 @@ pub struct OperatorCommand {
     #[prost(bytes = "vec", tag = "3")]
     pub forwarded_from_operator: Vec<u8>,
     /// One of the typed command bodies.
-    #[prost(oneof = "OperatorCommandBody", tags = "11, 12, 13, 14")]
+    #[prost(oneof = "OperatorCommandBody", tags = "11, 12, 13, 14, 15")]
     pub command: Option<OperatorCommandBody>,
 }
 
@@ -888,6 +996,39 @@ pub enum OperatorCommandBody {
     /// verifies the operator signature itself.
     #[prost(message, tag = "14")]
     SilencePush(SilencePush),
+    /// Inspect or lift active response blocks (exec/network/quarantine).
+    #[prost(message, tag = "15")]
+    ResponseControl(ResponseControl),
+}
+
+/// Operator command to inspect or lift active response state on an agent.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct ResponseControl {
+    /// Operation: `"list"`, `"lift_quarantine"`, `"unblock_connect"`,
+    /// `"unblock_comm"`, `"unblock_inode"`, or `"clear_herd"`.
+    #[prost(string, tag = "1")]
+    pub op: String,
+    /// Target descriptor (e.g. `"203.0.113.5:443"`, `"203.0.113.5"`,
+    /// comm name, `"<dev>:<ino>"`, or artifact SHA-256 hex).
+    #[prost(string, tag = "2")]
+    pub target: String,
+}
+
+/// Response to [`OperatorCommandBody::ResponseControl`].
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct ResponseControlReport {
+    /// Reporting agent fingerprint.
+    #[prost(bytes = "vec", tag = "1")]
+    pub agent_fp: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
+    #[prost(string, tag = "3")]
+    pub message: String,
+    /// Current active entries (human-readable lines).
+    #[prost(string, repeated, tag = "4")]
+    pub active_entries: Vec<String>,
+    #[prost(bool, tag = "5")]
+    pub end: bool,
 }
 
 /// See [`OperatorCommandBody::SilencePush`].
@@ -1172,7 +1313,7 @@ pub struct OperatorResult {
     /// `error` field so a future "always populated alongside the
     /// concrete result" pattern (e.g. structured warnings) can
     /// extend cleanly.
-    #[prost(oneof = "OperatorResultBody", tags = "11, 12, 13, 14, 15")]
+    #[prost(oneof = "OperatorResultBody", tags = "11, 12, 13, 14, 15, 16")]
     pub result: Option<OperatorResultBody>,
 }
 
@@ -1203,6 +1344,9 @@ pub enum OperatorResultBody {
     /// `RevokeReport`.
     #[prost(message, tag = "15")]
     SilenceReport(SilenceReport),
+    /// One agent's response to a `ResponseControl` command.
+    #[prost(message, tag = "16")]
+    ResponseControlReport(ResponseControlReport),
 }
 
 /// One chunk of a streaming SQL response. See
@@ -1417,6 +1561,13 @@ impl WhisperPayload {
     pub fn dropbox_drain_chunk(c: DropboxDrainChunk) -> Self {
         Self {
             body: Some(Body::DropboxDrainChunk(c)),
+        }
+    }
+
+    #[must_use]
+    pub fn herd_block(h: HerdBlock) -> Self {
+        Self {
+            body: Some(Body::HerdBlock(h)),
         }
     }
 }
@@ -1712,6 +1863,128 @@ impl LogReport {
             self.highest_seq,
             self.reported_unix_ms,
         ))
+    }
+}
+
+/// Domain separation for peer-gossiped self-attestation statements.
+pub const PEER_ATTESTATION_DOMAIN: &[u8] = b"bowery/peer-attestation/v1";
+/// Domain separation for active nonce-bound attestation challenges.
+pub const ATTEST_CHALLENGE_DOMAIN: &[u8] = b"bowery/attest-challenge/v1";
+
+/// Signed statement of an agent's own runtime integrity, probe health, and
+/// log/audit chain heights, gossiped under `KEY_ATTESTATION` so peers can
+/// detect tampering even when an agent stays running and continues gossiping.
+#[derive(Clone, PartialEq, Eq, ProstMessage)]
+pub struct PeerAttestation {
+    #[prost(bytes = "vec", tag = "1")]
+    pub host_fp: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub reported_unix_ms: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub agent_exe_sha256: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub bpf_obj_sha256: Vec<u8>,
+    #[prost(uint32, tag = "5")]
+    pub probes_expected: u32,
+    #[prost(uint32, tag = "6")]
+    pub probes_attached: u32,
+    #[prost(uint64, tag = "7")]
+    pub event_log_seq: u64,
+    #[prost(uint64, tag = "8")]
+    pub audit_log_seq: u64,
+    #[prost(bytes = "vec", tag = "9")]
+    pub audit_tip_sha256: Vec<u8>,
+    #[prost(bool, tag = "10")]
+    pub binary_modified_on_disk: bool,
+    #[prost(bytes = "vec", tag = "11")]
+    pub signature: Vec<u8>,
+}
+
+impl PeerAttestation {
+    /// Bytes covered by [`Self::signature`] for gossiped attestations.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn signing_input_for(
+        host_fp: &[u8; 32],
+        reported_unix_ms: u64,
+        agent_exe_sha256: &[u8],
+        bpf_obj_sha256: &[u8],
+        probes_expected: u32,
+        probes_attached: u32,
+        event_log_seq: u64,
+        audit_log_seq: u64,
+        audit_tip_sha256: &[u8],
+        binary_modified_on_disk: bool,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(192);
+        buf.extend_from_slice(PEER_ATTESTATION_DOMAIN);
+        buf.extend_from_slice(host_fp);
+        buf.extend_from_slice(&reported_unix_ms.to_be_bytes());
+        buf.extend_from_slice(&(u32::try_from(agent_exe_sha256.len()).unwrap_or(0)).to_be_bytes());
+        buf.extend_from_slice(agent_exe_sha256);
+        buf.extend_from_slice(&(u32::try_from(bpf_obj_sha256.len()).unwrap_or(0)).to_be_bytes());
+        buf.extend_from_slice(bpf_obj_sha256);
+        buf.extend_from_slice(&probes_expected.to_be_bytes());
+        buf.extend_from_slice(&probes_attached.to_be_bytes());
+        buf.extend_from_slice(&event_log_seq.to_be_bytes());
+        buf.extend_from_slice(&audit_log_seq.to_be_bytes());
+        buf.extend_from_slice(&(u32::try_from(audit_tip_sha256.len()).unwrap_or(0)).to_be_bytes());
+        buf.extend_from_slice(audit_tip_sha256);
+        buf.push(u8::from(binary_modified_on_disk));
+        buf
+    }
+
+    #[must_use]
+    pub fn signing_input(&self) -> Option<Vec<u8>> {
+        let fp: [u8; 32] = self.host_fp.as_slice().try_into().ok()?;
+        Some(Self::signing_input_for(
+            &fp,
+            self.reported_unix_ms,
+            &self.agent_exe_sha256,
+            &self.bpf_obj_sha256,
+            self.probes_expected,
+            self.probes_attached,
+            self.event_log_seq,
+            self.audit_log_seq,
+            &self.audit_tip_sha256,
+            self.binary_modified_on_disk,
+        ))
+    }
+
+    /// Bytes signed for an active nonce-bound `"agent.attest"` corroboration challenge.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn challenge_signing_input(
+        host_fp: &[u8; 32],
+        nonce_hex: &str,
+        reported_unix_ms: u64,
+        agent_exe_sha256: &[u8],
+        bpf_obj_sha256: &[u8],
+        probes_expected: u32,
+        probes_attached: u32,
+        event_log_seq: u64,
+        audit_log_seq: u64,
+        audit_tip_sha256: &[u8],
+        binary_modified_on_disk: bool,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256 + nonce_hex.len());
+        buf.extend_from_slice(ATTEST_CHALLENGE_DOMAIN);
+        buf.extend_from_slice(host_fp);
+        buf.extend_from_slice(&(u32::try_from(nonce_hex.len()).unwrap_or(0)).to_be_bytes());
+        buf.extend_from_slice(nonce_hex.as_bytes());
+        buf.extend_from_slice(&Self::signing_input_for(
+            host_fp,
+            reported_unix_ms,
+            agent_exe_sha256,
+            bpf_obj_sha256,
+            probes_expected,
+            probes_attached,
+            event_log_seq,
+            audit_log_seq,
+            audit_tip_sha256,
+            binary_modified_on_disk,
+        ));
+        buf
     }
 }
 
@@ -2225,6 +2498,8 @@ mod tests {
             last_seen_unix_ms: 1_700_000_300_000,
             note: "common across web tier".into(),
             refused: String::new(),
+            witness_sig: Vec::new(),
+            witness_ts_unix_ms: 0,
         };
         let original = WhisperPayload::answer(a.clone());
         let bytes = original.encode_to_vec();

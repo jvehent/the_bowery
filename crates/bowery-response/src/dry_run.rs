@@ -71,11 +71,25 @@ impl ResponseEngine for DryRunEngine {
         // The policy gate is the wrapped engine's, and it runs for real:
         // a dry run over a deny-all policy must report nothing, because
         // nothing would have happened. Only the final effect is skipped.
-        if !self.inner.policy().permits(action.id()) {
+        let policy = self.inner.policy();
+        if !policy.permits(action.id()) {
             return Ok(ActionOutcome::suppressed(format!(
                 "policy does not permit {} (dry run)",
                 action.id()
             )));
+        }
+        match action {
+            Action::BlockExec { comm, .. } if !policy.permits_block_exec_comm(comm) => {
+                return Ok(ActionOutcome::suppressed(
+                    "comm is on the BlockExec deny-list (dry run)",
+                ));
+            }
+            Action::BlockConnect { addr, .. } if !policy.permits_block_connect(*addr) => {
+                return Ok(ActionOutcome::suppressed(
+                    "destination address is protected or allowlisted (dry run)",
+                ));
+            }
+            _ => {}
         }
         Ok(ActionOutcome::would_execute(self.inner.name()))
     }
@@ -101,6 +115,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: Vec::new(),
             require_corroboration: Vec::new(),
+            network_allowlist: vec!["100.64.0.0/10".into()],
         }
     }
 
@@ -162,5 +177,41 @@ mod tests {
         let engine = DryRunEngine::new(Box::new(NoopEngine::new(allowing(&[]))));
         assert_eq!(engine.name(), "dry-run");
         assert_eq!(engine.wrapped(), "noop");
+    }
+
+    #[tokio::test]
+    async fn dry_run_suppresses_protected_comm_and_allowlisted_ip() {
+        let engine = DryRunEngine::new(Box::new(NoopEngine::new(allowing(&[
+            "block_exec",
+            "block_connect",
+        ]))));
+        let denied_comm = engine
+            .execute(&Action::BlockExec {
+                comm: "sshd".into(),
+                episode_id: "ep-1".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(denied_comm, ActionOutcome::Suppressed { .. }));
+
+        let denied_ip = engine
+            .execute(&Action::block_connect(
+                "100.64.1.2".parse().unwrap(),
+                22,
+                "ep-2",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(denied_ip, ActionOutcome::Suppressed { .. }));
+
+        let allowed_ip = engine
+            .execute(&Action::block_connect(
+                "203.0.113.10".parse().unwrap(),
+                4444,
+                "ep-3",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(allowed_ip, ActionOutcome::WouldExecute { .. }));
     }
 }

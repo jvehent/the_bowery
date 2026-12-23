@@ -98,8 +98,15 @@ pub const TECHNIQUES: &[Technique] = &[
         name: "User Execution: Malicious File",
         tactic: "Execution",
         coverage: Coverage::Partial,
-        rules: &["baseline.rarity", "yara.match", "exec_from_writable_path"],
-        gap: "rests on the binary being rare for this host or matching a YARA rule. A \
+        rules: &[
+            "baseline.rarity",
+            "yara.match",
+            "exec_from_writable_path",
+            "herd.block_received",
+            "herd.blocked_artifact",
+        ],
+        gap: "rests on the binary being rare for this host, matching a YARA rule, or \
+              carrying a quorum-signed mesh herd-immunity block from peers. A novel \
               malicious file that is neither is executed silently",
     },
     // -- Persistence -------------------------------------------------------
@@ -108,9 +115,14 @@ pub const TECHNIQUES: &[Technique] = &[
         name: "Create or Modify System Process: systemd Service",
         tactic: "Persistence",
         coverage: Coverage::Good,
-        rules: &["persist.systemd_unit", "persist.systemd_unit_lib"],
-        gap: "user units under `~/.config/systemd` are not watched, and a unit created \
-              before the agent started is never seen — there is no boot-time sweep",
+        rules: &[
+            "persist.systemd_unit",
+            "persist.systemd_unit_lib",
+            "persist.startup_suspicious_unit",
+        ],
+        gap: "a bounded boot-time sweep now checks `/etc/systemd/system` and \
+              `/etc/cron.d` for suspicious markers or modified packaged binaries; user \
+              units under `~/.config/systemd` remain unwatched",
     },
     Technique {
         id: "T1053.003",
@@ -249,9 +261,13 @@ pub const TECHNIQUES: &[Technique] = &[
             "privesc.setid_packaged_modified",
             "privesc.setid_unknown_provenance",
             "privesc.uid_transition_untrusted_setuid",
+            "privesc.chmod_setid",
+            "privesc.startup_unowned_setid",
         ],
-        gap: "the set-id bit is read at exec time, so a binary that is made setuid and \
-              never run again is not reported until it runs. There is no filesystem sweep",
+        gap: "`chmod`/`fchmodat` adding set-id bits are caught in-kernel, and a \
+              non-recursive boot-time sweep scans standard exec and temp directories; \
+              set-id binaries placed in arbitrary deep directories outside those paths \
+              are caught only when executed",
     },
     Technique {
         id: "T1068",
@@ -269,9 +285,15 @@ pub const TECHNIQUES: &[Technique] = &[
         name: "Indicator Removal: Clear Linux or Mac System Logs",
         tactic: "Defense Evasion",
         coverage: Coverage::Good,
-        rules: &["evade.auth_log", "evade.wtmp"],
-        gap: "journald's binary logs are not watched, and on a systemd host that is \
-              where the evidence actually lives",
+        rules: &[
+            "evade.auth_log",
+            "evade.wtmp",
+            "evade.journal_log",
+            "evade.journal_log_volatile",
+        ],
+        gap: "watches auth logs, wtmp, and systemd journal binary log directories \
+              (`/var/log/journal/`, `/run/log/journal/`) for non-journald writes; \
+              tampering inside journald itself remains outside this rule",
     },
     Technique {
         id: "T1574.006",
@@ -293,21 +315,21 @@ pub const TECHNIQUES: &[Technique] = &[
             "defense_evasion.security_service_stopped",
             "defense_evasion.mac_disabled",
             "evade.event_log_rollback",
+            "evade.agent_binary_changed",
+            "evade.agent_bpf_changed",
+            "evade.audit_log_rollback",
+            "evade.attestation_failed",
             "evade.edge_chain_anomaly",
             "evade.watchdog_disarm",
             "evade.bowery_config",
             "recon.read_bowery_config",
         ],
-        gap: "the agent reports its own blindness, its neighbours report it going \
-              silent altogether, and stopping another host defence — the audit daemon, \
-              AppArmor, SELinux enforcement — is read from the command that does it. \
-              All of that is the *shell* form: a process that speaks to netlink or the \
-              LSM interfaces directly execs nothing and is invisible here. And the \
-              quietest attack is still uncovered: an agent left running but tampered \
-              with, which gossips normally and so looks alive to every peer watching \
-              for silence. Clearing the agent's own event log is caught only because \
-              neighbours remember how much history it held — and only if a neighbour \
-              witnessed it before the log was cleared",
+        gap: "the agent reports its own blindness, peers witness silence, event-log \
+              rollbacks, audit-log chain rollbacks/forks, binary/BPF digest changes, and \
+              active nonce-bound attestation challenges. Kernel-level rootkits that \
+              compromise the agent process in memory while continuing to forge valid \
+              attestations using the resident identity key remain out of reach without \
+              hardware TPM attestation",
     },
     Technique {
         id: "T1562.004",
@@ -345,12 +367,16 @@ pub const TECHNIQUES: &[Technique] = &[
         name: "Indicator Removal: File Deletion",
         tactic: "Defense Evasion",
         coverage: Coverage::Partial,
-        rules: &["exec_missing_exe_path", "honeytoken.tampered"],
-        gap: "sees a *running* process whose `/proc/<pid>/exe` has been unlinked, plus \
-              `inotify` and write-intent modification, `chmod`, move, or deletion of \
-              deployed honeytoken lures (which immediately self-heal to the next epoch). \
-              Ordinary non-lure files deleted without ever being executed, or deleted after \
-              a process exited, remain invisible",
+        rules: &[
+            "exec_missing_exe_path",
+            "honeytoken.tampered",
+            "evade.sensitive_unlink",
+            "impact.mass_unlink_wipe",
+        ],
+        gap: "now observes `unlink`/`unlinkat` for sensitive logs, shell histories, \
+              `/var/lib/bowery/`, and mass-deletion wiper bursts alongside unlinked \
+              running executables and honeytoken lures. Targeted deletion of arbitrary \
+              non-sensitive user files remains unalerted to avoid noise",
     },
     Technique {
         id: "T1218",
@@ -531,15 +557,14 @@ pub const TECHNIQUES: &[Technique] = &[
         rules: &[
             "impact.mass_write_new_extension",
             "impact.ransom_note_fanout",
+            "impact.mass_rename_encrypt",
+            "impact.high_entropy_sweep",
         ],
-        gap: "two independent shapes, and neither reads a byte of content. The extension \
-              rule needs the sweep to *rename* what it encrypts, which most families do \
-              but not all. The note fan-out covers the rest from the other side — the \
-              ransom note has to be written wherever the victim will look, whether or not \
-              anything was renamed — but it is evaded by a family that varies the note's \
-              filename per directory, or writes no note at all because payment is arranged \
-              some other way. The sensor still reports write intent only: no renames, no \
-              unlinks, no contents, so there is no entropy check anywhere here",
+        gap: "four independent signals: write-intent sweeps to one uncommon extension, \
+              ransom-note fan-out, `rename` sweeps into an uncommon extension, and \
+              bounded Shannon-entropy sampling for in-place encryption of non-compressed \
+              files. A slow, low-and-steady encryptor below the per-window threshold or \
+              one targeting already-compressed formats can still stay under the bar",
     },
     Technique {
         id: "T1490",
@@ -652,7 +677,7 @@ fn tally_for(tactic: &str) -> (usize, usize, usize) {
 /// does not depend on the sensor crate, and one number is not worth a
 /// dependency edge. Pinned by a test in `bowery-agent`, which sees both.
 const fn bowery_events_probe_count() -> usize {
-    7
+    bowery_events::source::PROBE_COUNT
 }
 
 /// Every rule id the map claims, in declaration order.
@@ -787,6 +812,8 @@ pub fn all_rule_ids() -> Vec<&'static str> {
     out.extend(crate::defense::rule_ids());
     out.extend(crate::honeytokens::rule_ids());
     out.extend(crate::log_witness::rule_ids());
+    out.extend(crate::attestation::rule_ids());
+    out.extend(crate::startup_sweep::rule_ids());
     out.extend(NON_TABLE_RULES);
     out.sort_unstable();
     out.dedup();
@@ -815,6 +842,9 @@ pub const NON_TABLE_RULES: &[&str] = &[
     // "does this binary touch this file on your host too?" — a
     // downgrade-only round, so it never appears as a finding of its own.
     "corroborate.file_access",
+    // Mesh-wide herd immunity blocks received and enforced.
+    "herd.block_received",
+    "herd.blocked_artifact",
 ];
 
 #[cfg(test)]

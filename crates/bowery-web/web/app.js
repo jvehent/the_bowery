@@ -13,6 +13,9 @@
 const $ = (sel) => document.querySelector(sel);
 const state = {
   pane: 'query', alerts: [], selected: null, mesh: null, sim: null,
+  meshView: 'map', meshZoom: 'auto', meshBounds: null, meshEffectiveBounds: null,
+  meshSelected: null, meshPanCleanup: null,
+  chatTurns: [], chatBusy: false, chatInfo: null,
   schema: { tables: [], examples: [], columns_from: '' },
   hunts: [], hunt: null, huntValues: {}, huntGenerated: '',
   table: null, fields: [], orderBy: '', orderDir: 'DESC', limit: 100,
@@ -481,6 +484,10 @@ function renderAlertDetail(pane, versions) {
     m.appendChild(el('h3', null, 'what the local model made of it'));
     const box = el('div', 'saidby');
     box.appendChild(el('span', 'who', a.backend || 'model'));
+    if (a.context && a.context.disposition) {
+      box.appendChild(document.createTextNode(' '));
+      box.appendChild(el('span', 'badge', a.context.disposition));
+    }
     box.appendChild(document.createTextNode(a.model_explanation));
     m.appendChild(box);
     pane.appendChild(m);
@@ -738,23 +745,441 @@ async function loadHunts() {
   } catch (e) { showError($('#h-list'), e); }
 }
 
-/* ---------- Mesh graph ---------- */
+/* ---------- Mesh map & topology graph ---------- */
+
+const WORLD_BOUNDS = { minLon: -180, maxLon: 180, minLat: -60, maxLat: 82 };
 
 function stopSim() { if (state.sim) { cancelAnimationFrame(state.sim); state.sim = null; } }
+
+function cleanupMeshInteractions() {
+  stopSim();
+  if (state.meshPanCleanup) {
+    state.meshPanCleanup();
+    state.meshPanCleanup = null;
+  }
+}
+
+function hasValidCoords(n) {
+  return typeof n.lat === 'number' && Number.isFinite(n.lat) && n.lat >= -90 && n.lat <= 90 &&
+    typeof n.lon === 'number' && Number.isFinite(n.lon) && n.lon >= -180 && n.lon <= 180;
+}
+
+function hasDistinctCoords(located) {
+  if (located.length < 2) return false;
+  const first = located[0];
+  return located.slice(1).some((n) => Math.abs(n.lat - first.lat) > 0.2 || Math.abs(n.lon - first.lon) > 0.2);
+}
+
+function clampBounds(b) {
+  const lonSpan = Math.min(360, Math.max(2, b.maxLon - b.minLon));
+  const latSpan = Math.min(160, Math.max(1, b.maxLat - b.minLat));
+  let minLon = b.minLon;
+  let maxLon = minLon + lonSpan;
+  if (minLon < -180) { minLon = -180; maxLon = -180 + lonSpan; }
+  if (maxLon > 180) { maxLon = 180; minLon = 180 - lonSpan; }
+  let minLat = b.minLat;
+  let maxLat = minLat + latSpan;
+  if (minLat < -75) { minLat = -75; maxLat = -75 + latSpan; }
+  if (maxLat > 85) { maxLat = 85; minLat = 85 - latSpan; }
+  return { minLon, maxLon, minLat, maxLat };
+}
+
+function computeMapBounds(located, mode, W, H) {
+  if (mode === 'custom' && state.meshBounds) return clampBounds(state.meshBounds);
+  const eff = mode === 'auto' ? (hasDistinctCoords(located) ? 'fleet' : 'world') : mode;
+  if (eff === 'world' || !located.length) return { ...WORLD_BOUNDS };
+
+  let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+  located.forEach((n) => {
+    if (n.lat < minLat) minLat = n.lat;
+    if (n.lat > maxLat) maxLat = n.lat;
+    if (n.lon < minLon) minLon = n.lon;
+    if (n.lon > maxLon) maxLon = n.lon;
+  });
+  const latSpan = Math.max(maxLat - minLat, 1);
+  const lonSpan = Math.max(maxLon - minLon, 1);
+  const padLat = Math.max(latSpan * 0.25, 10);
+  const padLon = Math.max(lonSpan * 0.25, 15);
+
+  let y0 = minLat - padLat, y1 = maxLat + padLat;
+  let x0 = minLon - padLon, x1 = maxLon + padLon;
+  const targetAspect = Math.max(0.5, (W || 900) / Math.max(H || 420, 1));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w < h * targetAspect) {
+    const extra = (h * targetAspect - w) * 0.5;
+    x0 -= extra; x1 += extra;
+  } else if (h < w / targetAspect) {
+    const extra = (w / targetAspect - h) * 0.5;
+    y0 -= extra; y1 += extra;
+  }
+  return clampBounds({ minLon: x0, maxLon: x1, minLat: y0, maxLat: y1 });
+}
+
+function zoomMapBy(factor, anchorLon, anchorLat) {
+  if (!state.mesh || state.meshView !== 'map') return;
+  const cur = state.meshEffectiveBounds || { ...WORLD_BOUNDS };
+  const lonSpan = cur.maxLon - cur.minLon;
+  const latSpan = cur.maxLat - cur.minLat;
+  const newLonSpan = Math.min(360, Math.max(2, lonSpan * factor));
+  const ratio = newLonSpan / lonSpan;
+  const newLatSpan = Math.min(160, Math.max(1, latSpan * ratio));
+  const cx = Number.isFinite(anchorLon) ? anchorLon : (cur.minLon + cur.maxLon) * 0.5;
+  const cy = Number.isFinite(anchorLat) ? anchorLat : (cur.minLat + cur.maxLat) * 0.5;
+  const fx = (cx - cur.minLon) / lonSpan;
+  const fy = (cy - cur.minLat) / latSpan;
+  state.meshZoom = 'custom';
+  state.meshBounds = clampBounds({
+    minLon: cx - fx * newLonSpan,
+    maxLon: cx + (1 - fx) * newLonSpan,
+    minLat: cy - fy * newLatSpan,
+    maxLat: cy + (1 - fy) * newLatSpan,
+  });
+  renderMesh();
+}
+
+function toggleMapZoom() {
+  if (!state.mesh) return;
+  const located = state.mesh.nodes.filter(hasValidCoords);
+  if (state.meshZoom === 'world') {
+    state.meshZoom = 'fleet';
+  } else if (state.meshZoom === 'fleet') {
+    state.meshZoom = 'world';
+  } else {
+    state.meshZoom = hasDistinctCoords(located) ? 'world' : 'fleet';
+  }
+  state.meshBounds = null;
+  renderMesh();
+}
 
 async function loadMesh() {
   const note = $('#mesh-note');
   try {
     const g = await getJSON('/api/mesh');
     state.mesh = g;
-    note.textContent = `${g.nodes.length} node(s), ${g.edges.length} gossip edge(s)` +
-      (g.silent.length ? ` — in the manifest but unseen: ${g.silent.join(', ')}` : '');
-    drawMesh(g);
+    renderMesh();
   } catch (e) { showError(note, e); }
 }
 
+function renderMesh() {
+  const g = state.mesh;
+  const note = $('#mesh-note');
+  const mapBtn = $('#mesh-view-map');
+  const graphBtn = $('#mesh-view-graph');
+  const mapCtl = $('#mesh-map-ctl');
+  const unlocBar = $('#mesh-unlocated');
+  const svg = $('#mesh-svg');
+
+  const isMap = state.meshView === 'map';
+  mapBtn.classList.toggle('active', isMap);
+  graphBtn.classList.toggle('active', !isMap);
+  mapCtl.hidden = !isMap;
+  svg.classList.toggle('map-mode', isMap);
+
+  if (!g) {
+    unlocBar.hidden = true;
+    return;
+  }
+
+  const locatedCount = g.nodes.filter(hasValidCoords).length;
+  note.textContent = `${g.nodes.length} node(s) (${locatedCount} located), ${g.edges.length} gossip edge(s)` +
+    (g.silent.length ? ` — in the manifest but unseen: ${g.silent.join(', ')}` : '');
+
+  if (isMap) {
+    drawWorldMap(g);
+  } else {
+    unlocBar.hidden = true;
+    drawMesh(g);
+  }
+}
+
+function formatDeg(val, pos, neg) {
+  if (val === 0) return '0°';
+  return `${Math.abs(val)}°${val > 0 ? pos : neg}`;
+}
+
+function clusterNodes(located, proj) {
+  const clusters = [];
+  located.forEach((n) => {
+    const p = proj(n.lon, n.lat);
+    let found = null;
+    for (const c of clusters) {
+      if (Math.hypot(p.x - c.x, p.y - c.y) <= 14) { found = c; break; }
+    }
+    if (found) {
+      found.items.push(n);
+      const count = found.items.length;
+      found.x = ((found.x * (count - 1)) + p.x) / count;
+      found.y = ((found.y * (count - 1)) + p.y) / count;
+    } else {
+      clusters.push({ x: p.x, y: p.y, items: [n] });
+    }
+  });
+  return clusters;
+}
+
+function renderUnlocatedBar(unlocated, edges) {
+  const bar = $('#mesh-unlocated');
+  clear(bar);
+  if (!unlocated.length) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  bar.appendChild(el('span', null, `unlocated (${unlocated.length}):`));
+  unlocated.forEach((n) => {
+    const chip = el('button', 'unlocated-chip' + (state.meshSelected === n.short_fp ? ' sel' : ''),
+      n.name || n.short_fp.slice(0, 8));
+    chip.type = 'button';
+    chip.title = `${n.short_fp} — no coordinates reported`;
+    chip.addEventListener('click', () => {
+      state.meshSelected = n.short_fp;
+      showNodeCard(n, edges);
+      renderMesh();
+    });
+    bar.appendChild(chip);
+  });
+}
+
+function drawWorldMap(g) {
+  cleanupMeshInteractions();
+  const svg = $('#mesh-svg');
+  clear(svg);
+  const wrap = svg.parentElement;
+  const W = wrap.clientWidth || 900;
+  const H = wrap.clientHeight || 420;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+
+  const located = g.nodes.filter(hasValidCoords);
+  const unlocated = g.nodes.filter((n) => !hasValidCoords(n));
+  renderUnlocatedBar(unlocated, g.edges);
+
+  const bounds = computeMapBounds(located, state.meshZoom, W, H);
+  state.meshEffectiveBounds = bounds;
+  const pad = 16;
+  const lonSpan = Math.max(bounds.maxLon - bounds.minLon, 1);
+  const latSpan = Math.max(bounds.maxLat - bounds.minLat, 1);
+  const scale = Math.min((W - 2 * pad) / lonSpan, (H - 2 * pad) / latSpan);
+  const ox = (W - lonSpan * scale) * 0.5;
+  const oy = (H - latSpan * scale) * 0.5;
+  const proj = (lon, lat) => ({
+    x: ox + (lon - bounds.minLon) * scale,
+    y: oy + (bounds.maxLat - lat) * scale,
+  });
+
+  // Layer 1: graticule
+  const gratG = svgEl('g');
+  svg.appendChild(gratG);
+  for (let lon = -180; lon <= 180; lon += 30) {
+    if (lon < bounds.minLon || lon > bounds.maxLon) continue;
+    const p1 = proj(lon, Math.max(-60, bounds.minLat));
+    const p2 = proj(lon, Math.min(82, bounds.maxLat));
+    gratG.appendChild(svgEl('line', {
+      x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
+      class: lon === 0 ? 'map-equator' : 'map-graticule',
+    }));
+    if (lon > -180 && lon < 180 && p1.y > 24 && p1.x > 24 && p1.x < W - 24) {
+      const lbl = svgEl('text', {
+        x: p1.x, y: Math.min(H - 6, p1.y - 4),
+        class: 'map-grat-label', 'text-anchor': 'middle',
+      });
+      lbl.textContent = formatDeg(lon, 'E', 'W');
+      gratG.appendChild(lbl);
+    }
+  }
+  for (let lat = -60; lat <= 60; lat += 30) {
+    if (lat < bounds.minLat || lat > bounds.maxLat) continue;
+    const p1 = proj(Math.max(-180, bounds.minLon), lat);
+    const p2 = proj(Math.min(180, bounds.maxLon), lat);
+    gratG.appendChild(svgEl('line', {
+      x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
+      class: lat === 0 ? 'map-equator' : 'map-graticule',
+    }));
+    if (p1.y > 14 && p1.y < H - 14) {
+      const lbl = svgEl('text', {
+        x: Math.max(8, p1.x + 4), y: p1.y - 3,
+        class: 'map-grat-label',
+      });
+      lbl.textContent = formatDeg(lat, 'N', 'S');
+      gratG.appendChild(lbl);
+    }
+  }
+
+  // Layer 2: offline vector landmasses
+  const landPath = window.WORLD_LAND_PATH || '';
+  if (landPath) {
+    const tx = ox - bounds.minLon * scale;
+    const ty = oy + bounds.maxLat * scale;
+    const landG = svgEl('g', { transform: `translate(${tx},${ty}) scale(${scale})` });
+    landG.appendChild(svgEl('path', { d: landPath, class: 'map-land' }));
+    svg.appendChild(landG);
+  }
+
+  // Compute display positions (spreading co-located clusters)
+  const displayPos = new Map();
+  const tetherG = svgEl('g');
+  const clusters = clusterNodes(located, proj);
+  clusters.forEach((c) => {
+    if (c.items.length === 1) {
+      displayPos.set(c.items[0].short_fp, { x: c.x, y: c.y });
+    } else {
+      const r = Math.max(16, 10 + c.items.length * 2.5);
+      tetherG.appendChild(svgEl('circle', { cx: c.x, cy: c.y, r: 2.5, class: 'map-anchor' }));
+      c.items.forEach((n, i) => {
+        const ang = (i / c.items.length) * Math.PI * 2 - Math.PI / 2;
+        const dx = c.x + Math.cos(ang) * r;
+        const dy = c.y + Math.sin(ang) * r;
+        displayPos.set(n.short_fp, { x: dx, y: dy });
+        tetherG.appendChild(svgEl('line', {
+          x1: c.x, y1: c.y, x2: dx, y2: dy, class: 'map-tether',
+        }));
+      });
+    }
+  });
+
+  // Layer 3: gossip arcs
+  const byFp = new Map(located.map((n) => [n.short_fp, n]));
+  const namesByFp = new Map(g.nodes.map((n) => [n.short_fp, n.name || n.short_fp.slice(0, 8)]));
+  const edgeG = svgEl('g');
+  svg.appendChild(edgeG);
+  g.edges.forEach((e) => {
+    if (e.from === e.to) return;
+    const a = byFp.get(e.from);
+    const b = byFp.get(e.to);
+    if (!a || !b) return;
+    const p1 = displayPos.get(e.from);
+    const p2 = displayPos.get(e.to);
+    if (!p1 || !p2) return;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) return;
+    const bend = Math.abs(b.lon - a.lon) > 180
+      ? Math.min(12, dist * 0.04)
+      : Math.min(48, dist * 0.16);
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const mx = (p1.x + p2.x) * 0.5 + nx * bend;
+    const my = (p1.y + p2.y) * 0.5 + ny * bend;
+    const hi = state.meshSelected && (e.from === state.meshSelected || e.to === state.meshSelected);
+    const cls = 'edge map-arc' + (e.pinned ? ' pinned' : '') + (hi ? ' hi' : '');
+    const arc = svgEl('path', {
+      d: `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`,
+      class: cls,
+    });
+    const title = svgEl('title');
+    title.textContent = `${namesByFp.get(e.from) || e.from} sees ${namesByFp.get(e.to) || e.to}` +
+      (e.grant_state ? ` (${e.grant_state})` : '');
+    arc.appendChild(title);
+    edgeG.appendChild(arc);
+  });
+
+  svg.appendChild(tetherG);
+
+  // Layer 4: node pins (peers, then relay, then selected on top)
+  const nodeG = svgEl('g');
+  svg.appendChild(nodeG);
+  const drawOrder = [
+    ...located.filter((n) => !n.is_relay && n.short_fp !== state.meshSelected),
+    ...located.filter((n) => n.is_relay && n.short_fp !== state.meshSelected),
+    ...located.filter((n) => n.short_fp === state.meshSelected),
+  ];
+  drawOrder.forEach((n) => {
+    const p = displayPos.get(n.short_fp);
+    if (!p) return;
+    const isSel = n.short_fp === state.meshSelected;
+    const cls = 'node' + (n.reporting ? ' reporting' : '') + (n.is_relay ? ' relay' : '') + (isSel ? ' selected' : '');
+    const grp = svgEl('g', { class: cls, transform: `translate(${p.x},${p.y})` });
+    if (n.is_relay) {
+      grp.appendChild(svgEl('polygon', { points: '0,-9 9,0 0,9 -9,0' }));
+    } else {
+      grp.appendChild(svgEl('circle', { r: n.reporting ? 6.5 : 5 }));
+    }
+    const label = svgEl('text', { y: n.is_relay ? 22 : 19, class: 'map-label' });
+    label.textContent = n.name || n.short_fp.slice(0, 8);
+    grp.appendChild(label);
+    const title = svgEl('title');
+    const locParts = [
+      n.name || n.short_fp,
+      n.platform || '',
+      n.location_label ? `${n.location_label}${n.location_source ? ' (' + n.location_source + ')' : ''}` : '',
+      `${n.lat.toFixed(2)}, ${n.lon.toFixed(2)}`,
+    ].filter(Boolean);
+    title.textContent = locParts.join(' · ');
+    grp.appendChild(title);
+    grp.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      state.meshSelected = n.short_fp;
+      showNodeCard(n, g.edges);
+      renderMesh();
+    });
+    nodeG.appendChild(grp);
+  });
+
+  // Wheel zoom around cursor
+  const onWheel = (ev) => {
+    ev.preventDefault();
+    const r = svg.getBoundingClientRect();
+    const sx = ((ev.clientX - r.left) / Math.max(r.width, 1)) * W;
+    const sy = ((ev.clientY - r.top) / Math.max(r.height, 1)) * H;
+    const anchorLon = bounds.minLon + (sx - ox) / scale;
+    const anchorLat = bounds.maxLat - (sy - oy) / scale;
+    const factor = ev.deltaY < 0 ? 0.8 : 1.25;
+    zoomMapBy(factor, anchorLon, anchorLat);
+  };
+
+  // Drag pan on background; plain click clears selection
+  const onPointerDown = (ev) => {
+    if (ev.button !== 0) return;
+    if (ev.target.closest && ev.target.closest('.node')) return;
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const startBounds = { ...bounds };
+    let moved = false;
+    svg.classList.add('panning');
+
+    const onMove = (m) => {
+      const dxPx = m.clientX - startX;
+      const dyPx = m.clientY - startY;
+      if (Math.abs(dxPx) > 3 || Math.abs(dyPx) > 3) moved = true;
+      if (!moved) return;
+      const r = svg.getBoundingClientRect();
+      const dLon = (dxPx / Math.max(r.width, 1)) * (W / scale);
+      const dLat = (dyPx / Math.max(r.height, 1)) * (H / scale);
+      state.meshZoom = 'custom';
+      state.meshBounds = clampBounds({
+        minLon: startBounds.minLon - dLon,
+        maxLon: startBounds.maxLon - dLon,
+        minLat: startBounds.minLat + dLat,
+        maxLat: startBounds.maxLat + dLat,
+      });
+      renderMesh();
+    };
+    const onUp = () => {
+      svg.classList.remove('panning');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (!moved && state.meshSelected) {
+        state.meshSelected = null;
+        $('#mesh-card').classList.remove('show');
+        renderMesh();
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  svg.addEventListener('wheel', onWheel, { passive: false });
+  svg.addEventListener('pointerdown', onPointerDown);
+  state.meshPanCleanup = () => {
+    svg.removeEventListener('wheel', onWheel);
+    svg.removeEventListener('pointerdown', onPointerDown);
+    svg.classList.remove('panning');
+  };
+}
+
 function drawMesh(g) {
-  stopSim();
+  cleanupMeshInteractions();
   const svg = $('#mesh-svg');
   clear(svg);
   const wrap = svg.parentElement;
@@ -763,8 +1188,8 @@ function drawMesh(g) {
 
   const nodes = g.nodes.map((n, i) => ({
     ...n,
-    x: W / 2 + Math.cos((i / g.nodes.length) * 6.283) * 140,
-    y: H / 2 + Math.sin((i / g.nodes.length) * 6.283) * 140,
+    x: W / 2 + Math.cos((i / Math.max(g.nodes.length, 1)) * 6.283) * 140,
+    y: H / 2 + Math.sin((i / Math.max(g.nodes.length, 1)) * 6.283) * 140,
     vx: 0, vy: 0,
   }));
   const byFp = new Map(nodes.map((n) => [n.short_fp, n]));
@@ -785,7 +1210,9 @@ function drawMesh(g) {
   });
 
   const gs = nodes.map((n) => {
-    const grp = svgEl('g', { class: 'node' + (n.reporting ? ' reporting' : '') });
+    const cls = 'node' + (n.reporting ? ' reporting' : '') + (n.is_relay ? ' relay' : '') +
+      (n.short_fp === state.meshSelected ? ' selected' : '');
+    const grp = svgEl('g', { class: cls });
     grp.appendChild(svgEl('circle', { r: n.reporting ? 26 : 20 }));
     const t = svgEl('text', { y: 4 });
     t.textContent = n.name || n.short_fp.slice(0, 8);
@@ -793,7 +1220,10 @@ function drawMesh(g) {
     const s = svgEl('text', { y: 17, class: 'sub' });
     s.textContent = n.platform || (n.reporting ? 'answering' : 'named only');
     grp.appendChild(s);
-    grp.addEventListener('click', () => showNodeCard(n, edges));
+    grp.addEventListener('click', () => {
+      state.meshSelected = n.short_fp;
+      showNodeCard(n, edges);
+    });
     // Dragging: an operator untangling a cluster is the whole reason
     // this is a live simulation rather than a static picture.
     grp.addEventListener('pointerdown', (ev) => {
@@ -866,17 +1296,220 @@ function showNodeCard(n, edges) {
   card.appendChild(el('h4', null, n.name || n.short_fp));
   const seenBy = edges.filter((e) => e.to === n.short_fp).length;
   const sees = edges.filter((e) => e.from === n.short_fp).length;
+  const locText = n.location_label
+    ? (n.location_source ? `${n.location_label} (${n.location_source})` : n.location_label)
+    : (hasValidCoords(n) ? 'located' : 'unlocated');
+  const coords = hasValidCoords(n) ? `${n.lat.toFixed(2)}, ${n.lon.toFixed(2)}` : null;
   dl(card, [
     ['fingerprint', n.short_fp],
     ['platform', n.platform],
     ['version', n.version],
+    ['role', n.is_relay ? 'connected relay' : null],
     ['status', n.reporting ? 'answered for itself' : 'named by gossip only'],
+    ['location', locText],
+    ['coords', coords],
     ['sees', String(sees)],
     ['seen by', String(seenBy)],
   ]);
   const close = el('button', 'ghost', 'close');
-  close.addEventListener('click', () => card.classList.remove('show'));
+  close.addEventListener('click', () => {
+    state.meshSelected = null;
+    card.classList.remove('show');
+    if (state.pane === 'mesh' && state.mesh) renderMesh();
+  });
   card.appendChild(close);
+}
+
+/* ---------- Chat (Qwen3.5) ---------- */
+
+const CHAT_STARTERS = [
+  'list every sshd process and its parent pid',
+  'which binaries did we observe in the last hour?',
+  'which processes are listening on tcp ports below 1024?',
+  'list running Windows services',
+];
+
+function stripFenceLang(chunk) {
+  const nl = chunk.indexOf('\n');
+  if (nl >= 0) {
+    const first = chunk.slice(0, nl).trim();
+    if (/^[A-Za-z0-9_+-]{1,20}$/.test(first)) return chunk.slice(nl + 1).trim();
+  }
+  return chunk.replace(/^(sql|SQL)\s*/, '').trim();
+}
+
+function renderSqlBox(turn, sql) {
+  const box = el('div', 'chat-sql-box');
+  box.appendChild(el('pre', 'chat-sql', sql));
+
+  const actions = el('div', 'chat-sql-actions');
+  const resDiv = el('div', 'chat-sql-result');
+
+  const runSql = async (fanout) => {
+    turn.error = null;
+    turn.result = null;
+    clear(resDiv);
+    resDiv.appendChild(el('p', 'muted', 'running…'));
+    try {
+      const t = await postJSON('/api/query', { sql, fanout });
+      turn.result = t;
+      renderTable(resDiv, t);
+    } catch (e) {
+      turn.error = String(e.message || e);
+      showError(resDiv, e);
+    }
+  };
+
+  const runBtn = el('button', 'primary', 'run');
+  runBtn.type = 'button';
+  runBtn.addEventListener('click', () => runSql($('#c-fanout').checked));
+  actions.appendChild(runBtn);
+
+  const fleetBtn = el('button', 'ghost', 'run on fleet');
+  fleetBtn.type = 'button';
+  fleetBtn.addEventListener('click', () => runSql(true));
+  actions.appendChild(fleetBtn);
+
+  const openBtn = el('button', 'ghost', 'open in Query');
+  openBtn.type = 'button';
+  openBtn.addEventListener('click', () => {
+    $('#q-sql').value = sql;
+    $('#q-fanout').checked = $('#c-fanout').checked;
+    setDirty(true);
+    switchPane('query');
+  });
+  actions.appendChild(openBtn);
+
+  const copyBtn = el('button', 'ghost', 'copy');
+  copyBtn.type = 'button';
+  copyBtn.addEventListener('click', () => {
+    const done = () => {
+      copyBtn.textContent = 'copied';
+      setTimeout(() => { copyBtn.textContent = 'copy'; }, 1200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(sql).then(done).catch(() => {});
+    }
+  });
+  actions.appendChild(copyBtn);
+
+  box.appendChild(actions);
+  if (turn.result) renderTable(resDiv, turn.result);
+  else if (turn.error) showError(resDiv, new Error(turn.error));
+  box.appendChild(resDiv);
+  return box;
+}
+
+function renderAssistantContent(container, turn) {
+  const parts = String(turn.content || '').split('```');
+  let attachedActions = false;
+  parts.forEach((part, idx) => {
+    if (idx % 2 === 0) {
+      const text = part.trim();
+      if (text) container.appendChild(el('div', 'cmsg-body', text));
+    } else if (idx < parts.length - 1) {
+      const code = stripFenceLang(part);
+      if (!code) return;
+      if (!attachedActions && turn.draft_sql) {
+        attachedActions = true;
+        container.appendChild(renderSqlBox(turn, turn.draft_sql));
+      } else {
+        const box = el('div', 'chat-sql-box');
+        box.appendChild(el('pre', 'chat-sql', code));
+        container.appendChild(box);
+      }
+    } else {
+      const tail = part.trim();
+      if (tail) container.appendChild(el('div', 'cmsg-body', '```' + tail));
+    }
+  });
+  if (!attachedActions && turn.draft_sql) {
+    container.appendChild(renderSqlBox(turn, turn.draft_sql));
+  }
+}
+
+function renderChat() {
+  const log = $('#c-log');
+  if (!log) return;
+  clear(log);
+  $('#c-send').disabled = state.chatBusy;
+
+  if (!state.chatTurns.length) {
+    const empty = el('div', 'chat-empty');
+    const p1 = el('p');
+    p1.appendChild(el('strong', null, 'Ask about your fleet in plain English. '));
+    p1.appendChild(document.createTextNode(
+      'Responses are grounded in the same read-only SQL schema as bowery-console. ' +
+      'When the model proposes a SQL query, run it inline, fan it out to every peer, or open it in the Query pane.'
+    ));
+    empty.appendChild(p1);
+    const chips = el('div', 'chips');
+    CHAT_STARTERS.forEach((q) => {
+      const c = el('button', 'chip', q);
+      c.type = 'button';
+      c.addEventListener('click', () => sendChat(q));
+      chips.appendChild(c);
+    });
+    empty.appendChild(chips);
+    log.appendChild(empty);
+    return;
+  }
+
+  state.chatTurns.forEach((turn) => {
+    const card = el('div', 'cmsg ' + turn.role);
+    const roleLabel = turn.role === 'user'
+      ? 'you'
+      : (turn.role === 'assistant'
+        ? (turn.backend || (state.chatInfo && state.chatInfo.chat_backend) || 'assistant')
+        : turn.role);
+    card.appendChild(el('div', 'cmsg-role', roleLabel));
+    if (turn.role === 'assistant') {
+      renderAssistantContent(card, turn);
+    } else {
+      card.appendChild(el('div', 'cmsg-body', turn.content));
+    }
+    log.appendChild(card);
+  });
+  log.scrollTop = log.scrollHeight;
+}
+
+async function sendChat(optionalText) {
+  if (state.chatBusy) return;
+  const input = $('#c-input');
+  const text = (optionalText !== undefined ? optionalText : input.value).trim();
+  if (!text) return;
+
+  state.chatTurns.push({ role: 'user', content: text });
+  const history = state.chatTurns
+    .filter((t) => t.role === 'user' || t.role === 'assistant')
+    .map(({ role, content }) => ({ role, content }));
+  state.chatTurns.push({ role: 'pending', content: 'thinking…' });
+  state.chatBusy = true;
+  if (optionalText === undefined) input.value = '';
+  renderChat();
+
+  try {
+    const res = await postJSON('/api/chat', {
+      messages: history,
+      fanout: $('#c-fanout').checked,
+    });
+    state.chatTurns[state.chatTurns.length - 1] = {
+      role: 'assistant',
+      content: res.reply,
+      draft_sql: res.draft_sql || null,
+      backend: res.backend,
+      result: null,
+      error: null,
+    };
+  } catch (e) {
+    state.chatTurns[state.chatTurns.length - 1] = {
+      role: 'error',
+      content: String(e.message || e),
+    };
+  } finally {
+    state.chatBusy = false;
+    renderChat();
+  }
 }
 
 /* ---------- Help ---------- */
@@ -890,6 +1523,7 @@ function buildHelp() {
   [
     ['1 … 9', 'switch pane'],
     ['r', 'refresh the active pane'],
+    ['z', 'toggle world/fleet zoom on the Mesh map'],
     ['ctrl/⌘ + enter', 'run the query'],
   ]
     .forEach(([k, v]) => ul.appendChild(el('li', null, `${k} — ${v}`)));
@@ -934,13 +1568,17 @@ const LOADERS = {
     loadTable($('#doctor-probes'), 'bowery_probe_status');
     loadTable($('#doctor-detections'), 'bowery_detections');
   },
-  chat: () => {},
+  chat: () => {
+    renderChat();
+    const inp = $('#c-input');
+    if (inp) inp.focus();
+  },
   help: () => {},
 };
 
 function switchPane(name) {
   if (!LOADERS[name]) return;
-  if (state.pane === 'mesh' && name !== 'mesh') stopSim();
+  if (state.pane === 'mesh' && name !== 'mesh') cleanupMeshInteractions();
   state.pane = name;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.pane === name));
   document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + name));
@@ -955,6 +1593,24 @@ function init() {
   $('#a-run').addEventListener('click', loadAlerts);
   $('#a-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadAlerts(); });
   $('#m-run').addEventListener('click', loadMesh);
+  $('#c-send').addEventListener('click', () => sendChat());
+  $('#c-clear').addEventListener('click', () => {
+    if (state.chatBusy) return;
+    state.chatTurns = [];
+    renderChat();
+  });
+  $('#c-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendChat();
+    }
+  });
+  $('#mesh-view-map').addEventListener('click', () => { state.meshView = 'map'; renderMesh(); });
+  $('#mesh-view-graph').addEventListener('click', () => { state.meshView = 'graph'; renderMesh(); });
+  $('#mesh-zoom-fleet').addEventListener('click', () => { state.meshZoom = 'fleet'; state.meshBounds = null; renderMesh(); });
+  $('#mesh-zoom-world').addEventListener('click', () => { state.meshZoom = 'world'; state.meshBounds = null; renderMesh(); });
+  $('#mesh-zoom-in').addEventListener('click', () => zoomMapBy(0.75));
+  $('#mesh-zoom-out').addEventListener('click', () => zoomMapBy(1.33));
   $('#h-run').addEventListener('click', runHunt);
   $('#h-rebuild').addEventListener('click', () => renderHuntDraft(false));
   $('#h-sql').addEventListener('input', () => {
@@ -981,12 +1637,30 @@ function init() {
     if (typing) return;
     if (e.key >= '1' && e.key <= '9') switchPane(order[Number(e.key) - 1]);
     if (e.key === 'r') LOADERS[state.pane]();
+    if (e.key === 'z' && state.pane === 'mesh' && state.meshView === 'map') toggleMapZoom();
   });
-  window.addEventListener('resize', () => { if (state.pane === 'mesh' && state.mesh) drawMesh(state.mesh); });
+  window.addEventListener('resize', () => { if (state.pane === 'mesh' && state.mesh) renderMesh(); });
 
+  renderChat();
   loadSchema();
   getJSON('/api/health').then((h) => {
+    state.chatInfo = h;
     $('#relay-info').textContent = `relay ${h.relay_addr} · ${h.relay_fp.slice(0, 12)} · ${h.version}`;
+    const badge = $('#c-backend');
+    if (badge) {
+      badge.textContent = h.chat_is_mock ? 'mock' : h.chat_backend;
+      badge.classList.toggle('live', !h.chat_is_mock);
+      badge.title = h.chat_summary || '';
+    }
+    const mockNote = $('#c-mock-note');
+    if (mockNote) {
+      mockNote.hidden = !h.chat_is_mock;
+      mockNote.textContent = h.chat_is_mock ? (h.chat_summary || '') : '';
+    }
+    if (h.default_fanout) {
+      $('#q-fanout').checked = true;
+      $('#c-fanout').checked = true;
+    }
     setStatus('ok', 'connected');
   }).catch(() => setStatus('err', 'no relay'));
 

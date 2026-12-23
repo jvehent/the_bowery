@@ -56,11 +56,23 @@ pub enum Provenance {
 impl Provenance {
     #[must_use]
     pub fn label(self) -> &'static str {
-        match self {
-            Self::PackagedIntact => "distro-packaged, unmodified",
-            Self::PackagedModified => "distro-packaged but MODIFIED",
-            Self::Unpackaged => "not owned by any package",
-            Self::Unknown => "provenance unknown",
+        #[cfg(windows)]
+        {
+            match self {
+                Self::PackagedIntact => "signed OS/catalog binary, unmodified",
+                Self::PackagedModified => "signed binary with INVALID/MODIFIED digest",
+                Self::Unpackaged => "unsigned / not in Windows system catalog",
+                Self::Unknown => "provenance unknown",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                Self::PackagedIntact => "distro-packaged, unmodified",
+                Self::PackagedModified => "distro-packaged but MODIFIED",
+                Self::Unpackaged => "not owned by any package",
+                Self::Unknown => "provenance unknown",
+            }
         }
     }
 }
@@ -588,6 +600,27 @@ impl PackageIndex {
         self.classify_with_digests(path, file_md5_digest, None)
     }
 
+    /// Classify a file directly against this index snapshot, computing MD5
+    /// only when required by the package database and downgrading
+    /// `PackagedModified` to `Unknown` if the database moved on disk.
+    #[must_use]
+    pub fn classify_on_disk(&self, path: &Path, sha: Option<[u8; 32]>) -> Provenance {
+        if !self.available {
+            return Provenance::Unknown;
+        }
+        let md5 = if self.win_authenticode
+            || matches!(self.expected_digest(path), Some(ExpectedDigest::Sha256(_)))
+        {
+            None
+        } else {
+            file_md5(path)
+        };
+        match self.classify_with_digests(path, md5, sha) {
+            Provenance::PackagedModified if self.database_moved() => Provenance::Unknown,
+            other => other,
+        }
+    }
+
     #[must_use]
     pub fn classify_with_digests(
         &self,
@@ -1024,6 +1057,13 @@ impl ProvenanceCache {
     pub fn database_moved(&self) -> bool {
         self.index.read().is_ok_and(|i| i.database_moved())
     }
+
+    /// True when the package database was modified recently enough to
+    /// indicate an active install/upgrade transaction.
+    #[must_use]
+    pub fn transaction_active(&self) -> bool {
+        self.index.read().is_ok_and(|i| i.transaction_active())
+    }
 }
 
 /// Is this file setuid- or setgid-root?
@@ -1194,24 +1234,49 @@ pub fn damp_housekeeping(severity: f32) -> f32 {
 /// alert can see the adjustment rather than wonder why a number moved.
 #[must_use]
 pub fn adjust_score(score: f32, provenance: Provenance) -> (f32, &'static str) {
-    match provenance {
-        // Damped hard, not zeroed. A packaged binary can still be
-        // abused — `curl` and `bash` ship with the distro — so other
-        // signals (writable-path exec, suspicious args, lineage) must
-        // still be able to push an episode over the threshold on their
-        // own.
-        Provenance::PackagedIntact => (
-            score * 0.15,
-            "damped: distro-packaged and unmodified, so a first execution says nothing",
-        ),
-        // Not a dampener. Something rewrote a file the package manager
-        // owns.
-        Provenance::PackagedModified => (
-            1.0,
-            "a packaged system binary no longer matches what the package installed",
-        ),
-        Provenance::Unpackaged => (score, "no package owns this path"),
-        Provenance::Unknown => (score, "provenance could not be established"),
+    #[cfg(windows)]
+    {
+        match provenance {
+            // Damped hard, not zeroed. Signed OS binaries can still be abused
+            // (LOLBins like `powershell.exe` or `curl.exe`), so other signals
+            // (writable-path exec, suspicious args, lineage) must still push
+            // an episode over the threshold on their own.
+            Provenance::PackagedIntact => (
+                score * 0.15,
+                "damped: Authenticode/catalog-signed and unmodified, so a first execution says nothing",
+            ),
+            Provenance::PackagedModified => (
+                1.0,
+                "a signed binary failed Authenticode/catalog digest verification",
+            ),
+            Provenance::Unpackaged => (
+                score,
+                "unsigned binary (not signed or in Windows system catalog)",
+            ),
+            Provenance::Unknown => (score, "provenance could not be established"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match provenance {
+            // Damped hard, not zeroed. A packaged binary can still be
+            // abused — `curl` and `bash` ship with the distro — so other
+            // signals (writable-path exec, suspicious args, lineage) must
+            // still be able to push an episode over the threshold on their
+            // own.
+            Provenance::PackagedIntact => (
+                score * 0.15,
+                "damped: distro-packaged and unmodified, so a first execution says nothing",
+            ),
+            // Not a dampener. Something rewrote a file the package manager
+            // owns.
+            Provenance::PackagedModified => (
+                1.0,
+                "a packaged system binary no longer matches what the package installed",
+            ),
+            Provenance::Unpackaged => (score, "no package owns this path"),
+            Provenance::Unknown => (score, "provenance could not be established"),
+        }
     }
 }
 

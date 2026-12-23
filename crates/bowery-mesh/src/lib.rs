@@ -44,6 +44,9 @@ pub const KEY_ROLE_VECTOR: &str = "role_vec";
 /// Signed `bowery_proto::LogReport`, base64. How much event-log history
 /// this peer holds, so neighbours can notice it losing some.
 pub const KEY_LOG_REPORT: &str = "log_report";
+/// Signed `bowery_proto::PeerAttestation`, base64. Runtime binary/BPF digest,
+/// probe counts, and audit-log chain tip witnessed by neighbours.
+pub const KEY_ATTESTATION: &str = "attestation";
 /// Key under which each node publishes its base64-encoded
 /// `bowery_proto::BloomAdvert` (Phase 5: tier-1 fingerprint
 /// summary). Receivers compare epochs per peer and keep only the
@@ -195,6 +198,9 @@ pub struct PeerInfo {
     /// the peer, because gossip is unauthenticated: verify before
     /// believing it.
     pub log_report: Option<String>,
+    /// Base64-encoded `bowery_proto::PeerAttestation` published by the peer,
+    /// if any — runtime integrity, probe health, and audit-log chain tip.
+    pub attestation: Option<String>,
     /// Validated geographic location published by the peer, if any.
     /// Absent from peers too old to advertise location or configured
     /// with discovery disabled.
@@ -392,6 +398,7 @@ fn build_peer_infos(
             let bloom_advert = state.get(KEY_BLOOM_ADVERT).map(str::to_string);
             let membership_grant = state.get(KEY_MEMBERSHIP_GRANT).map(str::to_string);
             let log_report = state.get(KEY_LOG_REPORT).map(str::to_string);
+            let attestation = state.get(KEY_ATTESTATION).map(str::to_string);
             let location = state.get(KEY_LOCATION).and_then(PeerLocation::from_gossip);
             Some(PeerInfo {
                 fingerprint: fp,
@@ -403,6 +410,7 @@ fn build_peer_infos(
                 bloom_advert,
                 membership_grant,
                 log_report,
+                attestation,
                 location,
             })
         })

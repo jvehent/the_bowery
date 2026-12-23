@@ -155,6 +155,13 @@ impl Sealer {
         self.identity.verifying_key()
     }
 
+    /// Sign an arbitrary domain-separated payload (e.g. herd witness or
+    /// active attestation challenge) using the agent's identity key.
+    #[must_use]
+    pub fn sign_raw(&self, msg: &[u8]) -> bowery_crypto::Signature {
+        self.identity.sign(msg)
+    }
+
     /// Seal a payload addressed to `recipient_fp`. The recipient's
     /// fingerprint is included in the signing input (NOT on the
     /// wire), so an envelope signed for host A cannot be replayed

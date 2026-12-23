@@ -226,6 +226,8 @@ pub struct Agent {
     action_release_task: JoinHandle<()>,
     role_publisher_task: Option<JoinHandle<()>>,
     log_witness_task: Option<JoinHandle<()>>,
+    attestation_task: Option<JoinHandle<()>>,
+    herd_ctx: Option<Arc<crate::herd::HerdContext>>,
     bloom_publisher_task: Option<JoinHandle<()>>,
     location_publisher_task: Option<JoinHandle<()>>,
     llm_outcomes_task: JoinHandle<()>,
@@ -450,6 +452,11 @@ impl Agent {
         // any engine is constructed — a host that is not meant to act
         // should not be loading a BPF blocker or asking for CAP_KILL to
         // do nothing with them.
+        let herd_store = crate::herd::HerdBlockStore::new();
+        let response_state = crate::response_state::ResponseStateHandle::new();
+        #[cfg(target_os = "linux")]
+        let mesh_for_response: Arc<std::sync::OnceLock<std::sync::Weak<Mesh>>> =
+            Arc::new(std::sync::OnceLock::new());
         let build_engine = |policy: ResponsePolicy| -> Result<Box<dyn ResponseEngine>, AgentError> {
             Ok(match config.response.engine {
                 ResponseEngineKind::Noop => Box::new(NoopEngine::new(policy)),
@@ -457,13 +464,6 @@ impl Agent {
                 ResponseEngineKind::BpfLsm => {
                     #[cfg(target_os = "linux")]
                     {
-                        // Find the BPF object via the same search path as the
-                        // event source — env var, /usr/local/lib/bowery/, the
-                        // in-tree dev build dir. Operators turning on
-                        // `engine = bpf-lsm` are explicit about wanting it,
-                        // so a missing BPF object or insufficient
-                        // capabilities is a startup error rather than a
-                        // silent fall-back to noop.
                         let obj_path = bowery_ebpf_loader::BpfEventSource::from_default_locations()
                             .map_err(|e| {
                                 AgentError::Config(format!(
@@ -479,13 +479,63 @@ impl Agent {
                                     obj_path.display()
                                 ))
                             })?;
-                        Box::new(crate::response_bpf::BpfLsmEngine::new(policy, blocker))
+                        let net_ctx = crate::response_bpf::NetworkExemptionContext {
+                            mesh: Some(mesh_for_response.clone()),
+                            mesh_port: config.mesh.listen_addr.port(),
+                            whisper_port: config.whisper.bind_addr.port(),
+                        };
+                        Box::new(crate::response_bpf::BpfLsmEngine::with_context(
+                            policy,
+                            blocker,
+                            response_state.clone(),
+                            net_ctx,
+                        ))
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
                         let _ = policy;
                         return Err(AgentError::Config(
                             "[response] engine = bpf-lsm requires Linux BPF-LSM (KRSI); \
+                             use engine = \"process-kill\" on Windows and macOS"
+                                .to_string(),
+                        ));
+                    }
+                }
+                ResponseEngineKind::Full => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let obj_path = bowery_ebpf_loader::BpfEventSource::from_default_locations()
+                            .map_err(|e| {
+                                AgentError::Config(format!(
+                                    "[response] engine = full but the BPF object isn't loadable: {e}"
+                                ))
+                            })?
+                            .obj_path()
+                            .to_path_buf();
+                        let blocker =
+                            bowery_ebpf_loader::BpfBlocker::load(&obj_path).map_err(|e| {
+                                AgentError::Config(format!(
+                                    "loading BPF blocker from {}: {e}",
+                                    obj_path.display()
+                                ))
+                            })?;
+                        let net_ctx = crate::response_bpf::NetworkExemptionContext {
+                            mesh: Some(mesh_for_response.clone()),
+                            mesh_port: config.mesh.listen_addr.port(),
+                            whisper_port: config.whisper.bind_addr.port(),
+                        };
+                        Box::new(crate::response_bpf::FullEngine::new(
+                            policy,
+                            blocker,
+                            response_state.clone(),
+                            net_ctx,
+                        ))
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = policy;
+                        return Err(AgentError::Config(
+                            "[response] engine = full requires Linux BPF-LSM (KRSI); \
                              use engine = \"process-kill\" on Windows and macOS"
                                 .to_string(),
                         ));
@@ -591,6 +641,8 @@ impl Agent {
                 mesh_cfg.cluster_id = cluster.clone();
             }
             let m = Arc::new(Mesh::start(mesh_cfg).await?);
+            #[cfg(target_os = "linux")]
+            let _ = mesh_for_response.set(Arc::downgrade(&m));
 
             if let Some(path) = &config.known_neighbors.grant_path {
                 match load_grant_b64(path) {
@@ -697,7 +749,22 @@ impl Agent {
         // "I would not have recorded it either way", and answering
         // anyway would manufacture evidence. An unregistered kind is
         // refused, which is exactly the right answer.
+        let exe_digest = Arc::new(crate::corroboration::attest::ExeDigestTracker::default());
+        let attestation_witness = Arc::new(std::sync::Mutex::new(
+            bowery_analysis::attestation::AttestationWitness::new(),
+        ));
         let mut responders = crate::corroboration::ResponderRegistry::new();
+        if mesh.is_some() {
+            responders = responders.with(Arc::new(
+                crate::corroboration::attest::AttestResponder::new(
+                    sealer.clone(),
+                    exe_digest.clone(),
+                    probe_health.clone(),
+                    eventlog_store.clone(),
+                    audit_sink.clone(),
+                ),
+            ));
+        }
         if mesh.is_some()
             && let Some(log) = eventlog_store.as_ref()
         {
@@ -825,6 +892,15 @@ impl Agent {
             .with_extra_table(Arc::new(crate::sql_tables::BoweryRevocationsTable::new(
                 revocations.clone(),
             )))
+            .with_extra_table(Arc::new(crate::sql_tables::BoweryResponseStateTable::new(
+                response_state.clone(),
+            )))
+            .with_extra_table(Arc::new(crate::sql_tables::BoweryHerdBlocksTable::new(
+                herd_store.clone(),
+            )))
+            .with_extra_table(Arc::new(
+                crate::sql_tables::BoweryPeerAttestationsTable::new(attestation_witness.clone()),
+            ))
             .with_extra_table(Arc::new(
                 crate::sql_tables::BoweryBaselineBinariesTable::new(baseline.clone()),
             ))
@@ -882,6 +958,18 @@ impl Agent {
                     None => status,
                 }
             }));
+        // LLM queue + real host role summary, built before YaraContext /
+        // CorroborationContext / PipelineContext so every detection path
+        // shares the same bounded worker and up-to-date host profile.
+        let queue_cfg = QueueConfig {
+            capacity: config.llm.queue_capacity,
+            per_request_deadline: config.llm.request_deadline,
+        };
+        let (llm_out_tx, llm_out_rx) = mpsc::channel::<InferenceOutcome>(queue_cfg.capacity);
+        let llm_queue = InferenceQueue::start(llm.clone(), &queue_cfg, llm_out_tx);
+        let llm_submitter = llm_queue.submitter();
+        let role_summary = Arc::new(std::sync::RwLock::new(compute_role_summary(&baseline)));
+
         let sql_engine = Arc::new(sql_engine);
         let op_router = Arc::new(OperatorCommandRouter {
             sql: Some(sql_engine.clone()),
@@ -898,6 +986,8 @@ impl Agent {
                 store: silences.clone(),
                 operators: operators.clone(),
             })),
+            response_state: Some(response_state.clone()),
+            herd_store: Some(herd_store.clone()),
             yara: Some(Arc::new(YaraContext {
                 store: yara_store.clone(),
                 // Remembering a push for 30 minutes is far longer than any
@@ -909,6 +999,9 @@ impl Agent {
                 )),
                 config: config.yara.clone(),
                 originator_fp: fingerprint,
+                llm_submitter: llm_submitter.clone(),
+                llm_threshold: config.llm.invocation_threshold,
+                role_summary: role_summary.clone(),
             })),
         });
 
@@ -941,6 +1034,8 @@ impl Agent {
         // cache is empty until the index lands, which is the same
         // not-yet-known state every other consumer already handles.
         let packages = Arc::new(bowery_analysis::provenance::ProvenanceCache::empty());
+        let herd_ctx_slot: Arc<std::sync::OnceLock<std::sync::Weak<crate::herd::HerdContext>>> =
+            Arc::new(std::sync::OnceLock::new());
         let server_ctx = crate::operator::ServerContext {
             packages: packages.clone(),
             operators: operators.clone(),
@@ -952,6 +1047,7 @@ impl Agent {
             qa_rate_limit: qa_rate_limit.clone(),
             responders: responders.clone(),
             coverage_bar,
+            herd: herd_ctx_slot.clone(),
         };
 
         let peer_connections = if edge_material.is_some() {
@@ -996,14 +1092,6 @@ impl Agent {
             )
         });
 
-        // LLM queue + outcomes bridge
-        let queue_cfg = QueueConfig {
-            capacity: config.llm.queue_capacity,
-            per_request_deadline: config.llm.request_deadline,
-        };
-        let (llm_out_tx, llm_out_rx) = mpsc::channel::<InferenceOutcome>(queue_cfg.capacity);
-        let llm_queue = InferenceQueue::start(llm.clone(), &queue_cfg, llm_out_tx);
-        let llm_submitter = llm_queue.submitter();
         // Shared with the whisper round: parked here when an action
         // needs the fleet's agreement, released there when it arrives.
         let pending_actions = Arc::new(crate::pending_actions::PendingActions::new(
@@ -1036,58 +1124,86 @@ impl Agent {
         );
 
         let (whisper_qa_tx, whisper_qa_rx) = mpsc::channel::<WhisperQaTrigger>(64);
-        let (whisper_qa_task, edge_tap, edge_streamer_task) = if let Some(edge_mat) = edge_material
-        {
-            let (alert_tap_tx, alert_tap_rx) = mpsc::channel(256);
-            inbox.install_append_tap(alert_tap_tx);
-            let (tap, edge_event_rx, edge_dropped) = crate::edge::EdgeEventTap::new(
-                config.edge.queue_capacity,
-                &config.edge.stream_kinds,
-            );
-            let streamer = crate::edge::spawn_edge_streamer(crate::edge::EdgeStreamerDeps {
-                material: edge_mat,
-                endpoint: endpoint.clone(),
-                sealer: sealer.clone(),
-                baseline: baseline.clone(),
-                operators: operators.clone(),
-                sql_engine: sql_engine.clone(),
-                sql_max_timeout: config.sql.max_timeout,
-                alert_rx: alert_tap_rx,
-                event_rx: edge_event_rx,
-                whisper_rx: whisper_qa_rx,
-                dropped_counter: edge_dropped,
-                shutdown_rx: shutdown_rx.clone(),
-            });
-            (None, Some(tap), Some(streamer))
-        } else {
-            let mesh_ref = mesh
-                .as_ref()
-                .expect("non-edge agent always starts chitchat mesh")
-                .clone();
-            let qa_task = spawn_whisper_qa_task(
-                whisper_qa_rx,
-                peer_connections.clone(),
-                known_neighbors.clone(),
-                sealer.clone(),
-                mesh_ref,
-                baseline.clone(),
-                config.whisper.qa.clone(),
-                llm_submitter.clone(),
-                config.llm.invocation_threshold,
-                events_tx.clone(),
-                crate::whisper_qa::ConfirmSink {
-                    pending: pending_actions.clone(),
-                    release_tx: Some(release_tx.clone()),
+        let (whisper_qa_task, herd_ctx, edge_tap, edge_streamer_task) =
+            if let Some(edge_mat) = edge_material {
+                let (alert_tap_tx, alert_tap_rx) = mpsc::channel(256);
+                inbox.install_append_tap(alert_tap_tx);
+                let (tap, edge_event_rx, edge_dropped) = crate::edge::EdgeEventTap::new(
+                    config.edge.queue_capacity,
+                    &config.edge.stream_kinds,
+                );
+                let streamer = crate::edge::spawn_edge_streamer(crate::edge::EdgeStreamerDeps {
+                    material: edge_mat,
+                    endpoint: endpoint.clone(),
+                    sealer: sealer.clone(),
+                    baseline: baseline.clone(),
+                    operators: operators.clone(),
+                    sql_engine: sql_engine.clone(),
+                    sql_max_timeout: config.sql.max_timeout,
+                    alert_rx: alert_tap_rx,
+                    event_rx: edge_event_rx,
+                    whisper_rx: whisper_qa_rx,
+                    dropped_counter: edge_dropped,
+                    shutdown_rx: shutdown_rx.clone(),
+                });
+                (None, None, Some(tap), Some(streamer))
+            } else {
+                let mesh_ref = mesh
+                    .as_ref()
+                    .expect("non-edge agent always starts chitchat mesh")
+                    .clone();
+                let herd_ctx = Arc::new(crate::herd::HerdContext {
+                    store: herd_store.clone(),
+                    cfg: config.response.herd_immunity.clone(),
+                    kn: known_neighbors.clone(),
+                    revocations: revocations.clone(),
+                    baseline: baseline.clone(),
+                    packages: packages.clone(),
+                    pool: peer_connections.clone(),
+                    sealer: sealer.clone(),
+                    mesh: mesh_ref.clone(),
                     inbox: inbox.clone(),
-                    originator_fp: fingerprint,
-                    alert_threshold: config.alerts.threshold,
+                    detections: detection_stats.clone(),
+                    response_engine: response_engine.clone(),
+                    audit_sink: audit_sink.clone(),
+                    identity: identity.clone(),
+                    events_tx: events_tx.clone(),
                     backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
-                    quorum: config.whisper.qa.quorum,
-                },
-                shutdown_rx.clone(),
-            );
-            (Some(qa_task), None, None)
-        };
+                });
+                let _ = herd_ctx_slot.set(Arc::downgrade(&herd_ctx));
+                let qa_task = spawn_whisper_qa_task(
+                    whisper_qa_rx,
+                    peer_connections.clone(),
+                    known_neighbors.clone(),
+                    sealer.clone(),
+                    mesh_ref.clone(),
+                    baseline.clone(),
+                    config.whisper.qa.clone(),
+                    llm_submitter.clone(),
+                    config.llm.invocation_threshold,
+                    events_tx.clone(),
+                    crate::whisper_qa::ConfirmSink {
+                        pending: pending_actions.clone(),
+                        release_tx: Some(release_tx.clone()),
+                        inbox: inbox.clone(),
+                        originator_fp: fingerprint,
+                        alert_threshold: config.alerts.threshold,
+                        backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
+                        quorum: config.whisper.qa.quorum,
+                        herd: Some(Arc::new(crate::herd::HerdPublishContext {
+                            store: herd_store.clone(),
+                            cfg: config.response.herd_immunity.clone(),
+                            packages: packages.clone(),
+                            kn: known_neighbors.clone(),
+                            pool: peer_connections.clone(),
+                            sealer: sealer.clone(),
+                            mesh: mesh_ref.clone(),
+                        })),
+                    },
+                    shutdown_rx.clone(),
+                );
+                (Some(qa_task), Some(herd_ctx), None, None)
+            };
 
         let bridge_puller_task = if let Some(bridge_mat) = bridge_material {
             Some(
@@ -1143,6 +1259,13 @@ impl Agent {
         {
             let packages = packages.clone();
             let mut shutdown = shutdown_rx.clone();
+            let sweep_enabled = config.detection.startup_sweep;
+            let sweep_detections = detection_stats.clone();
+            let sweep_inbox = inbox.clone();
+            let sweep_events_tx = events_tx.clone();
+            let sweep_llm_submitter = llm_submitter.clone();
+            let sweep_llm_threshold = config.llm.invocation_threshold;
+            let sweep_role_summary = role_summary.clone();
             tokio::spawn(async move {
                 async fn load() -> Option<bowery_analysis::provenance::PackageIndex> {
                     tokio::task::spawn_blocking(
@@ -1153,7 +1276,8 @@ impl Agent {
                 }
 
                 if let Some(index) = load().await {
-                    if index.is_available() {
+                    let loaded_ok = index.is_available();
+                    if loaded_ok {
                         info!(executables = index.len(), "package provenance index loaded");
                     } else {
                         warn!(
@@ -1161,7 +1285,113 @@ impl Agent {
                              provenance and rare binaries will score as never-seen"
                         );
                     }
-                    packages.install(index);
+                    #[cfg(target_os = "linux")]
+                    let index = if loaded_ok && sweep_enabled {
+                        let (index, findings) = tokio::task::spawn_blocking(move || {
+                            let findings =
+                                bowery_analysis::startup_sweep::run_linux_startup_sweep(&|p| {
+                                    let sha = bowery_events::enrich::sha256_file(p).ok();
+                                    index.classify_on_disk(p, sha)
+                                });
+                            (index, findings)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                bowery_analysis::provenance::PackageIndex::unavailable(),
+                                Vec::new(),
+                            )
+                        });
+                        if !*shutdown.borrow() {
+                            for f in findings {
+                                sweep_detections.record(f.rule_id);
+                                let ep = format!(
+                                    "startup-{}-{}",
+                                    f.rule_id,
+                                    crate::inbox::current_unix_ms()
+                                );
+                                let suspicion = f.suspicion();
+                                let why = format!(
+                                    "boot-time sweep flagged {}: {}",
+                                    f.path.display(),
+                                    f.detail
+                                );
+                                let appended = sweep_inbox.append(
+                                    crate::alert_builder::AlertBuilder::new(
+                                        fingerprint,
+                                        crate::alert_builder::PRE_FILTER_BACKEND,
+                                        f.rule_id,
+                                        ep.clone(),
+                                        suspicion,
+                                        why.clone(),
+                                    )
+                                    .subject(f.path.display().to_string())
+                                    .build(),
+                                );
+                                if appended.stored() {
+                                    let _ = sweep_events_tx.send(AgentEvent::AlertEmitted {
+                                        episode_id: ep.clone(),
+                                        suspicion,
+                                    });
+                                    if suspicion >= sweep_llm_threshold {
+                                        let role = current_role_summary(&sweep_role_summary);
+                                        let mut llm_ctx = bowery_llm::AnalysisContext::new(
+                                            bowery_analysis::Verdict {
+                                                episode_id: ep.clone(),
+                                                suspicion,
+                                                score: bowery_analysis::BinaryScore {
+                                                    value: suspicion,
+                                                    baseline_seen_count: 0,
+                                                    reason: format!(
+                                                        "boot-time persistence sweep `{}`",
+                                                        f.rule_id
+                                                    ),
+                                                },
+                                                rule_hits: vec![bowery_analysis::RuleHit {
+                                                    rule_id: f.rule_id,
+                                                    severity:
+                                                        bowery_analysis::RuleSeverity::from_weight(
+                                                            suspicion,
+                                                        ),
+                                                    reason: why,
+                                                }],
+                                            },
+                                        )
+                                        .with_role_summary(role)
+                                        .with_subject(f.path.display().to_string())
+                                        .refining_in_place();
+                                        llm_ctx.extra.push((
+                                            "path".to_string(),
+                                            f.path.display().to_string(),
+                                        ));
+                                        llm_ctx.extra.push(("detail".to_string(), f.detail));
+                                        if let Err(reason) = sweep_llm_submitter.submit(llm_ctx) {
+                                            let _ = sweep_events_tx.send(AgentEvent::LlmShed {
+                                                episode_id: ep,
+                                                reason: reason.into(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        index
+                    } else {
+                        index
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (
+                        sweep_enabled,
+                        &sweep_detections,
+                        &sweep_inbox,
+                        &sweep_events_tx,
+                        &sweep_llm_submitter,
+                        sweep_llm_threshold,
+                        &sweep_role_summary,
+                    );
+                    if index.is_available() || !loaded_ok {
+                        packages.install(index);
+                    }
                 }
 
                 let period = Duration::from_mins(1);
@@ -1220,6 +1450,8 @@ impl Agent {
                     originator_fp: fingerprint,
                     backend_label: crate::alert_builder::PRE_FILTER_BACKEND.to_string(),
                     llm_submitter: llm_submitter.clone(),
+                    llm_threshold: config.llm.invocation_threshold,
+                    role_summary: role_summary.clone(),
                     config: config.whisper.corroboration.clone(),
                     events_tx: events_tx.clone(),
                 },
@@ -1278,6 +1510,8 @@ impl Agent {
             events_tx: events_tx.clone(),
             llm_submitter,
             llm_threshold: config.llm.invocation_threshold,
+            role_summary: role_summary.clone(),
+            bundler: Arc::new(crate::bundler::AlertBundler::new()),
             whisper_threshold: config.whisper.qa.threshold,
             whisper_qa_tx,
             claims,
@@ -1311,6 +1545,10 @@ impl Agent {
             }),
             honeytokens: honeytokens.clone(),
             edge_tap,
+            herd_store: Some(herd_store.clone()),
+            response_engine: Some(response_engine.clone()),
+            audit_sink: Some(audit_sink.clone()),
+            identity: Some(identity.clone()),
         };
         let pipeline_task = crate::pipeline::spawn(
             pipeline_ctx,
@@ -1350,6 +1588,7 @@ impl Agent {
             spawn_role_publisher_task(
                 m.clone(),
                 baseline.clone(),
+                role_summary.clone(),
                 config.role.publish_interval,
                 events_tx.clone(),
                 shutdown_rx.clone(),
@@ -1367,6 +1606,27 @@ impl Agent {
                 detection_stats.clone(),
                 inbox.clone(),
                 identity.fingerprint(),
+                llm.name().to_string(),
+                events_tx.clone(),
+                config.role.publish_interval,
+                shutdown_rx.clone(),
+            )
+        });
+
+        let attestation_task = (mesh.is_some() && config.detection.peer_attestation).then(|| {
+            let m = mesh.as_ref().expect("checked is_some").clone();
+            spawn_attestation_task(
+                m,
+                sealer.clone(),
+                known_neighbors.clone(),
+                peer_connections.clone(),
+                exe_digest.clone(),
+                probe_health.clone(),
+                eventlog_store.clone(),
+                audit_sink.clone(),
+                attestation_witness.clone(),
+                detection_stats.clone(),
+                inbox.clone(),
                 llm.name().to_string(),
                 events_tx.clone(),
                 config.role.publish_interval,
@@ -1430,6 +1690,8 @@ impl Agent {
             action_release_task,
             role_publisher_task,
             log_witness_task,
+            attestation_task,
+            herd_ctx,
             bloom_publisher_task,
             location_publisher_task,
             llm_outcomes_task,
@@ -1585,6 +1847,9 @@ impl Agent {
         if let Some(t) = self.log_witness_task.take() {
             let _ = t.await;
         }
+        if let Some(t) = self.attestation_task.take() {
+            let _ = t.await;
+        }
         if let Some(t) = self.bloom_publisher_task.take() {
             let _ = t.await;
         }
@@ -1605,6 +1870,7 @@ impl Agent {
         if let Some(llm_queue) = self.llm_queue.take() {
             llm_queue.shutdown().await;
         }
+        self.herd_ctx.take();
         if let Some(mesh_arc) = self.mesh.take()
             && let Ok(mesh) = Arc::try_unwrap(mesh_arc)
         {
@@ -1837,6 +2103,10 @@ pub(crate) struct OperatorCommandRouter {
     /// Operator judgements about which findings are benign. `None` on an
     /// agent that cannot accept them at all.
     pub silence: Option<Arc<SilenceContext>>,
+    /// Active containment state & blocker control hook for `ResponseControl`.
+    pub response_state: Option<crate::response_state::ResponseStateHandle>,
+    /// Active herd-immunity block store (for `clear_herd` control op).
+    pub herd_store: Option<crate::herd::HerdBlockStore>,
 }
 
 /// Hop budget ceiling for revocation propagation. Small on purpose: a
@@ -1856,6 +2126,9 @@ pub(crate) struct YaraContext {
     pub config: crate::config::YaraConfig,
     /// This agent's own fingerprint, stamped on emitted alerts.
     pub originator_fp: Fingerprint,
+    pub llm_submitter: bowery_llm::Submitter,
+    pub llm_threshold: f32,
+    pub role_summary: Arc<std::sync::RwLock<String>>,
 }
 
 /// Token-bucket rate limiter keyed on peer fingerprint. Each request
@@ -2707,12 +2980,18 @@ fn handle_llm_outcome(
                         .unwrap_or_default(),
                 )
                 .exe_sha256_hex(ctx.exe_sha256_hex.clone().unwrap_or_default())
-                .context(
-                    ctx.extra
+                .context({
+                    let mut attrs: Vec<bowery_proto::Attribute> = ctx
+                        .extra
                         .iter()
                         .map(|(k, v)| bowery_proto::Attribute::new(k, v))
-                        .collect(),
-                )
+                        .collect();
+                    attrs.push(bowery_proto::Attribute::new(
+                        "disposition",
+                        verdict.disposition.as_str(),
+                    ));
+                    attrs
+                })
                 .suggested_actions(verdict.suggested_actions.clone())
                 .build();
                 let appended = inbox.append(alert);
@@ -2736,11 +3015,12 @@ fn handle_llm_outcome(
                 // to be refined in place: its alert is already complete
                 // and correct, and a second one would undo the repeat
                 // fold that had carefully produced just the one.
-                let damped = inbox.apply_model_verdict(
+                let damped = inbox.apply_model_verdict_with_disposition(
                     &episode_id,
                     verdict.suspicion,
                     &verdict.rationale,
                     &verdict.backend,
+                    Some(verdict.disposition.as_str()),
                 );
                 if damped > 0 {
                     info!(
@@ -2935,6 +3215,27 @@ fn materialise_action(
                 None
             }
         }
+        "block_connect" => {
+            let raw_addr = ctx
+                .extra
+                .iter()
+                .find(|(k, _)| k == "remote_addr" || k == "dst_ip" || k == "dest_ip")
+                .map(|(_, v)| v.as_str())?;
+            let addr = raw_addr.parse::<std::net::IpAddr>().ok()?;
+            let port = ctx
+                .extra
+                .iter()
+                .find(|(k, _)| k == "remote_port" || k == "dst_port" || k == "dest_port")
+                .and_then(|(_, v)| v.parse::<u16>().ok())
+                .unwrap_or(0);
+            Some(bowery_response::Action::block_connect(
+                addr, port, episode_id,
+            ))
+        }
+        "quarantine_host" => Some(bowery_response::Action::quarantine_host(
+            bowery_response::action::DEFAULT_QUARANTINE_TTL_SECS,
+            episode_id,
+        )),
         _ => action::from_id(action_id, episode_id, ctx.exe_pid, ctx.exe_comm.as_deref()),
     }
 }
@@ -3131,9 +3432,333 @@ fn decode_log_report(encoded: &str) -> Option<bowery_proto::LogReport> {
     bowery_proto::LogReport::decode(bytes.as_slice()).ok()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_attestation_task(
+    mesh: Arc<Mesh>,
+    sealer: Arc<Sealer>,
+    kn: Arc<KnownNeighbors>,
+    pool: PeerConnections,
+    exe_digest: Arc<crate::corroboration::attest::ExeDigestTracker>,
+    probe_health: Option<Arc<bowery_events::source::ProbeHealth>>,
+    event_log: Option<Arc<bowery_eventlog::EventLog>>,
+    audit_sink: Arc<dyn AuditSink>,
+    witness: Arc<std::sync::Mutex<bowery_analysis::attestation::AttestationWitness>>,
+    detections: Arc<crate::detection_stats::DetectionStats>,
+    inbox: Arc<AlertInbox>,
+    backend_label: String,
+    events_tx: broadcast::Sender<AgentEvent>,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    tick_count = tick_count.wrapping_add(1);
+                    let local = crate::corroboration::attest::collect_local_attestation(
+                        &exe_digest,
+                        probe_health.as_ref(),
+                        event_log.as_ref(),
+                        &audit_sink,
+                    )
+                    .await;
+                    let signed = local.into_signed_proto(&sealer);
+                    let encoded = {
+                        use base64::Engine as _;
+                        use prost::Message as _;
+                        base64::engine::general_purpose::STANDARD.encode(signed.encode_to_vec())
+                    };
+                    if let Err(e) = mesh.set_state(bowery_mesh::KEY_ATTESTATION, encoded).await {
+                        warn!(error = %e, "failed to publish peer attestation");
+                    }
+                    witness_peer_attestations(
+                        &mesh,
+                        &witness,
+                        &detections,
+                        &inbox,
+                        sealer.fingerprint(),
+                        &backend_label,
+                        &events_tx,
+                    );
+                    if tick_count.is_multiple_of(2) {
+                        run_active_attestation_challenges(
+                            &mesh,
+                            &kn,
+                            &pool,
+                            &sealer,
+                            &witness,
+                            &detections,
+                            &inbox,
+                            &backend_label,
+                            &events_tx,
+                        )
+                        .await;
+                    }
+                }
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+    })
+}
+
+fn emit_attestation_findings(
+    findings: Vec<bowery_analysis::attestation::AttestationFinding>,
+    detections: &Arc<crate::detection_stats::DetectionStats>,
+    inbox: &Arc<AlertInbox>,
+    originator_fp: Fingerprint,
+    backend_label: &str,
+    events_tx: &broadcast::Sender<AgentEvent>,
+) {
+    for f in findings {
+        detections.record(f.rule_id);
+        let why = bowery_analysis::attestation::rationale(&f);
+        let suspicion = f.suspicion();
+        warn!(rule = f.rule_id, peer = %f.host_fp_hex, detail = %f.detail, "peer attestation anomaly");
+        let episode_id = format!("attest-{}-{}", f.rule_id, crate::inbox::current_unix_ms());
+        let appended = inbox.append(
+            crate::alert_builder::AlertBuilder::new(
+                originator_fp,
+                backend_label,
+                f.rule_id,
+                episode_id.clone(),
+                suspicion,
+                why,
+            )
+            .context(vec![
+                bowery_proto::Attribute::new("peer", f.host_fp_hex),
+                bowery_proto::Attribute::new("detail", f.detail),
+            ])
+            .build(),
+        );
+        if appended.stored() {
+            let _ = events_tx.send(AgentEvent::AlertEmitted {
+                episode_id,
+                suspicion,
+            });
+        }
+    }
+}
+
+fn decode_peer_attestation(encoded: &str) -> Option<bowery_proto::PeerAttestation> {
+    use base64::Engine as _;
+    use prost::Message as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    bowery_proto::PeerAttestation::decode(bytes.as_slice()).ok()
+}
+
+fn attestation_snapshot_from_proto(
+    a: &bowery_proto::PeerAttestation,
+) -> bowery_analysis::attestation::AttestationSnapshot {
+    let exe = <[u8; 32]>::try_from(a.agent_exe_sha256.as_slice()).unwrap_or([0u8; 32]);
+    let bpf = <[u8; 32]>::try_from(a.bpf_obj_sha256.as_slice()).unwrap_or([0u8; 32]);
+    let tip = <[u8; 32]>::try_from(a.audit_tip_sha256.as_slice()).unwrap_or([0u8; 32]);
+    bowery_analysis::attestation::AttestationSnapshot {
+        reported_unix_ms: a.reported_unix_ms,
+        agent_exe_sha256: exe,
+        bpf_obj_sha256: bpf,
+        probes_expected: a.probes_expected,
+        probes_attached: a.probes_attached,
+        event_log_seq: a.event_log_seq,
+        audit_log_seq: a.audit_log_seq,
+        audit_tip_sha256: tip,
+        binary_modified_on_disk: a.binary_modified_on_disk,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn witness_peer_attestations(
+    mesh: &Arc<Mesh>,
+    witness: &Arc<std::sync::Mutex<bowery_analysis::attestation::AttestationWitness>>,
+    detections: &Arc<crate::detection_stats::DetectionStats>,
+    inbox: &Arc<AlertInbox>,
+    originator_fp: Fingerprint,
+    backend_label: &str,
+    events_tx: &broadcast::Sender<AgentEvent>,
+) {
+    for peer in mesh.peers() {
+        let Some(encoded) = peer.attestation.as_ref() else {
+            continue;
+        };
+        let Some(att) = decode_peer_attestation(encoded) else {
+            continue;
+        };
+        if att.host_fp.as_slice() != peer.fingerprint.as_bytes() {
+            continue;
+        }
+        let Some(input) = att.signing_input() else {
+            continue;
+        };
+        let Ok(sig) = bowery_crypto::Signature::from_slice(&att.signature) else {
+            continue;
+        };
+        if bowery_crypto::Identity::verify(&peer.verifying_key, &input, &sig).is_err() {
+            warn!(peer = %peer.fingerprint, "peer attestation signature invalid; ignored");
+            continue;
+        }
+        let snap = attestation_snapshot_from_proto(&att);
+        let findings = witness
+            .lock()
+            .map(|mut w| w.observe_snapshot(&peer.fingerprint.to_hex(), snap))
+            .unwrap_or_default();
+        emit_attestation_findings(
+            findings,
+            detections,
+            inbox,
+            originator_fp,
+            backend_label,
+            events_tx,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_active_attestation_challenges(
+    mesh: &Arc<Mesh>,
+    kn: &Arc<KnownNeighbors>,
+    pool: &PeerConnections,
+    sealer: &Sealer,
+    witness: &Arc<std::sync::Mutex<bowery_analysis::attestation::AttestationWitness>>,
+    detections: &Arc<crate::detection_stats::DetectionStats>,
+    inbox: &Arc<AlertInbox>,
+    backend_label: &str,
+    events_tx: &broadcast::Sender<AgentEvent>,
+) {
+    for peer in mesh.peers() {
+        if kn.resolve(&peer.fingerprint).is_none() {
+            continue;
+        }
+        let fp_hex = peer.fingerprint.to_hex();
+        match crate::corroboration::attest::challenge_peer(
+            pool,
+            kn,
+            sealer,
+            &peer,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(snap) => {
+                let findings = witness
+                    .lock()
+                    .map(|mut w| {
+                        w.record_challenge_success(&fp_hex);
+                        w.observe_snapshot(&fp_hex, snap)
+                    })
+                    .unwrap_or_default();
+                emit_attestation_findings(
+                    findings,
+                    detections,
+                    inbox,
+                    sealer.fingerprint(),
+                    backend_label,
+                    events_tx,
+                );
+            }
+            Err(reason) => {
+                let finding = witness
+                    .lock()
+                    .ok()
+                    .and_then(|mut w| w.record_challenge_failure(&fp_hex, &reason));
+                if let Some(f) = finding {
+                    emit_attestation_findings(
+                        vec![f],
+                        detections,
+                        inbox,
+                        sealer.fingerprint(),
+                        backend_label,
+                        events_tx,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Read the cached host role summary string without blocking.
+pub(crate) fn current_role_summary(slot: &std::sync::RwLock<String>) -> String {
+    slot.read().map_or_else(
+        |_| format!("{}/{} host", std::env::consts::OS, std::env::consts::ARCH),
+        |s| s.clone(),
+    )
+}
+
+/// Derive a concise, deterministic host role summary from OS/arch and observed
+/// baseline binaries (e.g. `"linux/x86_64 (web, db, ssh; 412 binaries)"`).
+pub(crate) fn compute_role_summary(baseline: &Baseline) -> String {
+    let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let paths = baseline.sample_exe_paths(512).unwrap_or_default();
+    if paths.is_empty() {
+        return format!("{os_arch} host");
+    }
+    let count = baseline.count_binaries().unwrap_or(paths.len() as u64);
+
+    let mut has_web = false;
+    let mut has_db = false;
+    let mut has_containers = false;
+    let mut has_dev = false;
+    let mut has_workstation = false;
+    let mut has_ssh = false;
+
+    for path in &paths {
+        let base = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "nginx" | "httpd" | "apache2" | "caddy" | "haproxy" | "envoy" | "w3wp.exe" => {
+                has_web = true;
+            }
+            "postgres" | "mysqld" | "mariadbd" | "redis-server" | "mongod" | "sqlservr.exe" => {
+                has_db = true;
+            }
+            "dockerd" | "containerd" | "kubelet" | "podman" => has_containers = true,
+            "rustc" | "cargo" | "gcc" | "clang" | "go" | "node" | "python3" | "git"
+            | "msbuild.exe" => has_dev = true,
+            "firefox" | "firefox.exe" | "chrome" | "chrome.exe" | "chromium" | "code"
+            | "code.exe" | "explorer.exe" | "gnome-shell" | "sway" | "hyprland" => {
+                has_workstation = true;
+            }
+            "sshd" => has_ssh = true,
+            _ => {}
+        }
+    }
+
+    let mut tags = Vec::new();
+    if has_web {
+        tags.push("web");
+    }
+    if has_db {
+        tags.push("db");
+    }
+    if has_containers {
+        tags.push("containers");
+    }
+    if has_dev {
+        tags.push("dev/build");
+    }
+    if has_workstation && tags.len() < 4 {
+        tags.push("workstation");
+    }
+    if has_ssh && tags.len() < 4 {
+        tags.push("ssh");
+    }
+    if tags.is_empty() {
+        format!("{os_arch} host ({count} binaries)")
+    } else {
+        format!("{os_arch} ({}; {count} binaries)", tags.join(", "))
+    }
+}
+
 fn spawn_role_publisher_task(
     mesh: Arc<Mesh>,
     baseline: Arc<Baseline>,
+    role_summary: Arc<std::sync::RwLock<String>>,
     interval: Duration,
     events_tx: broadcast::Sender<AgentEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -3144,7 +3769,7 @@ fn spawn_role_publisher_task(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    publish_role_vector(&mesh, &baseline, &events_tx).await;
+                    publish_role_vector(&mesh, &baseline, &role_summary, &events_tx).await;
                 }
                 _ = shutdown_rx.changed() => break,
             }
@@ -3155,23 +3780,30 @@ fn spawn_role_publisher_task(
 async fn publish_role_vector(
     mesh: &Arc<Mesh>,
     baseline: &Arc<Baseline>,
+    role_summary: &Arc<std::sync::RwLock<String>>,
     events_tx: &broadcast::Sender<AgentEvent>,
 ) {
     let baseline_for_call = baseline.clone();
-    let features =
-        match tokio::task::spawn_blocking(move || RoleFeatures::from_baseline(&baseline_for_call))
-            .await
-        {
-            Ok(Ok(features)) => features,
-            Ok(Err(e)) => {
-                warn!(error = %e, "role features computation failed");
-                return;
-            }
-            Err(e) => {
-                warn!(error = %e, "role features task panicked");
-                return;
-            }
-        };
+    let computed = tokio::task::spawn_blocking(move || {
+        let features = RoleFeatures::from_baseline(&baseline_for_call)?;
+        let summary = compute_role_summary(&baseline_for_call);
+        Ok::<_, bowery_baseline::Error>((features, summary))
+    })
+    .await;
+    let (features, summary) = match computed {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            warn!(error = %e, "role features computation failed");
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "role features task panicked");
+            return;
+        }
+    };
+    if let Ok(mut slot) = role_summary.write() {
+        *slot = summary;
+    }
     let vector = RoleVector::from_features(&features);
     let encoded = vector.to_base64();
     let binary_count = features.binary_count;
@@ -3623,9 +4255,9 @@ mod llm_outcome_tests {
                     // Above the threshold, so a refined alert is
                     // appended and carries this.
                     suspicion: 0.88,
+                    disposition: bowery_llm::Disposition::LikelyMalicious,
                     rationale: "a rewritten system binary".into(),
                     suggested_actions: Vec::new(),
-                    whisper_query: String::new(),
                     backend: "llama-cpp/gemma-4-e2b-it-q4_k_m".into(),
                 }),
             },
@@ -3721,9 +4353,9 @@ mod llm_outcome_tests {
                 ctx: Box::new(bowery_llm::AnalysisContext::new(pre)),
                 verdict: Box::new(LlmVerdict {
                     suspicion: 0.05,
+                    disposition: bowery_llm::Disposition::BenignAdmin,
                     rationale: "apt.systemd.daily running unattended-upgrade; routine".into(),
                     suggested_actions: Vec::new(),
-                    whisper_query: String::new(),
                     backend: "test".into(),
                 }),
             },
@@ -3752,6 +4384,7 @@ mod llm_outcome_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn below_threshold_verdict_suppresses_suggested_actions_and_inode_action_wires_through() {
         let inbox = Arc::new(AlertInbox::new(64, Duration::from_hours(72)));
         let identity = Arc::new(Identity::generate());
@@ -3762,6 +4395,7 @@ mod llm_outcome_tests {
             disabled: false,
             block_exec_deny_list: Vec::new(),
             require_corroboration: vec!["block_exec_by_inode".into()],
+            network_allowlist: Vec::new(),
         };
         let engine: Arc<dyn ResponseEngine> = Arc::new(NoopEngine::new(policy));
         let audit_sink: Arc<dyn AuditSink> = Arc::new(NoopSink);
@@ -3803,9 +4437,9 @@ mod llm_outcome_tests {
                 ),
                 verdict: Box::new(LlmVerdict {
                     suspicion: 0.1,
+                    disposition: bowery_llm::Disposition::BenignAdmin,
                     rationale: "benign".into(),
                     suggested_actions: vec!["kill_process".into()],
-                    whisper_query: String::new(),
                     backend: "test".into(),
                 }),
             },
@@ -3835,9 +4469,9 @@ mod llm_outcome_tests {
                 ),
                 verdict: Box::new(LlmVerdict {
                     suspicion: 0.95,
+                    disposition: bowery_llm::Disposition::LikelyMalicious,
                     rationale: "confirmed dropper".into(),
                     suggested_actions: vec!["block_exec_by_inode".into()],
-                    whisper_query: String::new(),
                     backend: "test".into(),
                 }),
             },
@@ -3862,5 +4496,42 @@ mod llm_outcome_tests {
             ("ep-malicious".to_string(), "block_exec_by_inode"),
             "ep-benign must never have fired, and ep-malicious must wire block_exec_by_inode"
         );
+    }
+
+    #[test]
+    fn compute_role_summary_handles_empty_and_tagged_baselines() {
+        let b = Baseline::open_in_memory().unwrap();
+        let empty = compute_role_summary(&b);
+        assert!(empty.contains(std::env::consts::OS));
+        assert!(empty.ends_with(" host"), "got: {empty}");
+
+        for (i, path) in [
+            "/usr/sbin/nginx",
+            "/usr/lib/postgresql/16/bin/postgres",
+            "/usr/sbin/sshd",
+            "/usr/bin/cargo",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sha = [u8::try_from(i + 1).unwrap(); 32];
+            b.upsert_binary(&sha).unwrap();
+            b.record_descriptor(
+                &sha,
+                &bowery_baseline::BinaryDescriptor {
+                    exe_path: Some((*path).to_string()),
+                    size_bytes: Some(1024),
+                    pkg: None,
+                    platform: Some(bowery_proto::platform_key()),
+                },
+            )
+            .unwrap();
+        }
+        let tagged = compute_role_summary(&b);
+        assert!(tagged.contains("web"), "got: {tagged}");
+        assert!(tagged.contains("db"), "got: {tagged}");
+        assert!(tagged.contains("dev/build"), "got: {tagged}");
+        assert!(tagged.contains("ssh"), "got: {tagged}");
+        assert!(tagged.contains("4 binaries"), "got: {tagged}");
     }
 }

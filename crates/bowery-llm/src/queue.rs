@@ -234,9 +234,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(crate::backend::LlmVerdict {
                     suspicion: 0.0,
+                    disposition: crate::backend::Disposition::BenignAdmin,
                     rationale: "slow".into(),
                     suggested_actions: Vec::new(),
-                    whisper_query: String::new(),
                     backend: "slow".into(),
                 })
             }

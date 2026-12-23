@@ -306,6 +306,8 @@ where
             pkg_match: false,
             pkg_builds: 0,
             path_match: false,
+            witness_sig: Vec::new(),
+            witness_ts_unix_ms: 0,
         },
         LocalAnswer::Refused(reason) => Answer {
             episode_id: question.episode_id.clone(),

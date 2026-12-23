@@ -54,10 +54,12 @@ use aya::programs::{Lsm, TracePoint};
 use aya::{Btf, BtfError};
 use bowery_events::source::{
     DEFAULT_CHANNEL_CAPACITY, EventSource, HoneytokenWatchSink, PROBE_CONNECT, PROBE_EXEC,
-    PROBE_EXIT, PROBE_FILE, PROBE_FORK, PROBE_MODULE, PROBE_NAMES, PROBE_PTRACE, ProbeHealth,
+    PROBE_EXIT, PROBE_FILE, PROBE_FILE_MUT, PROBE_FORK, PROBE_MODULE, PROBE_NAMES, PROBE_PTRACE,
+    ProbeHealth,
 };
 use bowery_events::{
-    Event, FileOpen, NetDirection, NetFamily, NetworkConnect, ProcessExec, ProcessExit, enrich,
+    Event, FileMut, FileMutOp, FileOpen, NetDirection, NetFamily, NetworkConnect, ProcessExec,
+    ProcessExit, enrich,
 };
 pub mod btf;
 
@@ -93,6 +95,9 @@ const ACCESS_SENSITIVE_READ: u8 = 1;
 const ACCESS_HONEYTOKEN_READ: u8 = 2;
 const ACCESS_HONEYTOKEN_INODE_READ: u8 = 3;
 const ACCESS_HONEYTOKEN_INODE_DENIED: u8 = 4;
+const ACCESS_RENAME: u8 = 5;
+const ACCESS_UNLINK: u8 = 6;
+const ACCESS_CHMOD_SETID: u8 = 7;
 const HT_MODE_OBSERVE: u8 = 1;
 const HT_MODE_DENY: u8 = 2;
 
@@ -659,6 +664,68 @@ async fn run(
 
     // Populate our own TGID before arming honeytoken sensors so agent
     // rotation/self-heal opens never self-deny or flood FILE_EVENTS.
+    let mut file_mut_attached = false;
+    for (prog, tp, expected) in [
+        (
+            "sys_enter_renameat2",
+            "sys_enter_renameat2",
+            &[("newname", 40usize)][..],
+        ),
+        (
+            "sys_enter_renameat",
+            "sys_enter_renameat",
+            &[("newname", 40usize)][..],
+        ),
+        (
+            "sys_enter_rename",
+            "sys_enter_rename",
+            &[("newname", 24usize)][..],
+        ),
+        (
+            "sys_enter_unlinkat",
+            "sys_enter_unlinkat",
+            &[("pathname", 24usize), ("flag", 32usize)][..],
+        ),
+        (
+            "sys_enter_unlink",
+            "sys_enter_unlink",
+            &[("pathname", 16usize)][..],
+        ),
+        (
+            "sys_enter_fchmodat",
+            "sys_enter_fchmodat",
+            &[("filename", 24usize), ("mode", 32usize)][..],
+        ),
+        (
+            "sys_enter_chmod",
+            "sys_enter_chmod",
+            &[("filename", 16usize), ("mode", 24usize)][..],
+        ),
+    ] {
+        let trace_fmt = format!("/sys/kernel/tracing/events/syscalls/{tp}/format");
+        let debug_fmt = format!("/sys/kernel/debug/tracing/events/syscalls/{tp}/format");
+        if !Path::new(&trace_fmt).exists() && !Path::new(&debug_fmt).exists() {
+            continue;
+        }
+        let fmts = [trace_fmt.as_str(), debug_fmt.as_str()];
+        match verify_tracepoint_layout(tp, &fmts, expected) {
+            Ok(()) => {
+                if attach_tp(&mut ebpf, prog, "syscalls", tp)
+                    .map_err(|e| debug!(tp, error = %e, "file_mut probe unavailable"))
+                    .is_ok()
+                {
+                    file_mut_attached = true;
+                }
+            }
+            Err(reason) => {
+                warn!(tp, reason = %reason, "refusing to attach file_mut probe: layout mismatch");
+            }
+        }
+    }
+    if file_mut_attached {
+        health.mark_attached(PROBE_FILE_MUT);
+    }
+
     if let Some(map) = ebpf.map_mut("HONEYTOKEN_AGENT_PID")
         && let Ok(mut arr) = AyaArray::<&mut MapData, u32>::try_from(map)
     {
@@ -683,7 +750,7 @@ async fn run(
     let connect_ring = take_ring(&mut ebpf, "CONNECT_EVENTS")?;
     // Absent on an object built before the file probe existed, which
     // must still load: an agent has to survive its own rollout.
-    let file_ring = if file_probe || honeytoken_lsm_probe {
+    let file_ring = if file_probe || honeytoken_lsm_probe || file_mut_attached {
         take_ring(&mut ebpf, "FILE_EVENTS")
             .map_err(|e| warn!(error = %e, "FILE_EVENTS ring unavailable"))
             .ok()
@@ -1441,6 +1508,25 @@ fn parse_file(bytes: &[u8]) -> Option<Event> {
     if path.is_empty() {
         return None;
     }
+    if matches!(
+        raw.access,
+        ACCESS_RENAME | ACCESS_UNLINK | ACCESS_CHMOD_SETID
+    ) {
+        let op = match raw.access {
+            ACCESS_RENAME => FileMutOp::Rename,
+            ACCESS_UNLINK => FileMutOp::Unlink,
+            _ => FileMutOp::ChmodSetid,
+        };
+        return Some(Event::FileMut(FileMut {
+            pid: raw.pid,
+            comm: comm_to_string(&raw.comm),
+            op,
+            path: PathBuf::from(path),
+            mode: raw.flags,
+            truncated: raw.truncated != 0,
+            ts: std::time::SystemTime::now(),
+        }));
+    }
     Some(Event::FileOpen(FileOpen {
         pid: raw.pid,
         comm: comm_to_string(&raw.comm),
@@ -1620,6 +1706,9 @@ pub struct BpfBlocker {
     /// BTF. False means the hook cannot match on the executed file and
     /// an inode block must be refused rather than silently downgraded.
     inode_armed: bool,
+    /// Whether `lsm/socket_connect` (`block_connect`) attached on this
+    /// kernel. False means network isolation actions must be refused.
+    network_armed: bool,
 }
 
 /// `EXEC_OFFSETS` slot layout. Duplicated in `bowery-ebpf`'s
@@ -1674,7 +1763,24 @@ impl BpfBlocker {
         let mut blocker = Self {
             ebpf,
             inode_armed: false,
+            network_armed: false,
         };
+        // Best-effort attach of `lsm/socket_connect` for network isolation.
+        // Older BPF objects lack this program; leave `network_armed = false`
+        // so `block_connect` / `quarantine_host` are cleanly refused instead
+        // of silently pretending to isolate.
+        match blocker.attach_network_isolation(&btf) {
+            Ok(()) => {
+                blocker.network_armed = true;
+                info!("attached lsm/socket_connect for network isolation");
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "network isolation LSM hook NOT armed; block_connect and quarantine_host will be refused"
+                );
+            }
+        }
         // Arm inode matching if — and only if — every offset resolves
         // against the kernel actually running. A failure here is not
         // fatal: the comm blocklist still works, and the hook is written
@@ -1694,6 +1800,189 @@ impl BpfBlocker {
             }
         }
         Ok(blocker)
+    }
+
+    fn attach_network_isolation(&mut self, btf: &Btf) -> Result<(), LoaderError> {
+        let program: &mut Lsm = self
+            .ebpf
+            .program_mut("block_connect")
+            .ok_or_else(|| LoaderError::Aya("program 'block_connect' not found".into()))?
+            .try_into()
+            .map_err(|e: aya::programs::ProgramError| LoaderError::Aya(e.to_string()))?;
+        program
+            .load("socket_connect", btf)
+            .map_err(|e| LoaderError::Aya(e.to_string()))?;
+        program
+            .attach()
+            .map_err(|e| LoaderError::Aya(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Can this host enforce `block_connect` and `quarantine_host`?
+    #[must_use]
+    pub fn network_isolation_armed(&self) -> bool {
+        self.network_armed
+    }
+
+    /// Block outbound connections to `(addr, port)`. `port == 0` blocks all ports.
+    pub fn block_connect(&mut self, addr: IpAddr, port: u16) -> Result<(), LoaderError> {
+        if !self.network_armed {
+            return Err(LoaderError::Aya(
+                "network isolation hook is not armed on this kernel".into(),
+            ));
+        }
+        let port_be = port.to_be_bytes();
+        match addr {
+            IpAddr::V4(v4) => {
+                let ip = v4.octets();
+                let key = [ip[0], ip[1], ip[2], ip[3], port_be[0], port_be[1], 0, 0];
+                let mut map = self.blocked_addrs_v4_mut()?;
+                map.insert(key, 1u8, 0)
+                    .map_err(|e| LoaderError::Aya(format!("BLOCKED_ADDRS_V4 insert: {e}")))?;
+            }
+            IpAddr::V6(v6) => {
+                let ip = v6.octets();
+                let mut key = [0u8; 20];
+                key[..16].copy_from_slice(&ip);
+                key[16] = port_be[0];
+                key[17] = port_be[1];
+                let mut map = self.blocked_addrs_v6_mut()?;
+                map.insert(key, 1u8, 0)
+                    .map_err(|e| LoaderError::Aya(format!("BLOCKED_ADDRS_V6 insert: {e}")))?;
+            }
+        }
+        debug!(%addr, port, "added to BLOCKED_ADDRS");
+        Ok(())
+    }
+
+    /// Remove `(addr, port)` from `BLOCKED_ADDRS_*`. Returns `Ok(false)` when absent.
+    pub fn unblock_connect(&mut self, addr: IpAddr, port: u16) -> Result<bool, LoaderError> {
+        if !self.network_armed {
+            return Ok(false);
+        }
+        let port_be = port.to_be_bytes();
+        let res = match addr {
+            IpAddr::V4(v4) => {
+                let ip = v4.octets();
+                let key = [ip[0], ip[1], ip[2], ip[3], port_be[0], port_be[1], 0, 0];
+                let mut map = self.blocked_addrs_v4_mut()?;
+                map.remove(&key)
+            }
+            IpAddr::V6(v6) => {
+                let ip = v6.octets();
+                let mut key = [0u8; 20];
+                key[..16].copy_from_slice(&ip);
+                key[16] = port_be[0];
+                key[17] = port_be[1];
+                let mut map = self.blocked_addrs_v6_mut()?;
+                map.remove(&key)
+            }
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(false),
+            Err(e) => Err(LoaderError::Aya(format!("BLOCKED_ADDRS remove: {e}"))),
+        }
+    }
+
+    /// Enable or disable host-wide outbound quarantine, exempting the agent's
+    /// own TGID, configured mesh/whisper ports, and `allow_ips`.
+    pub fn set_quarantine(
+        &mut self,
+        enabled: bool,
+        agent_pid: u32,
+        mesh_port: u16,
+        whisper_port: u16,
+        allow_ips: &[IpAddr],
+    ) -> Result<(), LoaderError> {
+        if !self.network_armed {
+            return Err(LoaderError::Aya(
+                "network isolation hook is not armed on this kernel".into(),
+            ));
+        }
+        // Populate allowlist maps BEFORE enabling quarantine so no allowed
+        // peer or operator suffers a transient drop.
+        if enabled {
+            let mut v4_map = self.quarantine_allow_v4_mut()?;
+            for ip in allow_ips {
+                if let IpAddr::V4(v4) = ip {
+                    v4_map.insert(v4.octets(), 1u8, 0).map_err(|e| {
+                        LoaderError::Aya(format!("QUARANTINE_ALLOW_V4 insert: {e}"))
+                    })?;
+                }
+            }
+            let mut v6_map = self.quarantine_allow_v6_mut()?;
+            for ip in allow_ips {
+                if let IpAddr::V6(v6) = ip {
+                    v6_map.insert(v6.octets(), 1u8, 0).map_err(|e| {
+                        LoaderError::Aya(format!("QUARANTINE_ALLOW_V6 insert: {e}"))
+                    })?;
+                }
+            }
+        }
+        let map = self
+            .ebpf
+            .map_mut("QUARANTINE_CONFIG")
+            .ok_or_else(|| LoaderError::Aya("QUARANTINE_CONFIG map not found".into()))?;
+        let mut cfg: AyaArray<&mut MapData, u32> =
+            AyaArray::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))?;
+        cfg.set(1, agent_pid, 0)
+            .map_err(|e| LoaderError::Aya(format!("QUARANTINE_CONFIG[1]: {e}")))?;
+        cfg.set(2, u32::from(mesh_port), 0)
+            .map_err(|e| LoaderError::Aya(format!("QUARANTINE_CONFIG[2]: {e}")))?;
+        cfg.set(3, u32::from(whisper_port), 0)
+            .map_err(|e| LoaderError::Aya(format!("QUARANTINE_CONFIG[3]: {e}")))?;
+        cfg.set(0, u32::from(enabled), 0)
+            .map_err(|e| LoaderError::Aya(format!("QUARANTINE_CONFIG[0]: {e}")))?;
+        info!(
+            enabled,
+            agent_pid,
+            mesh_port,
+            whisper_port,
+            allowed = allow_ips.len(),
+            "updated quarantine state"
+        );
+        Ok(())
+    }
+
+    fn blocked_addrs_v4_mut(
+        &mut self,
+    ) -> Result<AyaHashMap<&mut MapData, [u8; 8], u8>, LoaderError> {
+        let map = self
+            .ebpf
+            .map_mut("BLOCKED_ADDRS_V4")
+            .ok_or_else(|| LoaderError::Aya("BLOCKED_ADDRS_V4 map not found".into()))?;
+        AyaHashMap::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))
+    }
+
+    fn blocked_addrs_v6_mut(
+        &mut self,
+    ) -> Result<AyaHashMap<&mut MapData, [u8; 20], u8>, LoaderError> {
+        let map = self
+            .ebpf
+            .map_mut("BLOCKED_ADDRS_V6")
+            .ok_or_else(|| LoaderError::Aya("BLOCKED_ADDRS_V6 map not found".into()))?;
+        AyaHashMap::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))
+    }
+
+    fn quarantine_allow_v4_mut(
+        &mut self,
+    ) -> Result<AyaHashMap<&mut MapData, [u8; 4], u8>, LoaderError> {
+        let map = self
+            .ebpf
+            .map_mut("QUARANTINE_ALLOW_V4")
+            .ok_or_else(|| LoaderError::Aya("QUARANTINE_ALLOW_V4 map not found".into()))?;
+        AyaHashMap::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))
+    }
+
+    fn quarantine_allow_v6_mut(
+        &mut self,
+    ) -> Result<AyaHashMap<&mut MapData, [u8; 16], u8>, LoaderError> {
+        let map = self
+            .ebpf
+            .map_mut("QUARANTINE_ALLOW_V6")
+            .ok_or_else(|| LoaderError::Aya("QUARANTINE_ALLOW_V6 map not found".into()))?;
+        AyaHashMap::try_from(map).map_err(|e| LoaderError::Aya(e.to_string()))
     }
 
     /// Resolve the offsets from the running kernel's BTF and write them

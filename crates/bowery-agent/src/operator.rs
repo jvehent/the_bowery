@@ -69,6 +69,10 @@ pub(crate) struct ServerContext {
     pub qa_rate_limit: Arc<RateLimit>,
     pub responders: Arc<ResponderRegistry>,
     pub coverage_bar: crate::whisper_qa::CoverageBar,
+    /// Optional herd-immunity handler for incoming `Body::HerdBlock`
+    /// (populated via `OnceLock` once the persistent peer pool is created).
+    /// Stored as `Weak` to avoid a reference cycle through `HerdContext.pool`.
+    pub herd: Arc<std::sync::OnceLock<std::sync::Weak<crate::herd::HerdContext>>>,
 }
 
 impl std::fmt::Debug for ServerContext {
@@ -199,6 +203,14 @@ async fn handle_uni_stream_loop(
                         .await
                         {
                             warn!(sender = %env.sender, error = %e, "OperatorCommand response failed");
+                        }
+                    }
+                    Some(Body::HerdBlock(hb)) => {
+                        if let Some(herd) = ctx.herd.get().and_then(std::sync::Weak::upgrade) {
+                            let sender = env.sender;
+                            tokio::spawn(async move {
+                                crate::herd::handle_incoming_herd_block(&herd, sender, &hb).await;
+                            });
                         }
                     }
                     _ => {
@@ -358,19 +370,34 @@ async fn respond_to_question(
     // of those is what confirms an alert on the asker.
     let (knowledge, program) = knowledge;
     let answer = match knowledge {
-        crate::whisper_qa::LocalKnowledge::Observed(sighting) => bowery_proto::Answer {
-            episode_id: question.episode_id,
-            tier1_fp: question.tier1_fp,
-            seen_count: sighting.seen_count,
-            first_seen_unix_ms: sighting.first_seen_unix_ms,
-            last_seen_unix_ms: sighting.last_seen_unix_ms,
-            note: String::new(),
-            refused: String::new(),
-            platform: bowery_proto::platform_key(),
-            pkg_match: program.pkg_match,
-            pkg_builds: program.pkg_builds,
-            path_match: program.path_match,
-        },
+        crate::whisper_qa::LocalKnowledge::Observed(sighting) => {
+            let (witness_sig, witness_ts_unix_ms) =
+                if sighting.seen_count == 0 && !program.pkg_match && !program.path_match {
+                    let sig = sealer.sign_raw(&bowery_proto::HerdBlock::witness_signing_input(
+                        &fp_bytes,
+                        &question.episode_id,
+                        now_ms,
+                    ));
+                    (sig.to_vec(), now_ms)
+                } else {
+                    (Vec::new(), 0)
+                };
+            bowery_proto::Answer {
+                episode_id: question.episode_id,
+                tier1_fp: question.tier1_fp,
+                seen_count: sighting.seen_count,
+                first_seen_unix_ms: sighting.first_seen_unix_ms,
+                last_seen_unix_ms: sighting.last_seen_unix_ms,
+                note: String::new(),
+                refused: String::new(),
+                platform: bowery_proto::platform_key(),
+                pkg_match: program.pkg_match,
+                pkg_builds: program.pkg_builds,
+                path_match: program.path_match,
+                witness_sig,
+                witness_ts_unix_ms,
+            }
+        }
         crate::whisper_qa::LocalKnowledge::Insufficient { binaries, age } => {
             debug!(
                 sender = %asker,
@@ -432,6 +459,7 @@ async fn respond_to_operator_command(
         Some(OperatorCommandBody::YaraPush(_)) => "yara_push",
         Some(OperatorCommandBody::RevokePush(_)) => "revoke_push",
         Some(OperatorCommandBody::SilencePush(_)) => "silence_push",
+        Some(OperatorCommandBody::ResponseControl(_)) => "response_control",
         None => "<empty>",
     };
 
@@ -608,6 +636,29 @@ async fn respond_to_operator_command(
             effective_timeout,
         )
         .await;
+        let _ = events_tx.send(AgentEvent::OperatorCommandHandled {
+            operator,
+            request_id,
+            kind: command_kind,
+        });
+        return outcome;
+    }
+
+    // Direct operator-only response control (list / lift quarantine / unblock).
+    if let Some(OperatorCommandBody::ResponseControl(rc)) = &cmd.command {
+        if !is_direct_operator {
+            return send_sql_error(
+                conn,
+                &sealer,
+                &operator,
+                &request_id,
+                "policy_denied",
+                "ResponseControl must be sent directly by an authorized operator",
+            )
+            .await;
+        }
+        let outcome =
+            handle_response_control(conn, &sealer, operator, &request_id, rc, op_router).await;
         let _ = events_tx.send(AgentEvent::OperatorCommandHandled {
             operator,
             request_id,
@@ -1041,24 +1092,66 @@ async fn handle_yara_push(
     // --- Alert on every match, so a hit reaches the operator's inbox
     // even if they aren't watching this command's response. ---
     for m in &matches {
+        let mut attrs = vec![
+            bowery_proto::Attribute::new("yara_rule", m.rule_name.clone()),
+            bowery_proto::Attribute::new("path", m.path.clone()),
+        ];
+        if !m.tags.is_empty() {
+            attrs.push(bowery_proto::Attribute::new("tags", m.tags.join(",")));
+        }
+        let why = format!("yara rule `{}` matched {}", m.rule_name, m.path);
         let alert = crate::alert_builder::AlertBuilder::new(
             yara.originator_fp,
             "yara",
             "yara.match",
             format!("yara-{}-{}", push.rule_id, current_unix_ms()),
             1.0,
-            format!("yara rule `{}` matched {}", m.rule_name, m.path),
+            why.clone(),
         )
         .subject(m.path.clone())
+        .context(attrs)
         .build();
         let episode_id = alert.episode_id.clone();
         warn!(rule = %m.rule_name, path = %m.path, "YARA MATCH");
         let appended = yara.inbox.append(alert);
         if appended.stored() {
             let _ = events_tx.send(AgentEvent::AlertEmitted {
-                episode_id,
+                episode_id: episode_id.clone(),
                 suspicion: 1.0,
             });
+            if 1.0 >= yara.llm_threshold {
+                let role = crate::agent::current_role_summary(&yara.role_summary);
+                let mut llm_ctx = bowery_llm::AnalysisContext::new(bowery_analysis::Verdict {
+                    episode_id: episode_id.clone(),
+                    suspicion: 1.0,
+                    score: bowery_analysis::BinaryScore {
+                        value: 1.0,
+                        baseline_seen_count: 0,
+                        reason: format!("yara rule `{}` matched file", m.rule_name),
+                    },
+                    rule_hits: vec![bowery_analysis::RuleHit {
+                        rule_id: "yara.match",
+                        severity: bowery_analysis::RuleSeverity::High,
+                        reason: why,
+                    }],
+                })
+                .with_role_summary(role)
+                .with_subject(m.path.clone())
+                .refining_in_place();
+                llm_ctx
+                    .extra
+                    .push(("yara_rule".to_string(), m.rule_name.clone()));
+                llm_ctx.extra.push(("path".to_string(), m.path.clone()));
+                if !m.tags.is_empty() {
+                    llm_ctx.extra.push(("tags".to_string(), m.tags.join(",")));
+                }
+                if let Err(reason) = yara.llm_submitter.submit(llm_ctx) {
+                    let _ = events_tx.send(AgentEvent::LlmShed {
+                        episode_id,
+                        reason: reason.into(),
+                    });
+                }
+            }
         }
     }
 
@@ -2011,4 +2104,88 @@ async fn run_peer_silence_push(
         }
     };
     let _ = tokio::time::timeout(timeout, pump).await;
+}
+
+async fn handle_response_control(
+    conn: &BoweryConnection,
+    sealer: &Sealer,
+    operator: Fingerprint,
+    request_id: &str,
+    rc: &bowery_proto::ResponseControl,
+    op_router: &OperatorCommandRouter,
+) -> Result<(), bowery_whisper::transport::Error> {
+    use bowery_proto::{OperatorResult, OperatorResultBody, ResponseControlReport};
+    let Some(state) = op_router.response_state.as_ref() else {
+        return send_sql_error(
+            conn,
+            sealer,
+            &operator,
+            request_id,
+            "policy_denied",
+            "response control is not available on this agent",
+        )
+        .await;
+    };
+    let (ok, message) = match rc.op.as_str() {
+        "list" => (true, "active response state".to_string()),
+        "lift_quarantine" => match state.lift_quarantine() {
+            Ok(true) => (true, "quarantine lifted".to_string()),
+            Ok(false) => (true, "quarantine was not active".to_string()),
+            Err(e) => (false, e),
+        },
+        "unblock_connect" => {
+            if let Some((ip, port)) = crate::response_state::parse_connect_target(&rc.target) {
+                match state.unblock_connect(ip, port) {
+                    Ok(true) => (true, format!("unblocked {ip}:{port}")),
+                    Ok(false) => (true, format!("{ip}:{port} was not blocked")),
+                    Err(e) => (false, e),
+                }
+            } else {
+                (false, format!("invalid connect target: {}", rc.target))
+            }
+        }
+        "unblock_comm" => match state.unblock_comm(&rc.target) {
+            Ok(true) => (true, format!("unblocked comm {}", rc.target)),
+            Ok(false) => (true, format!("comm {} was not blocked", rc.target)),
+            Err(e) => (false, e),
+        },
+        "unblock_inode" => {
+            if let Some((dev_s, ino_s)) = rc.target.split_once(':')
+                && let (Ok(dev), Ok(ino)) = (dev_s.parse::<u64>(), ino_s.parse::<u64>())
+            {
+                match state.unblock_inode(dev, ino) {
+                    Ok(true) => (true, format!("unblocked inode {dev}:{ino}")),
+                    Ok(false) => (true, format!("inode {dev}:{ino} was not blocked")),
+                    Err(e) => (false, e),
+                }
+            } else {
+                (
+                    false,
+                    format!("invalid inode target (expected dev:ino): {}", rc.target),
+                )
+            }
+        }
+        "clear_herd" => {
+            if let Some(herd) = op_router.herd_store.as_ref() {
+                let n = herd.clear();
+                (true, format!("cleared {n} active herd block(s)"))
+            } else {
+                (false, "herd store not available".to_string())
+            }
+        }
+        other => (false, format!("unknown response control op: {other}")),
+    };
+    let report = ResponseControlReport {
+        agent_fp: sealer.fingerprint().as_bytes().to_vec(),
+        ok,
+        message,
+        active_entries: state.summary_lines(),
+        end: true,
+    };
+    let response = OperatorResult {
+        request_id: request_id.to_string(),
+        result: Some(OperatorResultBody::ResponseControlReport(report)),
+    };
+    let outbound = sealer.seal_for(&operator, &WhisperPayload::operator_result(response));
+    conn.send_envelope(&outbound).await
 }

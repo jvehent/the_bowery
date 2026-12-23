@@ -1,4 +1,4 @@
-//! llama.cpp-backed LLM analyzer (Qwen3-0.6B by default).
+//! llama.cpp-backed LLM analyzer (Qwen3.5-0.8B / Qwen3.5-2B by default).
 //!
 //! Loaded behind the `llama-cpp` feature so default builds stay free of
 //! the C++ build dependency. Uses [`llama_cpp_2`] under the hood.
@@ -9,10 +9,9 @@
 //! worker runs inference synchronously. This keeps the tokio runtime
 //! unblocked even when a single inference call takes seconds.
 //!
-//! Resource expectations (Qwen3-0.6B `Q4_K_M`):
-//! - Disk: ~400 MB GGUF
-//! - RAM: ~600 MB resident
-//! - CPU: ~50–200 tok/s on a modern `x86_64` core
+//! Resource expectations (Qwen3.5 `Q4_K_M`):
+//! - `qwen3.5-0.8b`: ~533 MB GGUF (Pi / <=2G edge)
+//! - `qwen3.5-2b`: ~1.28 GB GGUF (standard Linux/Windows server)
 //!
 //! GPU offload (Vulkan, CUDA, or Metal) is enabled by compiling with the
 //! corresponding `llama-cpp-{vulkan,cuda,metal}` feature and setting
@@ -27,7 +26,6 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -36,11 +34,11 @@ use tracing::{debug, info, warn};
 use crate::backend::{LlmAnalyzer, LlmError, LlmVerdict};
 use crate::context::AnalysisContext;
 use crate::parse::parse_verdict;
-use crate::prompt::PromptStyle;
+use crate::prompt::{PromptStyle, verdict_gbnf_grammar};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaCppConfig {
-    /// Path to the Qwen3-0.6B GGUF file. The agent's `[llm.llama_cpp]
+    /// Path to the GGUF model file. The agent's `[llm.llama_cpp]
     /// model_path` knob feeds this.
     pub model_path: PathBuf,
     /// Context window in tokens. 4096 covers our prompt (~500 tokens) +
@@ -64,10 +62,9 @@ pub struct LlamaCppConfig {
 impl Default for LlamaCppConfig {
     fn default() -> Self {
         #[cfg(windows)]
-        let default_model =
-            PathBuf::from(r"C:\ProgramData\Bowery\models\qwen3-0.6b-instruct-q4_k_m.gguf");
+        let default_model = PathBuf::from(r"C:\ProgramData\Bowery\models\qwen3.5-2b-q4_k_m.gguf");
         #[cfg(not(windows))]
-        let default_model = PathBuf::from("/var/lib/bowery/models/qwen3-0.6b-instruct-q4_k_m.gguf");
+        let default_model = PathBuf::from("/var/lib/bowery/models/qwen3.5-0.8b-q4_k_m.gguf");
         Self {
             model_path: default_model,
             n_ctx: 4096,
@@ -79,9 +76,10 @@ impl Default for LlamaCppConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RuntimeInfo {
     gpu_offload_active: bool,
+    gpu_device: Option<String>,
     n_gpu_layers: u32,
     n_threads: i32,
     n_threads_batch: i32,
@@ -183,12 +181,18 @@ impl LlamaCppAnalyzer {
     /// Human-readable summary of the active backend, offload, and thread counts.
     #[must_use]
     pub fn runtime_summary(&self) -> String {
-        let info = self.runtime_info;
+        let info = &self.runtime_info;
+        let device_part = info
+            .gpu_device
+            .as_deref()
+            .map(|d| format!(", device={d}"))
+            .unwrap_or_default();
         format!(
-            "backend={}, gpu_layers={}, gpu_offload={}, threads={}/{}",
+            "backend={}, gpu_layers={}, gpu_offload={}{}, threads={}/{}",
             crate::gpu_backend_name().unwrap_or("cpu"),
             info.n_gpu_layers,
             if info.gpu_offload_active { "yes" } else { "no" },
+            device_part,
             info.n_threads,
             info.n_threads_batch,
         )
@@ -230,23 +234,28 @@ struct Worker {
     model: LlamaModel,
     ctx_params: LlamaContextParams,
     n_ctx: usize,
+    temperature: f32,
+    verdict_grammar: String,
 }
 
 impl Worker {
     fn new(config: &LlamaCppConfig) -> Result<(Self, RuntimeInfo), LlmError> {
         let backend = LlamaBackend::init().map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
-        let gpu_offload_active = config.n_gpu_layers > 0 && backend.supports_gpu_offload();
+        let (model_params, gpu_offload_active, selected_gpu) =
+            crate::configure_gpu_model_params(config.n_gpu_layers, &backend);
         let (n_threads, n_threads_batch) = crate::resolve_threads(config.n_threads);
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
         let model = LlamaModel::load_from_file(&backend, &config.model_path, &model_params)
             .map_err(|e| LlmError::ModelNotLoaded(e.to_string()))?;
         let n_ctx = NonZeroU32::new(config.n_ctx).unwrap_or(NonZeroU32::new(2048).unwrap());
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx))
             .with_n_threads(n_threads)
-            .with_n_threads_batch(n_threads_batch);
+            .with_n_threads_batch(n_threads_batch)
+            .with_offload_kqv(gpu_offload_active)
+            .with_op_offload(gpu_offload_active);
         let info = RuntimeInfo {
             gpu_offload_active,
+            gpu_device: selected_gpu.map(|d| d.summary_label()),
             n_gpu_layers: config.n_gpu_layers,
             n_threads,
             n_threads_batch,
@@ -257,6 +266,8 @@ impl Worker {
                 model,
                 ctx_params,
                 n_ctx: n_ctx.get() as usize,
+                temperature: config.temperature,
+                verdict_grammar: verdict_gbnf_grammar(),
             },
             info,
         ))
@@ -302,7 +313,20 @@ impl Worker {
                 .map_err(|e| LlmError::Inference(format!("decode prompt: {e}")))?;
         }
 
-        let mut sampler = LlamaSampler::greedy();
+        let mut samplers: Vec<LlamaSampler> = Vec::with_capacity(5);
+        match LlamaSampler::grammar(&self.model, &self.verdict_grammar, "root") {
+            Ok(g) => samplers.push(g),
+            Err(e) => warn!(error = %e, "GBNF grammar init failed; continuing unconstrained"),
+        }
+        if self.temperature <= 0.0 {
+            samplers.push(LlamaSampler::greedy());
+        } else {
+            samplers.push(LlamaSampler::top_k(40));
+            samplers.push(LlamaSampler::top_p(0.95, 1));
+            samplers.push(LlamaSampler::temp(self.temperature));
+            samplers.push(LlamaSampler::dist(42));
+        }
+        let mut sampler = LlamaSampler::chain_simple(samplers);
         // Accumulate raw bytes from token_to_piece — UTF-8 sequences can
         // span multiple tokens, so we can't decode per-token safely.
         let mut output_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
@@ -310,8 +334,10 @@ impl Worker {
         let max_total = (prompt_len + max_tokens).min(self.n_ctx) as i32;
 
         while n_cur < max_total {
+            // `llama_sampler_sample` already calls `llama_sampler_accept` internally;
+            // calling `sampler.accept` again double-advances the GBNF grammar stack
+            // and throws `std::runtime_error` across C FFI.
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-            sampler.accept(token);
             if vocab.is_eog(token) {
                 break;
             }

@@ -630,6 +630,40 @@ pub const HUNTS: &[Hunt] = &[
               stopped_reason FROM bowery_probe_status ORDER BY probe",
         params: &[],
     },
+    Hunt {
+        id: "response-active",
+        name: "Active containment rules",
+        about: "Shows active exec blocks (comm/inode), network destination blocks, and \
+                host quarantine state across the fleet.",
+        group: "the agent's view",
+        table: "bowery_response_state",
+        sql: "SELECT kind, target, episode_id, expires_unix_ms, source \
+              FROM bowery_response_state ORDER BY kind, target",
+        params: &[],
+    },
+    Hunt {
+        id: "herd-blocks",
+        name: "Active herd-immunity blocks",
+        about: "Shows quorum-signed HerdBlocks received from the mesh, witness counts, \
+                and whether each block was enforced locally.",
+        group: "the agent's view",
+        table: "bowery_herd_blocks",
+        sql: "SELECT artifact_sha256_hex, originator_fp_hex, rule_id, witness_count, \
+              expires_unix_ms, enforced FROM bowery_herd_blocks ORDER BY issued_unix_ms DESC",
+        params: &[],
+    },
+    Hunt {
+        id: "peer-attestations",
+        name: "Peer integrity attestations",
+        about: "Latest verified peer binary/BPF digests, attached probe counts, event/audit \
+                log heights, and consecutive active challenge failures.",
+        group: "the agent's view",
+        table: "bowery_peer_attestations",
+        sql: "SELECT peer_fp_hex, probes_attached, probes_expected, event_log_seq, \
+              audit_log_seq, binary_modified_on_disk, consecutive_challenge_failures \
+              FROM bowery_peer_attestations ORDER BY peer_fp_hex",
+        params: &[],
+    },
 ];
 
 #[cfg(test)]

@@ -258,6 +258,7 @@ impl EdgeEventTap {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per Event variant
 fn encode_pipeline_event(event: &Event) -> Option<(EdgeEvent, bool)> {
     match event {
         Event::ProcessExec(e) => Some((
@@ -330,6 +331,22 @@ fn encode_pipeline_event(event: &Event) -> Option<(EdgeEvent, bool)> {
                 ..empty_edge_event()
             },
             true,
+        )),
+        Event::FileMut(m) => Some((
+            EdgeEvent {
+                ts_unix_ms: sys_time_ms(m.ts),
+                kind: KIND_FILE_CHANGE.to_string(),
+                pid: Some(m.pid),
+                comm: m.comm.clone(),
+                path: m.path.display().to_string(),
+                file_op: m.op.label().to_string(),
+                open_flags: i32::try_from(m.mode).ok(),
+                ..empty_edge_event()
+            },
+            matches!(
+                m.op,
+                bowery_events::FileMutOp::Unlink | bowery_events::FileMutOp::ChmodSetid
+            ),
         )),
         Event::ModuleLoad(m) => Some((
             EdgeEvent {

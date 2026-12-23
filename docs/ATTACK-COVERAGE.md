@@ -49,10 +49,11 @@ from an interactive login looks exactly like a person working.
 
 **Coverage: partial**
 
-Rules: `baseline.rarity`, `yara.match`, `exec_from_writable_path`
+Rules: `baseline.rarity`, `yara.match`, `exec_from_writable_path`, `herd.block_received`, `herd.blocked_artifact`
 
-Gap: rests on the binary being rare for this host or matching a YARA rule. A
-malicious file that is neither is executed silently.
+Gap: rests on the binary being rare for this host, matching a YARA rule, or carrying
+a quorum-signed mesh herd-immunity block from peers. A novel malicious file that is
+neither is executed silently.
 
 ## Persistence
 
@@ -60,10 +61,11 @@ malicious file that is neither is executed silently.
 
 **Coverage: good**
 
-Rules: `persist.systemd_unit`, `persist.systemd_unit_lib`
+Rules: `persist.systemd_unit`, `persist.systemd_unit_lib`, `persist.startup_suspicious_unit`
 
-Gap: user units under `~/.config/systemd` are not watched, and a unit created before
-the agent started is never seen — there is no boot-time sweep.
+Gap: a bounded boot-time sweep now checks `/etc/systemd/system` and `/etc/cron.d`
+for suspicious markers or modified packaged binaries; user units under
+`~/.config/systemd` remain unwatched.
 
 ### T1053.003 — Scheduled Task/Job: Cron
 
@@ -187,10 +189,11 @@ log.
 
 **Coverage: good**
 
-Rules: `privesc.setid_unpackaged`, `privesc.setid_packaged_modified`, `privesc.setid_unknown_provenance`, `privesc.uid_transition_untrusted_setuid`
+Rules: `privesc.setid_unpackaged`, `privesc.setid_packaged_modified`, `privesc.setid_unknown_provenance`, `privesc.uid_transition_untrusted_setuid`, `privesc.chmod_setid`, `privesc.startup_unowned_setid`
 
-Gap: the set-id bit is read at exec time, so a binary that is made setuid and never
-run again is not reported until it runs. There is no filesystem sweep.
+Gap: `chmod`/`fchmodat` adding set-id bits are caught in-kernel, and a non-recursive
+boot-time sweep scans standard exec and temp directories; set-id binaries placed in
+arbitrary deep directories outside those paths are caught only when executed.
 
 ### T1068 — Exploitation for Privilege Escalation
 
@@ -208,10 +211,11 @@ in-memory produces no transition to see.
 
 **Coverage: good**
 
-Rules: `evade.auth_log`, `evade.wtmp`
+Rules: `evade.auth_log`, `evade.wtmp`, `evade.journal_log`, `evade.journal_log_volatile`
 
-Gap: journald's binary logs are not watched, and on a systemd host that is where the
-evidence actually lives.
+Gap: watches auth logs, wtmp, and systemd journal binary log directories
+(`/var/log/journal/`, `/run/log/journal/`) for non-journald writes; tampering inside
+journald itself remains outside this rule.
 
 ### T1574.006 — Hijack Execution Flow: Dynamic Linker Hijacking
 
@@ -226,17 +230,13 @@ not, because the exec sensor does not capture the environment.
 
 **Coverage: partial**
 
-Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.edge_chain_anomaly`, `evade.watchdog_disarm`, `evade.bowery_config`, `recon.read_bowery_config`
+Rules: `probe.sensor_blind`, `peer.silent`, `defense_evasion.security_service_stopped`, `defense_evasion.mac_disabled`, `evade.event_log_rollback`, `evade.agent_binary_changed`, `evade.agent_bpf_changed`, `evade.audit_log_rollback`, `evade.attestation_failed`, `evade.edge_chain_anomaly`, `evade.watchdog_disarm`, `evade.bowery_config`, `recon.read_bowery_config`
 
-Gap: the agent reports its own blindness, its neighbours report it going silent
-altogether, and stopping another host defence — the audit daemon, AppArmor, SELinux
-enforcement — is read from the command that does it. All of that is the *shell*
-form: a process that speaks to netlink or the LSM interfaces directly execs nothing
-and is invisible here. And the quietest attack is still uncovered: an agent left
-running but tampered with, which gossips normally and so looks alive to every peer
-watching for silence. Clearing the agent's own event log is caught only because
-neighbours remember how much history it held — and only if a neighbour witnessed it
-before the log was cleared.
+Gap: the agent reports its own blindness, peers witness silence, event-log
+rollbacks, audit-log chain rollbacks/forks, binary/BPF digest changes, and active
+nonce-bound attestation challenges. Kernel-level rootkits that compromise the agent
+process in memory while continuing to forge valid attestations using the resident
+identity key remain out of reach without hardware TPM attestation.
 
 ### T1562.004 — Impair Defenses: Disable or Modify System Firewall
 
@@ -268,13 +268,12 @@ process it starts itself — is a different technique and not covered here.
 
 **Coverage: partial**
 
-Rules: `exec_missing_exe_path`, `honeytoken.tampered`
+Rules: `exec_missing_exe_path`, `honeytoken.tampered`, `evade.sensitive_unlink`, `impact.mass_unlink_wipe`
 
-Gap: sees a *running* process whose `/proc/<pid>/exe` has been unlinked, plus
-`inotify` and write-intent modification, `chmod`, move, or deletion of deployed
-honeytoken lures (which immediately self-heal to the next epoch). Ordinary non-lure
-files deleted without ever being executed, or deleted after a process exited, remain
-invisible.
+Gap: now observes `unlink`/`unlinkat` for sensitive logs, shell histories,
+`/var/lib/bowery/`, and mass-deletion wiper bursts alongside unlinked running
+executables and honeytoken lures. Targeted deletion of arbitrary non-sensitive user
+files remains unalerted to avoid noise.
 
 ### T1218 — System Binary Proxy Execution
 
@@ -428,16 +427,13 @@ protocols.
 
 **Coverage: partial**
 
-Rules: `impact.mass_write_new_extension`, `impact.ransom_note_fanout`
+Rules: `impact.mass_write_new_extension`, `impact.ransom_note_fanout`, `impact.mass_rename_encrypt`, `impact.high_entropy_sweep`
 
-Gap: two independent shapes, and neither reads a byte of content. The extension rule
-needs the sweep to *rename* what it encrypts, which most families do but not all.
-The note fan-out covers the rest from the other side — the ransom note has to be
-written wherever the victim will look, whether or not anything was renamed — but it
-is evaded by a family that varies the note's filename per directory, or writes no
-note at all because payment is arranged some other way. The sensor still reports
-write intent only: no renames, no unlinks, no contents, so there is no entropy check
-anywhere here.
+Gap: four independent signals: write-intent sweeps to one uncommon extension,
+ransom-note fan-out, `rename` sweeps into an uncommon extension, and bounded
+Shannon-entropy sampling for in-place encryption of non-compressed files. A slow,
+low-and-steady encryptor below the per-window threshold or one targeting
+already-compressed formats can still stay under the bar.
 
 ### T1490 — Inhibit System Recovery
 
@@ -463,3 +459,5 @@ entry in the analyzer's rule lists:
 - `evade.edge_chain_anomaly`
 - `corroborate.net_inbound_connect`
 - `corroborate.file_access`
+- `herd.block_received`
+- `herd.blocked_artifact`

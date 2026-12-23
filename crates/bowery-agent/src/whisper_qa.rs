@@ -28,6 +28,7 @@ use bowery_crypto::Fingerprint;
 use bowery_llm::{AnalysisContext, Submitter};
 use bowery_mesh::{Mesh, PeerInfo};
 use bowery_proto::{AlertConfirmation, BloomAdvert};
+use bowery_whisper::FingerprintResolver;
 use bowery_whisper::fingerprint::{BloomFilter, Tier1Fingerprint};
 use bowery_whisper::known_neighbors::KnownNeighbors;
 use bowery_whisper::pool::PeerConnections;
@@ -67,6 +68,8 @@ pub(crate) struct ConfirmSink {
     /// Where a released action goes. `None` on a build with no response
     /// engine wired, in which case nothing is ever parked either.
     pub release_tx: Option<mpsc::Sender<crate::pending_actions::Release>>,
+    /// Optional herd-immunity publisher triggered on quorum confirmation.
+    pub herd: Option<Arc<crate::herd::HerdPublishContext>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -646,9 +649,11 @@ async fn run_round(
     let results = join_all(asks).await;
 
     let mut peers = Vec::with_capacity(results.len());
+    let mut witnesses: Vec<bowery_proto::HerdWitness> = Vec::new();
     let mut total_seen_count = 0u64;
     let mut corroborating_peers = 0usize;
     let asker_platform = bowery_proto::platform_key();
+    let episode_bytes = trigger.episode_id.as_bytes();
     for (peer, similarity, outcome) in results {
         let (reply, note) = match outcome {
             // A peer that declined is not a peer that said no. Checked
@@ -729,14 +734,33 @@ async fn run_round(
                     answer.note,
                 )
             }
-            Ok(answer) => (
-                PeerReply::Observed(LocalSighting {
-                    seen_count: 0,
-                    first_seen_unix_ms: answer.first_seen_unix_ms,
-                    last_seen_unix_ms: answer.last_seen_unix_ms,
-                }),
-                answer.note,
-            ),
+            Ok(answer) => {
+                if !answer.witness_sig.is_empty()
+                    && let Ok(sig) = bowery_crypto::Signature::from_slice(&answer.witness_sig)
+                    && let Some(vk) = kn.resolve(&peer.fingerprint)
+                {
+                    let msg = bowery_proto::HerdBlock::witness_signing_input(
+                        tier1.as_bytes(),
+                        episode_bytes,
+                        answer.witness_ts_unix_ms,
+                    );
+                    if bowery_crypto::Identity::verify(&vk, &msg, &sig).is_ok() {
+                        witnesses.push(bowery_proto::HerdWitness {
+                            peer_fp: peer.fingerprint.as_bytes().to_vec(),
+                            ts_unix_ms: answer.witness_ts_unix_ms,
+                            signature: answer.witness_sig,
+                        });
+                    }
+                }
+                (
+                    PeerReply::Observed(LocalSighting {
+                        seen_count: 0,
+                        first_seen_unix_ms: answer.first_seen_unix_ms,
+                        last_seen_unix_ms: answer.last_seen_unix_ms,
+                    }),
+                    answer.note,
+                )
+            }
             Err(e) => {
                 debug!(peer = %peer.fingerprint, error = %e, "whisper ask failed");
                 (PeerReply::Silent, String::new())
@@ -767,6 +791,59 @@ async fn run_round(
         corroborating_peers,
         peers_skipped_by_bloom,
     };
+    let sha_for_herd = trigger.sha;
+    let verdict_for_herd = quorum_verdict(&context.peers, confirm.quorum);
+    if verdict_for_herd.confirmed
+        && let Some(herd) = confirm.herd.clone()
+        && herd.cfg.enabled
+        && witnesses.len() >= herd.cfg.min_quorum.max(1)
+    {
+        let exe_path_hint = trigger
+            .ctx
+            .exe_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let is_packaged_intact = !exe_path_hint.is_empty()
+            && herd
+                .packages
+                .classify(std::path::Path::new(&exe_path_hint), &sha_for_herd)
+                == bowery_analysis::provenance::Provenance::PackagedIntact;
+        let is_protected = !exe_path_hint.is_empty()
+            && bowery_response::action::is_protected_exec_path(&exe_path_hint);
+        if !is_packaged_intact && !is_protected {
+            let now_ms = crate::inbox::current_unix_ms();
+            let mut hb = bowery_proto::HerdBlock {
+                artifact_sha256: sha_for_herd.to_vec(),
+                exe_path_hint,
+                platform: bowery_proto::platform_key(),
+                episode_id: trigger.episode_id.clone(),
+                rule_id: leading_rule_id(&trigger.ctx.pre_verdict).clone(),
+                originator_fp: herd.sealer.fingerprint().as_bytes().to_vec(),
+                issued_unix_ms: now_ms,
+                ttl_secs: herd.cfg.max_ttl.as_secs().max(1),
+                ttl_hops: herd.cfg.max_hops,
+                originator_sig: Vec::new(),
+                witnesses,
+            };
+            hb.originator_sig = herd
+                .sealer
+                .sign_raw(&hb.originator_signing_input())
+                .to_vec();
+            let peers_list = herd.mesh.peers();
+            tokio::spawn(async move {
+                crate::herd::fan_out_herd_block(
+                    &herd.pool,
+                    &herd.kn,
+                    &herd.sealer,
+                    &peers_list,
+                    &hb,
+                    &[],
+                )
+                .await;
+            });
+        }
+    }
     finish_round(
         trigger,
         context,
@@ -1688,6 +1765,7 @@ mod tests {
             bloom_advert: Some(b64),
             membership_grant: None,
             log_report: None,
+            attestation: None,
             location: None,
         }
     }

@@ -124,17 +124,30 @@
     <section class="pane" id="pane-mesh">
       <div class="pane-head">
         <h2>Mesh</h2>
+        <div class="seg" role="group" aria-label="Mesh view">
+          <button class="seg-btn active" id="mesh-view-map" type="button">World map</button>
+          <button class="seg-btn" id="mesh-view-graph" type="button">Topology graph</button>
+        </div>
+        <div class="mapctl" id="mesh-map-ctl">
+          <button class="ghost" id="mesh-zoom-fleet" type="button" title="Zoom to fleet (z)">fleet</button>
+          <button class="ghost" id="mesh-zoom-world" type="button" title="Zoom to world (z)">world</button>
+          <button class="ghost" id="mesh-zoom-in" type="button" title="Zoom in">+</button>
+          <button class="ghost" id="mesh-zoom-out" type="button" title="Zoom out">−</button>
+        </div>
         <span class="legend">
+          <i class="k-relay"></i> relay
           <i class="k-reporting"></i> answering
           <i class="k-silent"></i> named only
           <i class="k-pin"></i> pinned edge
         </span>
+        <div class="spacer"></div>
         <button class="primary" id="m-run">redraw</button>
       </div>
       <div class="graphwrap">
-        <svg id="mesh-svg" role="img" aria-label="mesh graph"></svg>
+        <svg id="mesh-svg" role="img" aria-label="mesh map and topology"></svg>
         <div class="nodecard" id="mesh-card"></div>
       </div>
+      <div class="unlocated-bar" id="mesh-unlocated" hidden></div>
       <div class="muted" id="mesh-note"></div>
     </section>
 
@@ -161,15 +174,20 @@
     </section>
 
     <section class="pane" id="pane-chat">
-      <div class="pane-head"><h2>Chat</h2></div>
-      <div class="notice">
-        <p><strong>Not wired in this build.</strong></p>
-        <p>The terminal console's Chat pane runs a GGUF model in-process behind the
-        <code>llm-llama-cpp</code> feature. Serving that from here would mean loading a
-        second copy of the model beside the agent's, on the same box, so it is left out
-        rather than faked.</p>
-        <p class="muted">Everything Chat was grounded in is in the Query pane, which talks
-        to the same tables.</p>
+      <div class="pane-head">
+        <h2>Chat</h2>
+        <span class="badge" id="c-backend">loading…</span>
+        <div class="spacer"></div>
+        <label class="toggle"><input type="checkbox" id="c-fanout"> fan out to every peer</label>
+        <button class="ghost" id="c-clear" type="button">clear</button>
+      </div>
+      <div class="chat-mock" id="c-mock-note" hidden></div>
+      <div class="chatwrap">
+        <div class="chatlog" id="c-log"></div>
+        <div class="chat-compose">
+          <textarea id="c-input" rows="2" placeholder="Ask Qwen3.5 about your fleet… (Enter to send, Shift+Enter for newline)" spellcheck="false"></textarea>
+          <button class="primary" id="c-send" type="button">send ⏎</button>
+        </div>
       </div>
     </section>
 
@@ -181,6 +199,7 @@
   </main>
 </div>
 
+<script src="/world.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -5,8 +5,19 @@ edition.workspace = true
 license.workspace = true
 description = "Browser operator workspace for The Bowery — the console's panes plus a live mesh graph."
 
+[features]
+default = []
+# Real local chatbot (Qwen3.5-4B by default, Gemma 4 / ChatML also
+# supported) via llama.cpp. Off by default so plain workspace builds
+# stay small and don't require a C++ toolchain at build time.
+llm-llama-cpp = ["bowery-llm/llama-cpp"]
+llm-vulkan = ["llm-llama-cpp", "bowery-llm/llama-cpp-vulkan"]
+llm-cuda = ["llm-llama-cpp", "bowery-llm/llama-cpp-cuda"]
+llm-metal = ["llm-llama-cpp", "bowery-llm/llama-cpp-metal"]
+
 [dependencies]
 bowery-cli = { workspace = true }
+bowery-llm = { workspace = true }
 bowery-platform = { workspace = true }
 bowery-proto = { workspace = true }
 

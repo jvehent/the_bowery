@@ -262,6 +262,12 @@ pub trait AuditSink: Send + Sync + std::fmt::Debug {
         let envelope = AuditEnvelope::sign(record, identity)?;
         self.write(&envelope).await
     }
+
+    /// Current highest sequence number and SHA-256 digest of the chain tip
+    /// signature (`(0, None)` when the sink has no persisted entries yet).
+    async fn chain_tip(&self) -> (u64, Option<[u8; 32]>) {
+        (0, None)
+    }
 }
 
 /// `/dev/null`-equivalent sink. Drops envelopes silently. Useful for
@@ -477,6 +483,16 @@ impl AuditSink for JsonlFileSink {
         state.chain.next_seq = envelope.record.seq.saturating_add(1);
         state.chain.last_sig_hex.clone_from(&envelope.sig_hex);
         Ok(())
+    }
+
+    async fn chain_tip(&self) -> (u64, Option<[u8; 32]>) {
+        let state = self.state.lock().await;
+        if state.chain.next_seq == 0 {
+            (0, None)
+        } else {
+            let tip = bowery_crypto::sha256(state.chain.last_sig_hex.as_bytes());
+            (state.chain.next_seq - 1, Some(tip))
+        }
     }
 }
 

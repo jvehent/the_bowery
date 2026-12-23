@@ -67,17 +67,17 @@ struct Args {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "10s")]
     timeout: Duration,
 
-    /// Path to a Gemma 4 GGUF for the Chat pane. When set (and the
-    /// console is built with `--features llm-llama-cpp`), the Chat
-    /// pane loads this model instead of falling back to the mock
-    /// backend. Default: `~/.bowery/models/gemma-4-e2b-it-q4_k_m.gguf`
-    /// — fetch with `bowery model fetch gemma-4-e2b-it-q4_k_m`.
+    /// Path to a chat GGUF for the Chat pane (Qwen3.5-4B by default;
+    /// Gemma 4 and standard `ChatML` models are also supported). When set
+    /// (and the console is built with `--features llm-llama-cpp`), the
+    /// Chat pane loads this model instead of falling back to the mock
+    /// backend. Default: `~/.bowery/models/qwen3.5-4b-q4_k_m.gguf`
+    /// — fetch with `bowery model fetch qwen3.5-4b-q4_k_m`.
     #[arg(long)]
     chat_model: Option<PathBuf>,
 
-    /// Context length for the chat model. Gemma 4 E2B supports up
-    /// to 128K, but 8K is plenty for SQL-grounded chat and keeps
-    /// RAM usage bounded.
+    /// Context length for the chat model. 8K is plenty for SQL-grounded
+    /// chat and keeps RAM usage bounded.
     #[arg(long, default_value_t = 8192)]
     chat_n_ctx: u32,
 
@@ -196,8 +196,7 @@ fn redirect_stderr_to_log() -> Option<PathBuf> {
 }
 
 fn default_chat_model_path() -> Option<PathBuf> {
-    bowery_platform::bowery_user_dir()
-        .map(|dir| dir.join("models").join("gemma-4-e2b-it-q4_k_m.gguf"))
+    bowery_platform::bowery_user_dir().map(|dir| dir.join("models").join("qwen3.5-4b-q4_k_m.gguf"))
 }
 
 #[cfg(feature = "llm-llama-cpp")]
@@ -207,7 +206,7 @@ async fn build_chat_backend(
     n_gpu_layers: u32,
     n_threads: i32,
 ) -> std::sync::Arc<dyn bowery_llm::Chat> {
-    use bowery_llm::{LlamaCppChat, LlamaCppChatConfig, MockChat};
+    use bowery_llm::{Chat, LlamaCppChat, LlamaCppChatConfig, MockChat};
     use std::io::Write as _;
 
     let backend_name = bowery_llm::gpu_backend_name().unwrap_or("cpu");
@@ -220,13 +219,13 @@ async fn build_chat_backend(
     };
 
     if !path.exists() {
-        match prompt_and_fetch_gemma(&path) {
+        match prompt_and_fetch_chat_model(&path) {
             Ok(Some(downloaded)) => {
                 path = downloaded;
             }
             Ok(None) => {
                 eprintln!(
-                    "Falling back to mock chat — fetch later with `bowery model fetch gemma-4-e2b-it-q4_k_m`."
+                    "Falling back to mock chat — fetch later with `bowery model fetch qwen3.5-4b-q4_k_m`."
                 );
                 return std::sync::Arc::new(MockChat);
             }
@@ -238,7 +237,7 @@ async fn build_chat_backend(
     }
 
     let cfg = LlamaCppChatConfig {
-        model_path: path,
+        model_path: path.clone(),
         n_ctx,
         n_threads,
         n_gpu_layers,
@@ -251,16 +250,18 @@ async fn build_chat_backend(
     // flush, giving the operator the cause if the next line never
     // prints. `scripts/build-console` sets the flag that avoids it.
     eprintln!(
-        "loading Gemma 4 (llama.cpp, backend={backend_name}, gpu_layers={n_gpu_layers})… \
+        "loading {} (llama.cpp, backend={backend_name}, gpu_layers={n_gpu_layers})… \
          if this aborts with `Illegal instruction (core dumped)`, the binary was built \
-         for a different CPU — rebuild with `./scripts/build-console`."
+         for a different CPU — rebuild with `./scripts/build-console`.",
+        path.display()
     );
     std::io::stderr().flush().ok();
 
     match LlamaCppChat::new(cfg).await {
         Ok(chat) => {
             eprintln!(
-                "Gemma 4 loaded ({}) — Chat pane is live.",
+                "Chat model {} loaded ({}) — Chat pane is live.",
+                chat.name(),
                 chat.runtime_summary()
             );
             std::sync::Arc::new(chat)
@@ -272,22 +273,22 @@ async fn build_chat_backend(
     }
 }
 
-/// Ask the operator on stdin whether to download the Gemma 4 GGUF
-/// when the configured `--chat-model` path doesn't exist. Returns
-/// `Ok(Some(path))` when the download succeeded, `Ok(None)` when
+/// Ask the operator on stdin whether to download the default chat GGUF
+/// (Qwen3.5-4B) when the configured `--chat-model` path doesn't exist.
+/// Returns `Ok(Some(path))` when the download succeeded, `Ok(None)` when
 /// the operator declined, `Err(_)` on download failure.
 ///
 /// Runs *before* the terminal enters raw mode so a normal y/N
 /// prompt works and any progress output streams cleanly.
 #[cfg(feature = "llm-llama-cpp")]
-fn prompt_and_fetch_gemma(missing_path: &Path) -> anyhow::Result<Option<PathBuf>> {
+fn prompt_and_fetch_chat_model(missing_path: &Path) -> anyhow::Result<Option<PathBuf>> {
     use std::io::{Write as _, stdin, stdout};
 
-    const MODEL_NAME: &str = "gemma-4-e2b-it-q4_k_m";
-    const APPROX_SIZE_GB: u64 = 3; // q4_k_m is 3.11 GiB per the unsloth repo listing
+    const MODEL_NAME: &str = "qwen3.5-4b-q4_k_m";
+    const APPROX_SIZE_LABEL: &str = "~2.6 GiB";
 
     println!();
-    println!("The Chat pane needs Gemma 4 (GGUF, ~{APPROX_SIZE_GB} GB).");
+    println!("The Chat pane needs Qwen3.5-4B (GGUF, {APPROX_SIZE_LABEL}).");
     println!("  expected at:  {}", missing_path.display());
     println!("  registry id:  {MODEL_NAME}");
     print!("Download now? [y/N] ");
@@ -335,7 +336,7 @@ async fn build_chat_backend(
     eprintln!("This bowery-console was built WITHOUT --features llm-llama-cpp, so the");
     eprintln!("Chat pane will use a deterministic mock that just echoes your message.");
     eprintln!();
-    eprintln!("To get the real Gemma 4 chatbot, rebuild with the wrapper that");
+    eprintln!("To get the real Qwen3.5-4B chatbot, rebuild with the wrapper that");
     eprintln!("also pins the CPU target (plain `cargo build --features` can SIGILL):");
     eprintln!();
     eprintln!("    ./scripts/build-console");

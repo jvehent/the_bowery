@@ -12,7 +12,7 @@ name: release
 #   bowery-<version>-1.x86_64.rpm
 #
 # The agent binary is built with `--features llm-llama-cpp` so the
-# LLM analyzer path works out of the box. The Qwen3 model is NOT
+# LLM analyzer path works out of the box. The Qwen3.5 model is NOT
 # bundled — operators run `bowery model fetch` post-install to
 # pull the GGUF separately.
 
@@ -246,7 +246,7 @@ jobs:
 
             The LLM model is NOT bundled. After installing the agent:
             ```sh
-            sudo bowery model fetch qwen3-0.6b-q4_k_m
+            sudo bowery model fetch qwen3.5-2b-q4_k_m   # or qwen3.5-0.8b-q4_k_m on <=2G edge hosts
             ```
 
             See `INSTALL.md` for full setup including identity key, mesh

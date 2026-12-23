@@ -230,6 +230,32 @@ const SUDO_TOOLS: &[&str] = &[
 /// detection given away for free.
 const GIT_TOOLS: &[&str] = &["/usr/lib/git-core/git-remote-http"];
 
+const JOURNAL_TOOLS: &[&str] = &[
+    "/usr/lib/systemd/systemd-journald",
+    "/lib/systemd/systemd-journald",
+    "/usr/bin/journalctl",
+    "/usr/sbin/logrotate",
+];
+
+/// Sensitive paths whose deletion (`unlink`/`unlinkat`) signals evidence
+/// destruction or agent tampering.
+const SENSITIVE_UNLINK_PREFIXES: &[&str] = &[
+    "/var/log/auth",
+    "/var/log/secure",
+    "/var/log/wtmp",
+    "/var/log/btmp",
+    "/var/log/audit/",
+    "/var/log/journal/",
+    "/run/log/journal/",
+    "/var/lib/bowery/",
+];
+
+const SENSITIVE_UNLINK_SUFFIXES: &[&str] = &["/.bash_history", "/.zsh_history", "/.history"];
+
+pub const RULE_JOURNAL_LOG: &str = "evade.journal_log";
+pub const RULE_SENSITIVE_UNLINK: &str = "evade.sensitive_unlink";
+pub const RULE_CHMOD_SETID: &str = "privesc.chmod_setid";
+
 /// GnuPG reading its own keyring.
 const GPG_TOOLS: &[&str] = &[
     "/usr/bin/gpg",
@@ -544,6 +570,23 @@ const RULES: &[Rule] = &[
         readers: NOBODY,
     },
     Rule {
+        id: RULE_JOURNAL_LOG,
+        m: Match::Prefix("/var/log/journal/"),
+        category: FileWatchCategory::DefenseEvasion,
+        why: "systemd journal binary logs; on modern Linux hosts this is where login and \
+              audit evidence lives, so writes outside systemd-journald suggest tampering",
+        severity: 0.88,
+        readers: JOURNAL_TOOLS,
+    },
+    Rule {
+        id: "evade.journal_log_volatile",
+        m: Match::Prefix("/run/log/journal/"),
+        category: FileWatchCategory::DefenseEvasion,
+        why: "volatile systemd journal logs; writes outside systemd-journald suggest tampering",
+        severity: 0.88,
+        readers: JOURNAL_TOOLS,
+    },
+    Rule {
         id: "evade.bowery_config",
         m: Match::Prefix("/etc/bowery/"),
         category: FileWatchCategory::DefenseEvasion,
@@ -808,11 +851,60 @@ pub fn classify_read(path: &str) -> Option<FileWatchHit> {
 /// rather than trusted. See [`crate::attack`].
 #[must_use]
 pub fn rule_ids() -> Vec<&'static str> {
-    RULES
+    let mut ids: Vec<&'static str> = RULES
         .iter()
         .chain(READ_RULES.iter())
         .map(|r| r.id)
-        .collect()
+        .collect();
+    ids.push(RULE_SENSITIVE_UNLINK);
+    ids.push(RULE_CHMOD_SETID);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Classify a kernel-observed `unlink`/`unlinkat` path.
+#[must_use]
+pub fn classify_unlink(path: &str) -> Option<FileWatchHit> {
+    let norm = normalise_watch_path(path)?;
+    let path = norm.as_ref();
+    let matched = SENSITIVE_UNLINK_PREFIXES
+        .iter()
+        .any(|p| path.starts_with(p))
+        || SENSITIVE_UNLINK_SUFFIXES.iter().any(|s| path.ends_with(s));
+    if !matched {
+        return None;
+    }
+    let readers = if path.starts_with("/var/log/") || path.starts_with("/run/log/") {
+        JOURNAL_TOOLS
+    } else {
+        NOBODY
+    };
+    Some(FileWatchHit {
+        rule_id: RULE_SENSITIVE_UNLINK,
+        category: FileWatchCategory::DefenseEvasion,
+        why: "a sensitive log, shell history, or agent state file was unlinked. Deleting \
+              evidence or /var/lib/bowery/ state removes the record of an intrusion",
+        severity: 0.90,
+        sanctioned_readers: readers,
+    })
+}
+
+/// Classify a kernel-observed `chmod`/`fchmodat` adding `S_ISUID` or `S_ISGID`.
+#[must_use]
+pub fn classify_chmod_setid(path: &str, mode: u32) -> Option<FileWatchHit> {
+    if mode & 0o6000 == 0 {
+        return None;
+    }
+    let _norm = normalise_watch_path(path)?;
+    Some(FileWatchHit {
+        rule_id: RULE_CHMOD_SETID,
+        category: FileWatchCategory::PrivilegeEscalation,
+        why: "setuid or setgid bit was set via chmod. Granting set-id bits outside a package \
+              upgrade creates a durable privilege-escalation backdoor",
+        severity: 0.90,
+        sanctioned_readers: NOBODY,
+    })
 }
 
 /// Can this path be matched at all?

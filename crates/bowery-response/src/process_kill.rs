@@ -611,7 +611,12 @@ impl ResponseEngine for ProcessKillEngine {
             } => self.kill_verified(*pid, episode_id, *expected_start_ticks, *expected_inode),
             Action::BlockExec { .. } | Action::BlockExecByInode { .. } => {
                 Ok(ActionOutcome::suppressed(
-                    "process-kill engine doesn't implement exec blocking; switch to bpf-lsm",
+                    "process-kill engine doesn't implement exec blocking; switch to bpf-lsm or full",
+                ))
+            }
+            Action::BlockConnect { .. } | Action::QuarantineHost { .. } => {
+                Ok(ActionOutcome::suppressed(
+                    "process-kill engine does not implement network isolation; use engine = \"bpf-lsm\" or \"full\" on Linux",
                 ))
             }
         }
@@ -637,6 +642,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: vec![],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         }
     }
 

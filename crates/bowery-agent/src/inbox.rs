@@ -174,6 +174,30 @@ struct Inner {
     retention: Duration,
 }
 
+/// Truncate model prose to at most `max_chars` Unicode scalar values,
+/// breaking on the last ASCII whitespace boundary in the second half of
+/// the prefix so sentences do not clip mid-word.
+fn truncate_explanation(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = text.chars().take(keep).collect();
+    let trimmed = if let Some(idx) = prefix.rfind(|c: char| c.is_ascii_whitespace())
+        && idx >= prefix.len() / 2
+    {
+        &prefix[..idx]
+    } else {
+        prefix.as_str()
+    };
+    let clean = trimmed
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | ':' | '-'));
+    format!("{clean}…")
+}
+
 impl AlertInbox {
     pub fn new(capacity: usize, retention: Duration) -> Self {
         Self {
@@ -376,10 +400,24 @@ impl AlertInbox {
         why: &str,
         backend: &str,
     ) -> usize {
+        self.apply_model_verdict_with_disposition(episode_id, to, why, backend, None)
+    }
+
+    /// Same as [`Self::apply_model_verdict`], optionally recording the
+    /// model's coarse `disposition` attribute (`benign_admin`,
+    /// `needs_review`, or `likely_malicious`) on the alert's `context`.
+    pub fn apply_model_verdict_with_disposition(
+        &self,
+        episode_id: &str,
+        to: f32,
+        why: &str,
+        backend: &str,
+        disposition: Option<&str>,
+    ) -> usize {
         const MARKER: &str = "the local model explained this";
         /// Model output, so bounded before it is pasted into a
-        /// rationale an operator reads.
-        const MAX_WHY: usize = 300;
+        /// rationale an operator reads (matches `sanitize_untrusted_text` cap).
+        const MAX_WHY: usize = 512;
         if episode_id.is_empty() {
             return 0;
         }
@@ -392,7 +430,16 @@ impl AlertInbox {
             if !alert.model_explanation.is_empty() {
                 continue;
             }
-            alert.model_explanation = why.chars().take(MAX_WHY).collect();
+            alert.model_explanation = truncate_explanation(why, MAX_WHY);
+            if let Some(d) = disposition.filter(|d| !d.is_empty()) {
+                if let Some(existing) = alert.context.iter_mut().find(|a| a.key == "disposition") {
+                    existing.value = d.to_string();
+                } else {
+                    alert
+                        .context
+                        .push(bowery_proto::Attribute::new("disposition", d));
+                }
+            }
             // A model judged this one, so it stops being `pre-filter`.
             //
             // A file finding is refined in place rather than by
@@ -898,6 +945,36 @@ mod model_damping_tests {
         assert_eq!(inbox.apply_model_verdict("", 0.1, "no", "m"), 0);
         assert!((suspicion_of(&inbox, "") - 0.9).abs() < f32::EPSILON);
     }
+
+    #[test]
+    fn apply_model_verdict_with_disposition_attaches_attribute_and_keeps_floor() {
+        let inbox = AlertInbox::new(16, Duration::from_hours(1));
+        let _ = inbox.append(Alert {
+            originator_fp: vec![1; 32],
+            rule_id: "exec.tmp".into(),
+            episode_id: "ep-disp".into(),
+            suspicion: 0.9,
+            rationale: "ran from /tmp".into(),
+            ts_unix_ms: current_unix_ms(),
+            ..Default::default()
+        });
+        assert_eq!(
+            inbox.apply_model_verdict_with_disposition(
+                "ep-disp",
+                0.05,
+                "looks like admin script",
+                "llama-cpp/qwen3.5-2b-q4_k_m",
+                Some("benign_admin"),
+            ),
+            1
+        );
+        let (alerts, _) = inbox.read_since(0, 10);
+        let a = &alerts[0];
+        assert!((a.suspicion - 0.36).abs() < 1e-5, "40% floor must hold");
+        assert_eq!(a.model_explanation, "looks like admin script");
+        let disp = a.context.iter().find(|attr| attr.key == "disposition");
+        assert_eq!(disp.map(|d| d.value.as_str()), Some("benign_admin"));
+    }
 }
 
 #[cfg(test)]
@@ -1371,5 +1448,51 @@ mod tests {
     fn sanitize_untrusted_text_strips_ansi_csi_osc_and_control_bytes() {
         let raw = "normal \x1b[31mred\x1b[0m \x1b]52;c;cHduZWR=\x07\x00\x08clean";
         assert_eq!(sanitize_untrusted_text(raw, 256), "normal red clean");
+    }
+
+    #[test]
+    fn truncate_explanation_keeps_350_chars_and_breaks_long_text_on_word_boundary() {
+        let inbox = AlertInbox::with_defaults();
+        let now = current_unix_ms();
+
+        // 350 chars must survive untouched (previous 300-char cap clipped it).
+        let medium = "credential ".repeat(31) + "accessed!";
+        assert_eq!(medium.chars().count(), 350);
+        let _ = inbox.append(alert_at(now, "ep-med"));
+        let _ = inbox.apply_model_verdict_with_disposition(
+            "ep-med",
+            0.9,
+            &medium,
+            "llama-cpp/test",
+            Some("likely_malicious"),
+        );
+        let (items, _) = inbox.read_since(0, 0);
+        let med = items.iter().find(|a| a.episode_id == "ep-med").unwrap();
+        assert_eq!(med.model_explanation, medium);
+
+        // >512 chars must end with '…', stay <= 512 chars, and not clip mid-word.
+        let long = "suspicious ".repeat(60);
+        assert!(long.chars().count() > 512);
+        let _ = inbox.append(alert_at(now + 1, "ep-long"));
+        let _ = inbox.apply_model_verdict_with_disposition(
+            "ep-long",
+            0.9,
+            &long,
+            "llama-cpp/test",
+            Some("likely_malicious"),
+        );
+        let (items, _) = inbox.read_since(0, 0);
+        let long_alert = items.iter().find(|a| a.episode_id == "ep-long").unwrap();
+        assert!(long_alert.model_explanation.chars().count() <= 512);
+        assert!(long_alert.model_explanation.ends_with('…'));
+        let without_ellipsis = long_alert
+            .model_explanation
+            .strip_suffix('…')
+            .expect("ends with ellipsis");
+        assert!(
+            without_ellipsis.ends_with("suspicious"),
+            "expected word boundary truncation, got trailing {:?}",
+            &without_ellipsis[without_ellipsis.len().saturating_sub(20)..]
+        );
     }
 }

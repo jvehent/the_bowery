@@ -328,6 +328,9 @@ pub async fn sql(
                 Some(OperatorResultBody::SilenceReport(_)) => {
                     bail!("agent replied with a SilenceReport to a SQL request");
                 }
+                Some(OperatorResultBody::ResponseControlReport(_)) => {
+                    bail!("agent replied with a ResponseControlReport to a SQL request");
+                }
                 Some(OperatorResultBody::YaraReport(_)) => {
                     // Wrong result type for this request — the agent
                     // echoed our request_id with a YARA body. Treat as a
@@ -1585,6 +1588,9 @@ pub async fn yara(
                 Some(OperatorResultBody::SilenceReport(_)) => {
                     bail!("agent replied with a SilenceReport to a YARA request");
                 }
+                Some(OperatorResultBody::ResponseControlReport(_)) => {
+                    bail!("agent replied with a ResponseControlReport to a YARA request");
+                }
                 Some(OperatorResultBody::YaraReport(rep)) => {
                     // Fan-out terminator, honored only from the relay.
                     if fanout && rep.end && rep.agent_fp.is_empty() && sender == target_fp {
@@ -1792,6 +1798,9 @@ pub async fn revoke_push(
             match result.result {
                 Some(OperatorResultBody::SilenceReport(_)) => {
                     bail!("agent replied with a SilenceReport to a revoke request");
+                }
+                Some(OperatorResultBody::ResponseControlReport(_)) => {
+                    bail!("agent replied with a ResponseControlReport to a revoke request");
                 }
                 Some(OperatorResultBody::RevokeReport(rep)) => {
                     // Terminator honoured only from the dialled relay,
@@ -2002,6 +2011,103 @@ pub async fn silence_push(
         Ok(r) => r,
         Err(_) => bail!("silence push timed out after {exchange_timeout:?}"),
     }
+}
+
+/// Send a signed `ResponseControl` command (`list`, `lift_quarantine`,
+/// `unblock_connect`, `unblock_comm`, `unblock_inode`) directly to an agent.
+#[allow(clippy::too_many_arguments)]
+pub async fn response_control(
+    operator_key: PathBuf,
+    agent_addr: SocketAddr,
+    agent_fp_hex: String,
+    agent_pubkey_b64: String,
+    op: String,
+    target: String,
+    timeout: Duration,
+) -> Result<()> {
+    use bowery_proto::ResponseControl;
+
+    let identity = Arc::new(
+        Identity::load(&operator_key)
+            .with_context(|| format!("loading {}", operator_key.display()))?,
+    );
+    let target_fp = parse_fingerprint(&agent_fp_hex)?;
+    let target_vk = parse_verifying_key(&agent_pubkey_b64)?;
+    let mut resolver = StaticResolver::new();
+    let inserted_fp = resolver.insert(target_vk);
+    if inserted_fp != target_fp {
+        bail!("--agent-pubkey-b64 fingerprint {inserted_fp} does not match --agent-fp {target_fp}");
+    }
+    let resolver = Arc::new(resolver);
+
+    let bind_addr: SocketAddr = if agent_addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let accept_verifier = Arc::new(PinnedCertVerifier::new(resolver.clone()));
+    let endpoint = BoweryEndpoint::bind(identity.clone(), accept_verifier, bind_addr)
+        .context("binding operator-side endpoint")?;
+    let operator_fp = identity.fingerprint();
+    let sealer = Sealer::new(identity);
+    let verifier = Verifier::new(resolver.clone(), operator_fp);
+    let dial_verifier = Arc::new(PinnedCertVerifier::expecting(resolver, target_fp));
+    let conn = endpoint
+        .dial(dial_verifier, agent_addr)
+        .await
+        .with_context(|| format!("dialling {agent_addr}"))?;
+
+    let request_id = format!("rc-{}", current_unix_ms());
+    let cmd = OperatorCommand {
+        request_id: request_id.clone(),
+        timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+        forwarded_from_operator: Vec::new(),
+        command: Some(OperatorCommandBody::ResponseControl(ResponseControl {
+            op,
+            target,
+        })),
+    };
+
+    let outbound = sealer.seal_for(&target_fp, &WhisperPayload::operator_command(cmd));
+    let exchange = async {
+        conn.send_envelope(&outbound)
+            .await
+            .context("sending ResponseControl")?;
+        let bytes = conn
+            .recv_envelope()
+            .await
+            .context("awaiting ResponseControlReport")?;
+        let opened = verifier
+            .open(&bytes)
+            .context("verifying ResponseControlReport envelope")?;
+        let result = match opened.payload.body {
+            Some(Body::OperatorResult(r)) => r,
+            other => bail!("agent replied with unexpected body: {other:?}"),
+        };
+        if result.request_id != request_id {
+            bail!("agent echoed request_id {:?}", result.request_id);
+        }
+        match result.result {
+            Some(OperatorResultBody::ResponseControlReport(rep)) => {
+                println!("{}", rep.message);
+                for line in &rep.active_entries {
+                    println!("  {line}");
+                }
+                if !rep.ok {
+                    bail!("response control failed: {}", rep.message);
+                }
+                Ok(())
+            }
+            Some(OperatorResultBody::Error(e)) => {
+                bail!("agent refused response control ({}): {}", e.kind, e.message);
+            }
+            other => bail!("agent replied with unexpected result body: {other:?}"),
+        }
+    };
+    let res = tokio::time::timeout(timeout, exchange).await;
+    drop(conn);
+    endpoint.close().await;
+    res.map_err(|_| anyhow::anyhow!("response control timed out after {timeout:?}"))?
 }
 
 #[cfg(test)]

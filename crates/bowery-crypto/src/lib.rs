@@ -93,6 +93,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// SHA-256 fingerprint of an ML-DSA-65 verifying (public) key. 32 bytes.
 ///
+/// Compute the SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
 /// Displayed as 64 lowercase hex characters. This is the principal's stable
 /// identity across the mesh.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

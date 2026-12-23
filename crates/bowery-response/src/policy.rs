@@ -19,6 +19,7 @@
 //! and a per-host signature. We're storing strings today so the
 //! migration is a `String → struct` change and not a schema overhaul.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,12 @@ pub struct ResponsePolicy {
     /// does rather than standing in for the decision to arm it.
     #[serde(default)]
     pub require_corroboration: Vec<String>,
+
+    /// Single IPs or CIDR prefixes (e.g. `"100.64.0.0/10"`, `"10.0.0.5"`)
+    /// that must never be blocked by `block_connect` and remain reachable
+    /// during `quarantine_host`.
+    #[serde(default)]
+    pub network_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -266,6 +273,83 @@ impl ResponsePolicy {
             .cloned()
             .collect()
     }
+
+    /// Parse `network_allowlist` entries into `(IpAddr, prefix_len)` tuples.
+    /// Malformed entries are ignored with a warning rather than panicking.
+    #[must_use]
+    pub fn parsed_network_allowlist(&self) -> Vec<(IpAddr, u8)> {
+        let mut out = Vec::with_capacity(self.network_allowlist.len());
+        for entry in &self.network_allowlist {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((ip_s, pfx_s)) = trimmed.split_once('/') {
+                match (ip_s.trim().parse::<IpAddr>(), pfx_s.trim().parse::<u8>()) {
+                    (Ok(ip), Ok(pfx)) => {
+                        let max_pfx = if ip.is_ipv4() { 32 } else { 128 };
+                        if pfx <= max_pfx {
+                            out.push((ip, pfx));
+                        } else {
+                            warn!(entry = %trimmed, "invalid prefix length in network_allowlist; ignored");
+                        }
+                    }
+                    _ => {
+                        warn!(entry = %trimmed, "invalid CIDR in network_allowlist; ignored");
+                    }
+                }
+            } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                let pfx = if ip.is_ipv4() { 32 } else { 128 };
+                out.push((ip, pfx));
+            } else {
+                warn!(entry = %trimmed, "invalid IP in network_allowlist; ignored");
+            }
+        }
+        out
+    }
+
+    /// True iff `addr` may be blocked by `block_connect`.
+    /// Returns `false` for protected addresses (loopback, unspecified,
+    /// multicast, link-local) or any address matched by `network_allowlist`.
+    #[must_use]
+    pub fn permits_block_connect(&self, addr: IpAddr) -> bool {
+        if crate::action::is_protected_network_addr(addr) {
+            return false;
+        }
+        !self
+            .parsed_network_allowlist()
+            .into_iter()
+            .any(|(net, pfx)| ip_in_cidr(addr, net, pfx))
+    }
+}
+
+fn ip_in_cidr(addr: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
+    match (addr, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            if prefix_len == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix_len.min(32));
+            (u32::from(a) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            if prefix_len == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix_len.min(128));
+            (u128::from(a) & mask) == (u128::from(n) & mask)
+        }
+        (IpAddr::V4(a), IpAddr::V6(n)) => n.to_ipv4_mapped().is_some_and(|nv4| {
+            ip_in_cidr(
+                IpAddr::V4(a),
+                IpAddr::V4(nv4),
+                prefix_len.saturating_sub(96),
+            )
+        }),
+        (IpAddr::V6(a), IpAddr::V4(n)) => a
+            .to_ipv4_mapped()
+            .is_some_and(|av4| ip_in_cidr(IpAddr::V4(av4), IpAddr::V4(n), prefix_len)),
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +371,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: vec![],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         assert!(p.permits("kill_process"));
         assert!(!p.permits("block_exec"));
@@ -299,6 +384,7 @@ mod tests {
             disabled: true,
             block_exec_deny_list: vec![],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         assert!(!p.permits("kill_process"));
     }
@@ -314,6 +400,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: vec![],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         let mut w = p.warnings();
         w.sort();
@@ -329,6 +416,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: vec![],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         assert!(p.permits("block_exec"));
         assert!(!p.permits_block_exec_comm("sshd"));
@@ -345,6 +433,7 @@ mod tests {
             disabled: false,
             block_exec_deny_list: vec!["my-critical-app".into()],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         assert!(!p.permits_block_exec_comm("my-critical-app"));
         // Defaults still hold.
@@ -407,6 +496,7 @@ nonsense_field = true
             disabled: false,
             block_exec_deny_list: vec!["custom-svc".into()],
             require_corroboration: Vec::new(),
+            network_allowlist: Vec::new(),
         };
         for critical in [
             "sshd-session",
@@ -436,5 +526,24 @@ nonsense_field = true
         assert!(!p.permits_block_exec_comm("custom-svc "));
         assert!(!p.permits_block_exec_comm(""));
         assert!(!p.permits_block_exec_comm("   \t\n"));
+    }
+
+    #[test]
+    fn network_allowlist_and_protected_addrs_guard_block_connect() {
+        let p = ResponsePolicy {
+            allowed_actions: vec!["block_connect".into()],
+            network_allowlist: vec!["100.64.0.0/10".into(), "198.51.100.9".into()],
+            ..ResponsePolicy::default()
+        };
+        assert!(!p.permits_block_connect("127.0.0.1".parse().unwrap()));
+        assert!(!p.permits_block_connect("::1".parse().unwrap()));
+        assert!(!p.permits_block_connect("0.0.0.0".parse().unwrap()));
+        assert!(!p.permits_block_connect("169.254.1.1".parse().unwrap()));
+        assert!(!p.permits_block_connect("fe80::1".parse().unwrap()));
+        assert!(!p.permits_block_connect("224.0.0.1".parse().unwrap()));
+        assert!(!p.permits_block_connect("100.100.100.100".parse().unwrap()));
+        assert!(!p.permits_block_connect("198.51.100.9".parse().unwrap()));
+        assert!(p.permits_block_connect("203.0.113.42".parse().unwrap()));
+        assert!(p.permits_block_connect("2001:db8::1".parse().unwrap()));
     }
 }

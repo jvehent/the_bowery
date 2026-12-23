@@ -38,6 +38,7 @@ use tracing::{info, warn};
 
 mod api;
 mod assets;
+mod chat;
 mod relay;
 
 use relay::Relay;
@@ -95,6 +96,31 @@ struct Args {
     /// Operator-side alert archive. Defaults to `~/.bowery/alerts.db`.
     #[arg(long)]
     archive: Option<PathBuf>,
+
+    /// Path to a chat GGUF (Qwen3.5-4B by default; Gemma 4 and `ChatML`
+    /// models also supported) for the Chat pane. When set (and built
+    /// with `--features llm-llama-cpp`), the Chat pane loads this model
+    /// instead of falling back to the mock backend.
+    #[arg(long)]
+    chat_model: Option<PathBuf>,
+
+    /// Context length for the chat model.
+    #[arg(long, default_value_t = 8192)]
+    chat_n_ctx: u32,
+
+    /// GPU layers to offload for the chat model (`0` = pure CPU).
+    /// Defaults to `999` on GPU builds (`llm-vulkan`, `llm-cuda`,
+    /// `llm-metal`) and `0` on CPU-only builds.
+    #[arg(long, alias = "n-gpu-layers", default_value_t = bowery_llm::default_n_gpu_layers())]
+    chat_gpu_layers: u32,
+
+    /// CPU threads for the chat model (`0` = auto-scale to host cores).
+    #[arg(long, default_value_t = 0)]
+    chat_threads: i32,
+
+    /// Default the Query and Chat panes to fleet fan-out mode.
+    #[arg(long, default_value_t = false)]
+    fanout: bool,
 }
 
 /// Expand a leading `~/`, which clap cannot do for us.
@@ -142,6 +168,18 @@ async fn main() -> Result<()> {
         None => bowery_cli::archive::default_path()?,
     };
 
+    let chat_model = match args.chat_model {
+        Some(p) => Some(expand_home(p)?),
+        None => chat::default_chat_model_path(),
+    };
+    let chat_runtime = chat::build_chat_runtime(
+        chat_model,
+        args.chat_n_ctx,
+        args.chat_gpu_layers,
+        args.chat_threads,
+    )
+    .await;
+
     let relay = Arc::new(Relay {
         operator_key: expand_home(args.operator_key)?,
         addr,
@@ -151,6 +189,9 @@ async fn main() -> Result<()> {
         timeout: args.timeout,
         archive_path,
         version: WEB_VERSION,
+        chat: chat_runtime,
+        default_fanout: args.fanout,
+        host_info: tokio::sync::OnceCell::new(),
     });
 
     let app = api::router(relay.clone());
@@ -168,6 +209,10 @@ async fn main() -> Result<()> {
         );
     }
     println!("The Bowery — browser console on http://{}", args.listen);
+    println!(
+        "Chat backend: {} ({})",
+        relay.chat.backend_name, relay.chat.summary
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

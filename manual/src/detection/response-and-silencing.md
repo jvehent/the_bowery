@@ -185,3 +185,27 @@ Distributed databases usually solve this with **tombstones** ("grave-marker" rec
    - Whether a peer receives `(silence @ T1, unsilence @ T2)`, `(unsilence @ T2, duplicate silence @ T1)`, or three redelivered copies over multi-hop fan-out, **join is commutative, associative, and idempotent**: every node converges to `weight = 1.0`.
    - Better yet, because `expires_unix_ms` (`≤ 365d`) is mandatory on *every* `Silence` struct, the `weight = 1.0` tombstone naturally sweeps itself out of RAM and disk once `now ≥ expires_unix_ms`—zero permanent tombstone bloat!
 3. **Deterministic Specificity Ordering (`SilenceSet::governing`)**: What if two *different* silences both match the same alert—say, a fleet-wide silence (`host = *`, `constrains() == 3`, `weight = 0.0`) and a bastion-specific override (`host = bastion-1`, `constrains() == 4`, `weight = 1.0`)? Instead of taking `min(weight)` (which would let a broad `0.0` swallow every narrower exception) or depending on HashMap iteration order, Bowery ranks matching live specs by **specificity count (`1..=4` pinned fields), breaking ties by newest `issued_unix_ms`**. The narrower operator judgment always governs.
+
+---
+
+## 4. Network Isolation, Remote Response Control & Mesh Herd Immunity
+
+On Linux kernels with BPF-LSM enabled, `bowery-ebpf` attaches `lsm/socket_connect` (`block_connect`) alongside `lsm/bprm_check_security`:
+
+- **`block_connect`**: blocks outbound TCP/UDP connections to a specific `(ip, port)` (or all ports when `port = 0`). Loopback, unspecified, multicast, link-local, live pinned peer IPs, and operator `network_allowlist` CIDRs are always protected.
+- **`quarantine_host`**: enables TTL-bounded host-wide outbound isolation (`1..=3600s`, default `900s`) while exempting loopback, the agent's own TGID, configured mesh/whisper ports, pinned peer IPs, and exact `network_allowlist` IPs so the operator can always inspect and lift quarantine.
+- **`engine = "full"`**: combines `ProcessKillEngine` + `BpfLsmEngine` on Linux (process kill, comm/inode exec blocking, and network isolation together).
+- **Observability & remote lift**: query active rules via `bowery_response_state` and manage them with signed `ResponseControl` commands:
+  ```bash
+  bowery exec response --operator-key ~/.bowery/operator.key --agent-addr <addr> --agent-fp <fp> --agent-pubkey-b64 <pk> --op list
+  bowery exec response ... --op lift_quarantine
+  bowery exec response ... --op unblock_connect --target 203.0.113.5:443
+  ```
+
+### Mesh Herd Immunity (`[response.herd_immunity]`)
+
+When a whisper Q&A round reaches quorum, unseen comparable peers attach an ML-DSA-65 `HerdWitness` signature bound to the privacy-preserving 8-byte `tier1_fp` and `episode_id`. With `enabled = true`, the originator broadcasts a signed `HerdBlock` (`Body::HerdBlock`) with bounded `ttl_hops`. Every receiving agent independently verifies:
+1. Freshness (`±5m`), originator signature, and at least `min_quorum` **distinct**, pinned, non-revoked witnesses.
+2. Local safety veto: refuses if the binary is `PackagedIntact`, matches a protected path, or already appears at least `local_veto_seen_count` times in the local baseline.
+
+Active herd blocks are visible in `bowery_herd_blocks` and can be cleared via `--op clear_herd`.

@@ -403,6 +403,26 @@ impl Baseline {
             .collect())
     }
 
+    /// Sample distinct recorded executable paths for host role profiling.
+    ///
+    /// # Errors
+    ///
+    /// If the query fails.
+    pub fn sample_exe_paths(&self, limit: usize) -> Result<Vec<String>> {
+        let conn = self.inner.lock().expect("baseline mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT exe_path FROM binary_descriptors
+             WHERE exe_path IS NOT NULL AND exe_path != ''
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn upsert_binary(&self, sha: &[u8; 32]) -> Result<UpsertOutcome> {
         let now = system_time_to_secs(SystemTime::now());
         let conn = self.inner.lock().expect("baseline mutex poisoned");
@@ -1341,6 +1361,32 @@ mod tests {
             Baseline::open(&link).is_err(),
             "opening Baseline through a symlink must fail closed"
         );
+    }
+
+    #[test]
+    fn sample_exe_paths_returns_distinct_non_empty_paths() {
+        let b = Baseline::open_in_memory().unwrap();
+        assert!(b.sample_exe_paths(10).unwrap().is_empty());
+        let d1 = BinaryDescriptor {
+            exe_path: Some("/usr/sbin/nginx".into()),
+            size_bytes: Some(100),
+            pkg: Some("nginx".into()),
+            platform: Some("x86_64/linux".into()),
+        };
+        let d2 = BinaryDescriptor {
+            exe_path: Some("/usr/sbin/nginx".into()),
+            ..d1.clone()
+        };
+        let d3 = BinaryDescriptor {
+            exe_path: Some("/usr/sbin/sshd".into()),
+            ..d1.clone()
+        };
+        b.record_descriptor(&[1u8; 32], &d1).unwrap();
+        b.record_descriptor(&[2u8; 32], &d2).unwrap();
+        b.record_descriptor(&[3u8; 32], &d3).unwrap();
+        let mut paths = b.sample_exe_paths(10).unwrap();
+        paths.sort();
+        assert_eq!(paths, vec!["/usr/sbin/nginx", "/usr/sbin/sshd"]);
     }
 }
 

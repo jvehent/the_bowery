@@ -681,7 +681,8 @@ pub struct LlmConfig {
     pub request_deadline: Duration,
     /// Optional: switch from the default mock backend to a real local
     /// LLM. When set and the binary was built with `--features
-    /// llm-llama-cpp`, the agent loads a Qwen3-0.6B GGUF and runs
+    /// llm-llama-cpp`, the agent loads the configured GGUF
+    /// (Qwen3.5-0.8B for edge / Qwen3.5-2B for servers) and runs
     /// inference via llama.cpp.
     #[serde(default)]
     pub llama_cpp: Option<LlamaCppConfigToml>,
@@ -704,7 +705,7 @@ impl Default for LlmConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlamaCppConfigToml {
-    /// Path to the Qwen3-0.6B GGUF file.
+    /// Path to the GGUF model file (e.g. Qwen3.5-0.8B or Qwen3.5-2B).
     pub model_path: PathBuf,
     /// Context window in tokens.
     #[serde(default = "default_llama_n_ctx")]
@@ -941,6 +942,16 @@ pub struct DetectionConfig {
     /// minutes on a three-host fleet.
     #[serde(with = "humantime_serde", default = "default_repeat_window")]
     pub repeat_window: Duration,
+    /// Periodically publish signed self-attestations (binary/BPF digests,
+    /// probe counts, event/audit chain tips) and issue active nonce-bound
+    /// challenges to pinned peers to catch running-but-tampered agents.
+    #[serde(default = "default_true")]
+    pub peer_attestation: bool,
+    /// Run a bounded Linux boot-time sweep over `/etc/systemd/system`,
+    /// `/etc/cron.d`, and executable/temp directories for suspicious units
+    /// and unowned set-id binaries planted before the agent started.
+    #[serde(default = "default_true")]
+    pub startup_sweep: bool,
 }
 
 impl Default for DetectionConfig {
@@ -960,6 +971,8 @@ impl Default for DetectionConfig {
             mass_write_window: default_mass_write_window(),
             mass_write_min_files: default_mass_write_min_files(),
             mass_write_min_dirs: default_mass_write_min_dirs(),
+            peer_attestation: true,
+            startup_sweep: true,
         }
     }
 }
@@ -1225,6 +1238,63 @@ pub struct ResponseConfig {
     /// audit log.
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
+    /// Mesh-wide herd immunity: when a whisper Q&A round reaches quorum with
+    /// signed unseen witnesses, broadcast a [`bowery_proto::HerdBlock`] so
+    /// peers can enforce against the same artifact without a console round trip.
+    #[serde(default)]
+    pub herd_immunity: HerdImmunityConfig,
+}
+
+/// Configuration for peer-to-peer herd immunity (`[response.herd_immunity]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HerdImmunityConfig {
+    /// Disabled by default: arming fleet-wide automated blocking is an
+    /// explicit operator choice.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Distinct pinned witness signatures required before activating a
+    /// `HerdBlock` (must also satisfy the originator's signature).
+    #[serde(default = "default_herd_min_quorum")]
+    pub min_quorum: usize,
+    /// Maximum TTL accepted for an incoming `HerdBlock` (seconds are clamped).
+    #[serde(with = "humantime_serde", default = "default_herd_max_ttl")]
+    pub max_ttl: Duration,
+    /// Local safety veto: reject a herd block if this host's own baseline
+    /// has already executed the artifact at least this many times.
+    #[serde(default = "default_herd_local_veto_seen")]
+    pub local_veto_seen_count: u64,
+    /// Maximum multi-hop propagation TTL for `HerdBlock` messages.
+    #[serde(default = "default_herd_max_hops")]
+    pub max_hops: u32,
+}
+
+impl Default for HerdImmunityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_quorum: default_herd_min_quorum(),
+            max_ttl: default_herd_max_ttl(),
+            local_veto_seen_count: default_herd_local_veto_seen(),
+            max_hops: default_herd_max_hops(),
+        }
+    }
+}
+
+fn default_herd_min_quorum() -> usize {
+    2
+}
+
+fn default_herd_max_ttl() -> Duration {
+    Duration::from_mins(30)
+}
+
+fn default_herd_local_veto_seen() -> u64 {
+    5
+}
+
+fn default_herd_max_hops() -> u32 {
+    3
 }
 
 /// Phase-9: native SQL surface tunables. All fields
@@ -1311,11 +1381,13 @@ pub enum ResponseEngineKind {
     Noop,
     /// `SIGKILL` via `pidfd_open(2)` + `pidfd_send_signal(2)`. Real enforcement. Requires `CAP_KILL`.
     ProcessKill,
-    /// BPF-LSM `bprm_check_security` hook + userspace
-    /// `BLOCKED_COMMS` map. Implements `block_exec` autonomously.
-    /// Requires `CAP_BPF` + `CAP_SYS_ADMIN` and a kernel with
-    /// `CONFIG_BPF_LSM=y` and `bpf` in the active LSM cmdline.
+    /// BPF-LSM `bprm_check_security` + `socket_connect` hooks.
+    /// Implements `block_exec`, `block_exec_by_inode`, `block_connect`,
+    /// and `quarantine_host` on Linux.
     BpfLsm,
+    /// Combined Linux enforcement engine: `process-kill` + `bpf-lsm`
+    /// (kill, exec blocking, and network isolation together).
+    Full,
 }
 fn default_bloom_bit_count() -> usize {
     bowery_whisper::fingerprint::DEFAULT_BIT_COUNT

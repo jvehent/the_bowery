@@ -1179,6 +1179,187 @@ impl BoweryTable for BoweryRevocationsTable {
 }
 
 // ---------------------------------------------------------------------------
+// bowery_response_state — active exec/network blocks and host quarantine.
+// ---------------------------------------------------------------------------
+
+/// `bowery_response_state` — live view of active containment rules currently
+/// enforced on this agent (`comm`, `inode`, `connect`, or `quarantine`).
+#[derive(Debug)]
+pub struct BoweryResponseStateTable {
+    state: crate::response_state::ResponseStateHandle,
+}
+
+impl BoweryResponseStateTable {
+    pub fn new(state: crate::response_state::ResponseStateHandle) -> Self {
+        Self { state }
+    }
+}
+
+impl BoweryTable for BoweryResponseStateTable {
+    fn name(&self) -> &'static str {
+        "bowery_response_state"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_response_state (
+                kind            TEXT,
+                target          TEXT,
+                episode_id      TEXT,
+                expires_unix_ms INTEGER,
+                source          TEXT
+            );",
+        )?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO bowery_response_state
+                (kind, target, episode_id, expires_unix_ms, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for entry in self.state.snapshot() {
+            let exp: Option<i64> = entry
+                .expires_unix_ms
+                .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+            stmt.execute(params![
+                entry.kind,
+                entry.target,
+                entry.episode_id,
+                exp,
+                entry.source,
+            ])?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bowery_peer_attestations — witnessed integrity & audit tips per peer.
+// ---------------------------------------------------------------------------
+
+/// `bowery_peer_attestations` — latest verified runtime attestation and
+/// challenge status witnessed for each peer.
+#[derive(Debug)]
+pub struct BoweryPeerAttestationsTable {
+    witness: Arc<std::sync::Mutex<bowery_analysis::attestation::AttestationWitness>>,
+}
+
+impl BoweryPeerAttestationsTable {
+    pub fn new(
+        witness: Arc<std::sync::Mutex<bowery_analysis::attestation::AttestationWitness>>,
+    ) -> Self {
+        Self { witness }
+    }
+}
+
+impl BoweryTable for BoweryPeerAttestationsTable {
+    fn name(&self) -> &'static str {
+        "bowery_peer_attestations"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_peer_attestations (
+                peer_fp_hex                     TEXT,
+                reported_unix_ms                INTEGER,
+                agent_exe_sha256_hex            TEXT,
+                bpf_obj_sha256_hex              TEXT,
+                probes_expected                 INTEGER,
+                probes_attached                 INTEGER,
+                event_log_seq                   INTEGER,
+                audit_log_seq                   INTEGER,
+                audit_tip_sha256_hex            TEXT,
+                binary_modified_on_disk         INTEGER,
+                consecutive_challenge_failures  INTEGER
+            );",
+        )?;
+        let rows = self
+            .witness
+            .lock()
+            .map(|w| w.snapshot_rows())
+            .unwrap_or_default();
+        let mut stmt = conn.prepare(
+            "INSERT INTO bowery_peer_attestations
+                (peer_fp_hex, reported_unix_ms, agent_exe_sha256_hex, bpf_obj_sha256_hex,
+                 probes_expected, probes_attached, event_log_seq, audit_log_seq,
+                 audit_tip_sha256_hex, binary_modified_on_disk, consecutive_challenge_failures)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for r in rows {
+            stmt.execute(params![
+                r.peer_fp_hex,
+                i64::try_from(r.reported_unix_ms).unwrap_or(i64::MAX),
+                r.agent_exe_sha256_hex,
+                r.bpf_obj_sha256_hex,
+                i64::from(r.probes_expected),
+                i64::from(r.probes_attached),
+                i64::try_from(r.event_log_seq).unwrap_or(i64::MAX),
+                i64::try_from(r.audit_log_seq).unwrap_or(i64::MAX),
+                r.audit_tip_sha256_hex,
+                i64::from(r.binary_modified_on_disk),
+                i64::from(r.consecutive_challenge_failures),
+            ])?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bowery_herd_blocks — active quorum-signed herd-immunity artifact blocks.
+// ---------------------------------------------------------------------------
+
+/// `bowery_herd_blocks` — active verified artifact blocks received from (or
+/// broadcast to) the mesh via herd immunity.
+#[derive(Debug)]
+pub struct BoweryHerdBlocksTable {
+    store: crate::herd::HerdBlockStore,
+}
+
+impl BoweryHerdBlocksTable {
+    pub fn new(store: crate::herd::HerdBlockStore) -> Self {
+        Self { store }
+    }
+}
+
+impl BoweryTable for BoweryHerdBlocksTable {
+    fn name(&self) -> &'static str {
+        "bowery_herd_blocks"
+    }
+
+    fn register(&self, conn: &Connection) -> Result<(), TableError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bowery_herd_blocks (
+                artifact_sha256_hex TEXT,
+                originator_fp_hex   TEXT,
+                rule_id             TEXT,
+                episode_id          TEXT,
+                witness_count       INTEGER,
+                issued_unix_ms      INTEGER,
+                expires_unix_ms     INTEGER,
+                enforced            INTEGER
+            );",
+        )?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO bowery_herd_blocks
+                (artifact_sha256_hex, originator_fp_hex, rule_id, episode_id,
+                 witness_count, issued_unix_ms, expires_unix_ms, enforced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for b in self.store.snapshot() {
+            stmt.execute(params![
+                b.artifact_sha256_hex,
+                b.originator_fp_hex,
+                b.rule_id,
+                b.episode_id,
+                i64::try_from(b.witness_count).unwrap_or(i64::MAX),
+                i64::try_from(b.issued_unix_ms).unwrap_or(i64::MAX),
+                i64::try_from(b.expires_unix_ms).unwrap_or(i64::MAX),
+                i64::from(b.enforced),
+            ])?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // bowery_corroboration_status — why the mesh rounds produced nothing.
 // ---------------------------------------------------------------------------
 
@@ -1835,6 +2016,7 @@ mod mesh_peers_tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            attestation: None,
             location: PeerLocation::new(25.8, -80.2, "Miami, US", "tailscale"),
         };
         let (_tx, rx) = watch::channel(vec![peer]);
@@ -1931,6 +2113,7 @@ mod mesh_peers_tests {
             bloom_advert: None,
             membership_grant: None,
             log_report: None,
+            attestation: None,
             location: None,
         };
         let (_tx, rx) = watch::channel(vec![peer.clone()]);

@@ -131,6 +131,21 @@ pub const TABLES: &[Table] = &[
         columns: "fingerprint_hex, issued_unix_ms, reason, operator_fp_hex",
     },
     Table {
+        name: "bowery_response_state",
+        about: "active containment rules enforced on this host (comm, inode, connect blocks, or host quarantine)",
+        columns: "kind, target, episode_id, expires_unix_ms, source",
+    },
+    Table {
+        name: "bowery_herd_blocks",
+        about: "active quorum-signed herd-immunity artifact blocks received from the mesh",
+        columns: "artifact_sha256_hex, originator_fp_hex, rule_id, episode_id, witness_count, issued_unix_ms, expires_unix_ms, enforced",
+    },
+    Table {
+        name: "bowery_peer_attestations",
+        about: "latest verified peer runtime attestations: binary/BPF digests, probe counts, log & audit chain tips, and challenge health",
+        columns: "peer_fp_hex, reported_unix_ms, agent_exe_sha256_hex, bpf_obj_sha256_hex, probes_expected, probes_attached, event_log_seq, audit_log_seq, audit_tip_sha256_hex, binary_modified_on_disk, consecutive_challenge_failures",
+    },
+    Table {
         name: "bowery_eventlog_status",
         about: "event log health: how far back it reaches, and whether it has gaps",
         columns: "recording, queryable, path, rows, oldest_ts_unix_ms, newest_ts_unix_ms, highest_seq, dropped, write_failed, last_error",

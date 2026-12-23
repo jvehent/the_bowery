@@ -28,7 +28,7 @@
 #   push-model [NAME]
 #               rsync a model from $HOME/.bowery/models/<NAME>.gguf locally
 #               to the same path on the target. Default NAME is
-#               `qwen3-0.6b-q4_k_m`. No-op when the remote already has the
+#               `qwen3.5-0.8b-q4_k_m`. No-op when the remote already has the
 #               same file (rsync size + mtime check). Local copy must
 #               already exist; run `bowery model fetch <NAME>` to get one.
 #   run-agent [--push-model [NAME]] [--config PATH] [--no-bpf] [--no-llm] \
@@ -40,7 +40,7 @@
 #   run-console [--no-llm] [--push-model [NAME]] [-- ARGS...]
 #               sync + build bowery-console (release, with llm-llama-cpp by
 #               default) + run. Forward console flags after `--`. Console
-#               will offer to download Gemma 4 on first run unless --push-model
+#               will offer to download Qwen3.5-4B on first run unless --push-model
 #               or a previous fetch already placed it.
 #   stop-ssh    Tear down the SSH ControlMaster connection.
 #
@@ -379,7 +379,7 @@ cmd_exec() {
 
 cmd_push_model() {
     require_config
-    local name="${1:-qwen3-0.6b-q4_k_m}"
+    local name="${1:-qwen3.5-0.8b-q4_k_m}"
     local local_path="$HOME/.bowery/models/${name}.gguf"
     if [[ ! -f "$local_path" ]]; then
         echo "error: $local_path not found locally" >&2
@@ -414,7 +414,7 @@ cmd_run_agent() {
     local with_llm=1
     local log="info,bowery_agent=info,bowery_ebpf_loader=info"
     local push_model=0
-    local push_model_name="qwen3-0.6b-q4_k_m"
+    local push_model_name="qwen3.5-0.8b-q4_k_m"
     local agent_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -525,7 +525,7 @@ cmd_run_console() {
     require_config
     local with_llm=1
     local push_model=0
-    local push_model_name="gemma-4-e2b-it-q4_k_m"
+    local push_model_name="qwen3.5-4b-q4_k_m"
     local console_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -558,8 +558,8 @@ Flags:
   --no-llm          Build without --features llm-llama-cpp (mock chat).
   --push-model [N]  rsync ~/.bowery/models/<N>.gguf to the same path on
                     the target before launch. Default N is
-                    'gemma-4-e2b-it-q4_k_m'. Without this the console
-                    will offer to download Gemma 4 on first run.
+                    'qwen3.5-4b-q4_k_m'. Without this the console
+                    will offer to download Qwen3.5-4B on first run.
   -- ARGS...        Extra args forwarded verbatim to bowery-console
                     (e.g. --agent-addr, --agent-fp, --agent-pubkey-b64,
                     --operator-key).

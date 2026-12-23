@@ -158,3 +158,12 @@ Wait: if `events.db` sits locally on each host, couldn't an intruder who escalat
 Look at `events.seq`: it uses SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`, which tracks its high-water mark in `sqlite_sequence` and **never reuses sequence numbers** across normal retention pruning. Periodically, each agent signs its current `(highest_seq, row_count)` with its ML-DSA-65 key (`bowery/mesh/log-report/v1`) and publishes that `LogReport` to its gossip neighbors.
 
 Every neighbor remembers the highest sequence number you ever attested to (`LogWitness`). If a root attacker deletes `events.db` or restores an old backup so `highest_seq` drops from `412,890` back to `15`, every neighbor immediately notices the regression and raises **`evade.event_log_rollback`**! You cannot quietly retract a history your neighbors have already witnessed.
+
+### File Lifecycle Mutations, Entropy Sampling & Boot-Time Sweep
+
+Beyond `sys_enter_openat`, Linux agents attach tracefs-verified mutation tracepoints (`PROBE_FILE_MUT`, 8 kernel probes total):
+- `sys_enter_renameat2` / `renameat` / `rename` → rename destination paths (`impact.mass_rename_encrypt` + watched-path write checks)
+- `sys_enter_unlinkat` / `unlink` → deletion paths (`evade.sensitive_unlink` for logs, shell histories, and `/var/lib/bowery/`, plus `impact.mass_unlink_wipe`)
+- `sys_enter_fchmodat` / `chmod` → filtered in-kernel to `mode & 0o6000 != 0` (`privesc.chmod_setid`, suppressed only during active package upgrades)
+
+When a process writes many non-compressed files across multiple directories without renaming extensions, the pipeline samples up to 8 regular files (max 4 KiB each, opened with `O_NOFOLLOW`) and computes Shannon entropy; if ≥ 6 samples measure ≥ 7.5 bits/byte, **`impact.high_entropy_sweep`** fires. Journald binary log directories (`/var/log/journal/`, `/run/log/journal/`) are also watched (`evade.journal_log`, `evade.journal_log_volatile`). Finally, on Linux startup (`[detection] startup_sweep = true`), a bounded sweep scans `/etc/systemd/system`, `/etc/cron.d`, and standard exec/temp directories for suspicious units (`persist.startup_suspicious_unit`) and unowned/modified set-id binaries (`privesc.startup_unowned_setid`) planted before the agent launched.

@@ -11,7 +11,7 @@ Really none. Every `bowery-agent` keeps its own bounded SQLite `baseline.db` and
 They can wipe the server's *in-memory delivery buffer*, which is why `bowery notify` (running every few minutes on a systemd timer on your jumpbox or home server) and `bowery-console` drain every alert off-host into **`~/.bowery/alerts.db`** before applying notification filters. On untrusted `[edge]` hosts, internal `[bridge]` nodes drain alerts and high-signal events off-host within `0ms`–`250ms` into `/var/lib/bowery/edge-logs/<edge_fp>.db`. Meanwhile, wiping `events.db` regresses SQLite's monotonic sequence counter below what neighbors witnessed in gossip (`evade.event_log_rollback`), and stopping the agent trips `peer.silent` on neighbors.
 
 ### Does Bowery still work if I install it on just *one* Linux server?
-Yes—at full local detection strength. Every eBPF sensor, package provenance check, service lineage rule (`nginx → sh`), `sudo`/`pkexec` escalation detector, 38 file/credential rules, split-key honeytoken tripwire, 5-encoding DLP scrubber, local `Qwen3-0.6B` analyzer, YARA scanner, and SQL table runs locally first without waiting on any peer. When you add a second and third node later, neighborhood corroboration lights up automatically.
+Yes—at full local detection strength. Every eBPF sensor, package provenance check, service lineage rule (`nginx → sh`), `sudo`/`pkexec` escalation detector, 38 file/credential rules, split-key honeytoken tripwire, 5-encoding DLP scrubber, `incident.bundle` multi-rule correlator, optional local `Qwen3.5` analyzer, YARA scanner, and SQL table runs locally first without waiting on any peer. When you add a second and third node later, neighborhood corroboration lights up automatically.
 
 ### Why does a Whisper quorum count peers that have *never* seen a binary, rather than peers that *have*?
 Because across servers doing the same job, **shared binaries are normal and one-off binaries are suspicious**. If four web servers all run `/opt/app/worker`, it's your deployment. If one web server runs `/var/tmp/.sync` and four mature sibling web servers have **never** seen that hash or package, your neighborhood just spotted an outlier.
@@ -45,7 +45,7 @@ Base64 turns every 3 raw bytes into 4 characters. That means a token embedded at
 
 ### How much RAM, CPU, and disk does `bowery-agent` use?
 - **Standard build (no on-host LLM)**: ~15–40 MiB RAM, well under 1% CPU on typical server workloads, ~100 MiB capped `events.db` (500,000 rows) + ~5–15 MiB `baseline.db`.
-- **With on-host `Qwen3-0.6B-Q4_K_M` (`--features llm-llama-cpp`)**: ~600–900 MiB RAM (`bowery.slice` caps at `2G` high / `3G` max), waking a single background worker thread for ~0.5–3 seconds *only* when an alert crosses `0.7` suspicion.
+- **With on-host `Qwen3.5-0.8B-Q4_K_M` (`--features llm-llama-cpp`, Pi / edge)** or **`Qwen3.5-2B-Q4_K_M` (servers / Windows Vulkan GPU)**: ~0.8–1.8 GiB RAM (`bowery.slice` caps at `2G` high / `3G` max; raise to `4G`/`5G` for `>=2B` models on CPU), waking a single background worker thread only when an alert crosses `0.7` suspicion. Everything — including `incident.bundle` correlation — continues to work identically without an LLM configured.
 - **On microSD-backed Raspberry Pis**: Lower `[eventlog] max_rows = 100000` in `/etc/bowery/agent.toml` to minimize SD-card write wear.
 
 ### Why use vendored C `libyara` instead of pure-Rust `yara-x`?

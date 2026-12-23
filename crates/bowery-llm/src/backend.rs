@@ -31,6 +31,55 @@ pub enum LlmError {
     Cancelled,
 }
 
+/// Coarse triage disposition emitted alongside [`LlmVerdict::suspicion`].
+///
+/// Replaces the previously unused `whisper_query` field so every output token
+/// carries actionable value for consoles, web UIs, and email digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// Looks like ordinary administration, maintenance, or expected software.
+    BenignAdmin,
+    /// Ambiguous activity worth a quick operator look.
+    #[default]
+    NeedsReview,
+    /// High-confidence malicious or anomalous behavior.
+    LikelyMalicious,
+}
+
+impl Disposition {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BenignAdmin => "benign_admin",
+            Self::NeedsReview => "needs_review",
+            Self::LikelyMalicious => "likely_malicious",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "benign_admin" => Some(Self::BenignAdmin),
+            "needs_review" => Some(Self::NeedsReview),
+            "likely_malicious" => Some(Self::LikelyMalicious),
+            _ => None,
+        }
+    }
+
+    /// Derive a sensible fallback disposition from a numeric suspicion score.
+    #[must_use]
+    pub fn from_suspicion(suspicion: f32) -> Self {
+        if suspicion < 0.4 {
+            Self::BenignAdmin
+        } else if suspicion >= 0.8 {
+            Self::LikelyMalicious
+        } else {
+            Self::NeedsReview
+        }
+    }
+}
+
 /// Verdict emitted by the LLM analyzer.
 ///
 /// Fields parallel the JSON schema the prompt asks the model to emit
@@ -40,14 +89,13 @@ pub struct LlmVerdict {
     /// Refined suspicion in `[0, 1]`. May be lower or higher than the
     /// pre-filter's `pre_verdict.suspicion`.
     pub suspicion: f32,
+    /// Coarse triage bucket for grouping and prioritization.
+    pub disposition: Disposition,
     /// One- or two-sentence explanation.
     pub rationale: String,
     /// Suggested action ids. Filtered to [`SUGGESTED_ACTIONS`] by the
     /// caller in case the model invented something.
     pub suggested_actions: Vec<String>,
-    /// A short question the agent may broadcast to peer hosts via the
-    /// whisper protocol (Phase 5). Empty string means "no whisper".
-    pub whisper_query: String,
     /// Backend label — useful for logs and operator audits.
     pub backend: String,
 }
@@ -136,28 +184,21 @@ impl LlmAnalyzer for MockLlmAnalyzer {
                 }
                 Ok(LlmVerdict {
                     suspicion: pre,
+                    disposition: Disposition::from_suspicion(pre),
                     rationale: format!(
                         "mock backend echoing pre-filter (rule_hits={}, baseline_seen={})",
                         ctx.pre_verdict.rule_hits.len(),
                         ctx.pre_verdict.score.baseline_seen_count
                     ),
                     suggested_actions: actions,
-                    whisper_query: if pre >= 0.5 {
-                        format!(
-                            "have you seen episodes like {} on hosts of role {}?",
-                            ctx.pre_verdict.episode_id, ctx.local_role_summary
-                        )
-                    } else {
-                        String::new()
-                    },
                     backend: self.name().to_string(),
                 })
             }
             MockMode::Quiet => Ok(LlmVerdict {
                 suspicion: 0.0,
+                disposition: Disposition::BenignAdmin,
                 rationale: "mock-quiet".into(),
                 suggested_actions: Vec::new(),
-                whisper_query: String::new(),
                 backend: self.name().to_string(),
             }),
             MockMode::Failing => Err(LlmError::Inference("mock-failing".into())),
@@ -219,7 +260,7 @@ mod tests {
             "a 0.95 verdict should propose something: {:?}",
             v.suggested_actions
         );
-        assert!(!v.whisper_query.is_empty());
+        assert_eq!(v.disposition, Disposition::LikelyMalicious);
     }
 
     #[tokio::test]
@@ -227,7 +268,7 @@ mod tests {
         let m = MockLlmAnalyzer::new(MockMode::Echo);
         let v = m.analyze(&ctx_with_suspicion(0.1, 0)).await.unwrap();
         assert!(v.suggested_actions.is_empty());
-        assert!(v.whisper_query.is_empty());
+        assert_eq!(v.disposition, Disposition::BenignAdmin);
     }
 
     #[tokio::test]
@@ -235,6 +276,7 @@ mod tests {
         let m = MockLlmAnalyzer::new(MockMode::Quiet);
         let v = m.analyze(&ctx_with_suspicion(0.99, 5)).await.unwrap();
         assert_eq!(v.suspicion, 0.0);
+        assert_eq!(v.disposition, Disposition::BenignAdmin);
         assert!(v.suggested_actions.is_empty());
     }
 

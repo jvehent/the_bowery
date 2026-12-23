@@ -42,6 +42,41 @@ pub enum Event {
     /// child execs, and the fork inherits an image without ever
     /// exec-ing, so it appears in no other event.
     Fork(Fork),
+    /// A file-lifecycle mutation (`rename`, `unlink`, or setuid/setgid `chmod`).
+    FileMut(FileMut),
+}
+
+/// Operation kind for [`FileMut`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMutOp {
+    Rename,
+    Unlink,
+    ChmodSetid,
+}
+
+impl FileMutOp {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Unlink => "unlink",
+            Self::ChmodSetid => "chmod_setid",
+        }
+    }
+}
+
+/// A kernel-observed file mutation (rename destination, unlink path, or
+/// chmod adding `S_ISUID` / `S_ISGID`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMut {
+    pub pid: u32,
+    pub comm: String,
+    pub op: FileMutOp,
+    pub path: PathBuf,
+    /// Permission mode (for `ChmodSetid`) or raw syscall flags (`Unlink`).
+    pub mode: u32,
+    pub truncated: bool,
+    pub ts: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +364,7 @@ impl Event {
             Event::ModuleLoad(e) => e.pid,
             Event::Ptrace(e) => e.pid,
             Event::Fork(e) => e.child_pid,
+            Event::FileMut(e) => e.pid,
             Event::FileChange(_) => 0,
         }
     }
@@ -342,6 +378,7 @@ impl Event {
             Event::ModuleLoad(e) => e.ts,
             Event::Ptrace(e) => e.ts,
             Event::Fork(e) => e.ts,
+            Event::FileMut(e) => e.ts,
             Event::FileChange(e) => e.ts,
         }
     }

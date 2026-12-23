@@ -14,6 +14,7 @@
 
 pub mod analyzer;
 pub mod attack;
+pub mod attestation;
 pub mod beacon;
 pub mod defense;
 pub mod episode;
@@ -32,6 +33,7 @@ pub mod role;
 pub mod rule;
 pub mod score;
 pub mod silence;
+pub mod startup_sweep;
 pub mod suppress;
 #[cfg(windows)]
 pub mod win_trust;

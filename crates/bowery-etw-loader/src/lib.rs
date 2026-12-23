@@ -10,7 +10,7 @@
 //!   - `TCPv4` / `TCPv6` outbound connect (IDs 12, 28) & inbound accept (IDs 15, 31)
 //!     → [`bowery_events::Event::NetworkConnect`]
 //! - `Microsoft-Windows-Kernel-File` (`{EDD08927-9CC4-4E65-B970-C2560FB5C289}`):
-//!   - `NameCreate` (ID 10), `Create` (ID 12), `DeletePath` (ID 26), `CreateNewFile` (ID 30),
+//!   - `Create` (ID 12), `DeletePath` (ID 26), `CreateNewFile` (ID 30),
 //!     filtered immediately in-callback to write/create/delete intent OR sensitive
 //!     credential / honeytoken reads → [`bowery_events::Event::FileOpen`]
 //!
@@ -61,8 +61,10 @@ pub const KEYWORDS_KERNEL_PROCESS: u64 = 0x10 | 0x40;
 pub const KEYWORDS_KERNEL_NETWORK: u64 = 0x10 | 0x20;
 
 /// Keywords enabled on `Microsoft-Windows-Kernel-File`:
-/// `FILENAME (0x10) | CREATE (0x80) | DELETE_PATH (0x1000) | CREATE_NEW_FILE (0x2000)`.
-pub const KEYWORDS_KERNEL_FILE: u64 = 0x10 | 0x80 | 0x1000 | 0x2000;
+/// `CREATE (0x80) | DELETE_PATH (0x400) | CREATE_NEW_FILE (0x1000)`.
+/// (`FILENAME` `0x10` / `NameCreate` ID 10 fires on read opens and name-cache
+/// population, not writes, and is deliberately omitted.)
+pub const KEYWORDS_KERNEL_FILE: u64 = 0x80 | 0x400 | 0x1000;
 
 /// Errors returned when starting or controlling a Windows ETW session.
 #[derive(Debug, Error)]
@@ -673,13 +675,6 @@ fn decode_kernel_file(
 ) -> DecodedRecord {
     let ptr_sz = meta.pointer_size.clamp(4, 8);
     let (raw_path, write_intent) = match meta.event_id {
-        // NameCreate (ID 10): FileKey(ptr), FileName(UTF-16z)
-        10 => {
-            let Some((name, _)) = read_utf16z(data, ptr_sz) else {
-                return DecodedRecord::ParseFailure { probe: PROBE_FILE };
-            };
-            (name, true)
-        }
         // Create (ID 12) & CreateNewFile (ID 30):
         // v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), CreateOptions(4), CreateAttributes(4), ShareAccess(4), FileName
         // v1: Irp(ptr), FileObject(ptr), IssuingThreadId(4), CreateOptions(4), CreateAttributes(4), ShareAccess(4), FileName
@@ -699,9 +694,13 @@ fn decode_kernel_file(
             let Some((name, _)) = read_utf16z(data, name_off) else {
                 return DecodedRecord::ParseFailure { probe: PROBE_FILE };
             };
+            // `Microsoft-Windows-Kernel-File` Event 12 frequently emits raw 24-bit
+            // `CreateOptions` with the upper disposition byte set to 0, and Win32
+            // `CreateFileW` never passes `FILE_SUPERSEDE` (0), so `disposition == 0`
+            // must be treated as a non-write open rather than a write.
             let disposition = (create_options >> 24) & 0xff;
             let is_write = meta.event_id == 30
-                || disposition != NT_FILE_OPEN
+                || (disposition != 0 && disposition != NT_FILE_OPEN)
                 || (create_options & NT_FILE_DELETE_ON_CLOSE != 0);
             (name, is_write)
         }
@@ -719,6 +718,8 @@ fn decode_kernel_file(
             };
             (name, true)
         }
+        // NameCreate (ID 10) populates the kernel file-name cache on reads and
+        // metadata lookups, not writes; ignore along with unsubscribed event IDs.
         _ => return DecodedRecord::Filtered,
     };
 
@@ -1609,6 +1610,81 @@ mod tests {
         };
         assert!(!fo_w.sensitive_read);
         assert_eq!(fo_w.flags, SYNTHETIC_O_WRONLY);
+    }
+
+    #[test]
+    fn kernel_file_keyword_mask_disposition_zero_and_name_create() {
+        let mapper = NtPathMapper::from_pairs([(r"\Device\HarddiskVolume3", "C:")]);
+        let ht = EtwHoneytokenWatch::new();
+
+        // Verify Kernel-File keyword mask matches Windows manifest:
+        // CREATE (0x80) | DELETE_PATH (0x400) | CREATE_NEW_FILE (0x1000)
+        assert_eq!(KEYWORDS_KERNEL_FILE, 0x80 | 0x400 | 0x1000);
+
+        let make_create_v1 = |disposition: u32, path: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u64.to_le_bytes()); // Irp
+            b.extend_from_slice(&0u64.to_le_bytes()); // FileObject
+            b.extend_from_slice(&100u32.to_le_bytes()); // IssuingThreadId
+            let create_opts = (disposition << 24) | 0x0000_0060;
+            b.extend_from_slice(&create_opts.to_le_bytes()); // CreateOptions
+            b.extend_from_slice(&0u32.to_le_bytes()); // CreateAttributes
+            b.extend_from_slice(&0u32.to_le_bytes()); // ShareAccess
+            append_utf16z(&mut b, path);
+            b
+        };
+
+        let meta = RecordMeta {
+            provider: ProviderKind::KernelFile,
+            event_id: 12,
+            version: 1,
+            header_pid: 777,
+            pointer_size: 8,
+            ts: UNIX_EPOCH,
+        };
+
+        // Create (ID 12) with disposition=0 (raw 24-bit CreateOptions=0x60)
+        // must be treated as a non-write open: benign path filtered,
+        // sensitive path emitted as sensitive_read=true with flags=0.
+        let benign_disp0 = make_create_v1(
+            0,
+            r"\Device\HarddiskVolume3\Users\julie\OneDrive\Desktop\100_FUJI\DSCF2841.JPG",
+        );
+        assert!(matches!(
+            decode_etw_record(meta, &benign_disp0, &mapper, &ht),
+            DecodedRecord::Filtered
+        ));
+
+        let aws_disp0 = make_create_v1(
+            0,
+            r"\Device\HarddiskVolume3\Temp\bowery-test\.aws\credentials",
+        );
+        let DecodedRecord::Emit {
+            event: Event::FileOpen(fo_aws),
+            ..
+        } = decode_etw_record(meta, &aws_disp0, &mapper, &ht)
+        else {
+            panic!("expected sensitive read FileOpen on .aws\\credentials with disposition=0");
+        };
+        assert!(fo_aws.sensitive_read);
+        assert_eq!(fo_aws.flags, 0);
+
+        // NameCreate (ID 10) is kernel name-cache population, not a write.
+        let mut name_create = Vec::new();
+        name_create.extend_from_slice(&0u64.to_le_bytes()); // FileKey
+        append_utf16z(
+            &mut name_create,
+            r"\Device\HarddiskVolume3\Users\julie\OneDrive\Desktop\100_FUJI\DSCF2841.JPG",
+        );
+        let name_meta = RecordMeta {
+            event_id: 10,
+            version: 0,
+            ..meta
+        };
+        assert!(matches!(
+            decode_etw_record(name_meta, &name_create, &mapper, &ht),
+            DecodedRecord::Filtered
+        ));
     }
 
     #[cfg(windows)]

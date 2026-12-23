@@ -35,6 +35,8 @@ struct ModelEntry {
     /// download. The real check is the sha256 (when set); the size is
     /// just a quick "did we get the wrong artifact entirely" probe.
     expected_bytes: u64,
+    /// Short human-readable description of the model's intended role.
+    role: &'static str,
 }
 
 /// First four bytes of every GGUF file. Used to bail early when an
@@ -46,24 +48,46 @@ const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// deliberate: it forces us to vet new entries via code review.
 const REGISTRY: &[ModelEntry] = &[
     ModelEntry {
-        // Agent-side alert verdict path (Phase 4b). Tuned for
-        // ChatML-style JSON-emit prompts.
+        // Agent-side alert triage for Raspberry Pi / <=2G edge hosts.
+        name: "qwen3.5-0.8b-q4_k_m",
+        url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+        // SHA-256 from the unsloth repo's LFS pointer.
+        sha256_hex: Some("bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"),
+        expected_bytes: 532_517_120,
+        role: "Agent triage (Pi / <=2G edge)",
+    },
+    ModelEntry {
+        // Agent-side alert triage for standard Linux/Windows servers.
+        name: "qwen3.5-2b-q4_k_m",
+        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+        // SHA-256 from the unsloth repo's LFS pointer.
+        sha256_hex: Some("aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"),
+        expected_bytes: 1_280_835_840,
+        role: "Agent triage (Linux/Windows server)",
+    },
+    ModelEntry {
+        // Operator-side console & web SQL copilot (default).
+        name: "qwen3.5-4b-q4_k_m",
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+        // SHA-256 from the unsloth repo's LFS pointer.
+        sha256_hex: Some("00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"),
+        expected_bytes: 2_740_937_888,
+        role: "Console & Web SQL copilot (default)",
+    },
+    ModelEntry {
+        // Legacy agent-side alert verdict path (Phase 4b). Kept for
+        // backwards compatibility on existing deployments.
         name: "qwen3-0.6b-q4_k_m",
         url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
         // SHA-256 from the unsloth repo's LFS pointer.
         sha256_hex: Some("ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"),
         expected_bytes: 396_705_472, // 378.3 MiB exact
+        role: "Legacy agent triage (ultra-small)",
     },
     ModelEntry {
-        // Operator-side console chat (Console phase C-6). Gemma 4
-        // E2B-it — 2.3B effective params, 128K context window,
-        // <start_of_turn> chat template. Use this on the operator
-        // workstation, not on agents (agents stay on Qwen3).
-        //
-        // Source: Unsloth's public Gemma-4-E2B-it GGUF repo (no
-        // HF auth required). The Monster/* mirror returned 401 on
-        // first try, so we point at the better-maintained
-        // unsloth/* one instead.
+        // Legacy / alternative operator-side console chat (Console phase C-6).
+        // Gemma 4 E2B-it — 2.3B effective params, 128K context window,
+        // <|turn> chat template.
         name: "gemma-4-e2b-it-q4_k_m",
         url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
         // SHA-256 from the unsloth repo's LFS pointer at
@@ -72,16 +96,18 @@ const REGISTRY: &[ModelEntry] = &[
         // Update this whenever the upstream commit hash changes.
         sha256_hex: Some("9378bc471710229ef165709b62e34bfb62231420ddaf6d729e727305b5b8672d"),
         expected_bytes: 3_106_736_256, // 2.96 GiB exact
+        role: "Legacy/alt console chat (Gemma 4)",
     },
 ];
 
 pub fn list() {
-    println!("{:<24} {:>10}  url", "name", "size");
+    println!("{:<24} {:>10}  {:<36}  url", "name", "size", "role");
     for entry in REGISTRY {
         println!(
-            "{:<24} {:>10}  {}",
+            "{:<24} {:>10}  {:<36}  {}",
             entry.name,
             human_size(entry.expected_bytes),
+            entry.role,
             entry.url
         );
     }
@@ -327,4 +353,42 @@ fn with_extension(path: &Path, ext: &str) -> PathBuf {
     s.push(".");
     s.push(ext);
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn registry_entries_are_complete_and_valid() {
+        let names: Vec<&str> = REGISTRY.iter().map(|e| e.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "qwen3.5-0.8b-q4_k_m",
+                "qwen3.5-2b-q4_k_m",
+                "qwen3.5-4b-q4_k_m",
+                "qwen3-0.6b-q4_k_m",
+                "gemma-4-e2b-it-q4_k_m",
+            ]
+        );
+        let unique: HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "registry names must be unique");
+
+        for entry in REGISTRY {
+            assert!(entry.expected_bytes > 0, "{} has zero size", entry.name);
+            assert!(!entry.role.is_empty(), "{} has empty role", entry.name);
+            let sha = entry
+                .sha256_hex
+                .unwrap_or_else(|| panic!("{} missing sha256 pin", entry.name));
+            assert_eq!(sha.len(), 64, "{} sha256 must be 64 hex chars", entry.name);
+            assert!(
+                sha.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{} sha256 must be lowercase hex: {sha}",
+                entry.name
+            );
+        }
+    }
 }

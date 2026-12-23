@@ -81,15 +81,20 @@ From a Linux or WSL2 checkout with the Windows SDK / Visual Studio BuildTools mo
 ./scripts/xwin-cargo build --release -p bowery-console --features "llm-llama-cpp"
 
 # GPU-accelerated Windows build via Vulkan (after `winget install KhronosGroup.VulkanSDK`):
+./scripts/build-windows
+# Or build individual targets:
 ./scripts/xwin-cargo build --release -p bowery-agent --features "yara,llm-vulkan"
 ./scripts/xwin-cargo build --release -p bowery-console --features "llm-vulkan"
+./scripts/xwin-cargo build --release -p bowery-web --features "llm-vulkan"
 ```
 
 ### GPU Offload & CPU Tuning (`llama.cpp`)
 
-- **GPU backends:** Enable `--features llm-vulkan` (NVIDIA/AMD/Intel on Windows & Linux), `--features llm-cuda` (native NVIDIA CUDA Toolkit builds), or `--features llm-metal` (Apple Silicon macOS, also enabled automatically with `llm-llama-cpp`). On Windows, `llm-vulkan` links directly against `C:\Windows\System32\vulkan-1.dll` installed by the GPU driver — no extra runtime DLLs are needed — and cross-compiles from WSL2 once `winget install KhronosGroup.VulkanSDK` is installed.
+- **GPU backends:** Enable `--features llm-vulkan` (NVIDIA/AMD/Intel on Windows & Linux), `--features llm-cuda` (native NVIDIA CUDA Toolkit builds), or `--features llm-metal` (Apple Silicon macOS, also enabled automatically with `llm-llama-cpp`). On Windows, `llm-vulkan` links directly against `C:\Windows\System32\vulkan-1.dll` installed by the GPU driver — no extra runtime DLLs are needed — and `./scripts/build-windows` builds the full Vulkan-enabled Windows suite once `winget install KhronosGroup.VulkanSDK` is installed.
+- **Discrete GPU selection:** When `n_gpu_layers > 0`, `bowery-llm` enumerates ggml devices and binds explicitly to the discrete GPU with the most VRAM (falling back to the largest integrated GPU if no discrete GPU is present), avoiding accidental iGPU offload or cross-adapter splits on Windows laptops/workstations.
+- **Verifying GPU offload on Windows:** Check `C:\ProgramData\Bowery\logs\agent.log` for `GGUF model loaded` and confirm `gpu_offload=yes` plus `device=Vulkan0: ...`. If the agent logs a warning that GPU offload did not activate when running under Windows SCM `LocalSystem` (Session 0), verify the GPU driver/ICD allows headless Session 0 Vulkan compute (or run under a logged-on user account / scheduled task).
 - **CPU SIMD profile in `scripts/xwin-cargo`:** Defaults to `BOWERY_XWIN_SIMD=avx2` (`SSE4.2`, `AVX`, `AVX2`, `FMA`, `F16C`, `BMI2`). Set `BOWERY_XWIN_SIMD=generic` for portable SSE2 binaries. Clear `target/x86_64-pc-windows-msvc/*/build/llama-cpp-sys-2-*` when changing SIMD or GPU flags so CMake reconfigures.
-- **Runtime flags (`bowery-console`):** `--chat-gpu-layers` (alias `--n-gpu-layers`, default `999` on GPU builds and `0` on CPU-only builds) and `--chat-threads` (default `0`, auto-scales decode threads to `4..=8` and prompt batch threads up to `16`). In `agent.toml`, `[llm.llama_cpp] n_gpu_layers` uses the same compile-time default and `n_gpu_layers = 0` forces CPU execution.
+- **Runtime flags (`bowery-console` / `bowery-web`):** `--chat-gpu-layers` (alias `--n-gpu-layers`, default `999` on GPU builds and `0` on CPU-only builds) and `--chat-threads` (default `0`, auto-scales decode threads to `4..=8` and prompt batch threads up to `16`). In `agent.toml`, `[llm.llama_cpp] n_gpu_layers` uses the same compile-time default and `n_gpu_layers = 0` forces CPU execution.
 
 ### Installing & Managing the `BoweryAgent` Windows Service
 

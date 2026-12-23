@@ -64,13 +64,13 @@ invocation_threshold = 0.7
 queue_capacity       = 32
 request_deadline     = "10s"
 
-# Uncomment to enable local on-device Qwen3 / Gemma 4 alert triage via llama.cpp
+# Uncomment to enable local on-device Qwen3.5 / Gemma 4 alert triage via llama.cpp
 # (fetch models with `bowery.exe model list` / `bowery.exe model fetch <name>`):
 # [llm.llama_cpp]
-# model_path   = 'C:\ProgramData\Bowery\models\qwen3-0.6b-instruct-q4_k_m.gguf'
+# model_path   = 'C:\ProgramData\Bowery\models\qwen3.5-2b-q4_k_m.gguf'
 # n_ctx        = 4096
 # n_threads    = 0     # 0 auto-scales to host cores (decode 4..=8, batch up to 16)
-# n_gpu_layers = 999   # defaults to 999 on llm-vulkan/llm-cuda builds (0 on CPU-only; set 0 to force CPU)
+# n_gpu_layers = 999   # defaults to 999 on llm-vulkan/llm-cuda builds (`./scripts/build-windows`); 0 forces CPU
 # max_tokens   = 256
 # temperature  = 0.2
 
@@ -88,11 +88,21 @@ path = 'C:\ProgramData\Bowery\yara'
 [response]
 # Start burn-in in observe-only mode (`mode = "off"`).
 # When ready to audit active response on Windows, use `mode = "dry-run"` with
-# `engine = "process-kill"` (`bpf-lsm` is Linux-only).
+# `engine = "process-kill"` (`bpf-lsm` and `full` are Linux-only).
 mode   = "off"
 engine = "noop"
 # policy_path    = 'C:\ProgramData\Bowery\response-policy.toml'
 # audit_log_path = 'C:\ProgramData\Bowery\audit.jsonl'
+# [response.herd_immunity]
+# enabled               = false
+# min_quorum            = 2
+# max_ttl               = "30m"
+# local_veto_seen_count = 5
+# max_hops              = 3
+
+# [detection]
+# peer_attestation = true
+# startup_sweep    = false  # Linux-only systemd/cron/set-id sweep
 
 # Example Windows file-integrity watch (`ReadDirectoryChangesW`):
 [[monitor.file_rules]]

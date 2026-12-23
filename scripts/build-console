@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-console — build the operator console with the real Gemma 4
+# build-console — build the operator console with the real Qwen3.5-4B
 # chatbot (llama.cpp) enabled, using the CPU the build host runs on.
 #
 # Why this wrapper exists:
@@ -72,7 +72,7 @@ if ! have_libclang; then
 fi
 if [[ ${#missing[@]} -gt 0 ]]; then
     cat >&2 <<EOF
-error: the console's LLM (Gemma 4) feature needs a C/C++/clang toolchain
+error: the console's LLM (Qwen3.5-4B) feature needs a C/C++/clang toolchain
        that isn't fully installed. Missing: ${missing[*]}
 
   Debian/Ubuntu:  sudo apt install -y cmake clang libclang-dev build-essential

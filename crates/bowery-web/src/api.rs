@@ -25,9 +25,11 @@ pub(crate) fn router(relay: Shared) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.css", get(css))
+        .route("/world.js", get(world_js))
         .route("/app.js", get(js))
         .route("/api/health", get(health))
         .route("/api/query", post(query))
+        .route("/api/chat", post(chat_complete))
         .route("/api/alerts", get(alerts))
         .route("/api/alerts/{episode}", get(alert_detail))
         .route("/api/peers", get(peers))
@@ -72,6 +74,13 @@ async fn css() -> impl IntoResponse {
     )
 }
 
+async fn world_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        assets::WORLD_JS,
+    )
+}
+
 async fn js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -86,6 +95,10 @@ struct Health {
     relay_fp: String,
     cluster_id: Option<String>,
     archive: String,
+    chat_backend: String,
+    chat_is_mock: bool,
+    chat_summary: String,
+    default_fanout: bool,
 }
 
 async fn health(State(r): State<Shared>) -> Json<Health> {
@@ -95,7 +108,121 @@ async fn health(State(r): State<Shared>) -> Json<Health> {
         relay_fp: r.fp_hex.clone(),
         cluster_id: r.cluster_id.clone(),
         archive: r.archive_path.display().to_string(),
+        chat_backend: r.chat.backend_name.clone(),
+        chat_is_mock: r.chat.is_mock,
+        chat_summary: r.chat.summary.clone(),
+        default_fanout: r.default_fanout,
     })
+}
+
+#[derive(Deserialize)]
+struct ChatTurnInput {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    messages: Vec<ChatTurnInput>,
+    #[serde(default)]
+    fanout: bool,
+}
+
+#[derive(Serialize)]
+struct ChatResponse {
+    reply: String,
+    draft_sql: Option<String>,
+    backend: String,
+    is_mock: bool,
+}
+
+fn parse_chat_turns(turns: &[ChatTurnInput]) -> Result<Vec<bowery_llm::ChatMessage>, String> {
+    const MAX_TURNS: usize = 40;
+
+    if turns.is_empty() {
+        return Err("messages cannot be empty".to_string());
+    }
+    if turns.len() > MAX_TURNS {
+        return Err(format!("too many messages ({} > {MAX_TURNS})", turns.len()));
+    }
+    let mut out = Vec::with_capacity(turns.len());
+    let mut has_user = false;
+    for turn in turns {
+        let content = turn.content.trim();
+        match turn.role.as_str() {
+            "user" => {
+                if !content.is_empty() {
+                    has_user = true;
+                    out.push(bowery_llm::ChatMessage::user(content.to_string()));
+                }
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    out.push(bowery_llm::ChatMessage::assistant(content.to_string()));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid role `{other}`; only `user` and `assistant` are accepted"
+                ));
+            }
+        }
+    }
+    if !has_user {
+        return Err("at least one non-empty user message is required".to_string());
+    }
+    Ok(out)
+}
+
+async fn chat_complete(
+    State(r): State<Shared>,
+    Json(body): Json<ChatRequest>,
+) -> ApiResult<Json<ChatResponse>> {
+    let turns =
+        parse_chat_turns(&body.messages).map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+
+    let manifest_peers = bowery_cli::peers::default_path()
+        .ok()
+        .and_then(|p| bowery_cli::peers::Manifest::load(&p).ok())
+        .map(|m| m.peers)
+        .unwrap_or_default();
+    let relay_name = manifest_peers
+        .iter()
+        .find(|p| p.fp.eq_ignore_ascii_case(&r.fp_hex))
+        .map(|p| p.name.clone());
+    let known_peers: Vec<String> = manifest_peers.into_iter().map(|p| p.name).collect();
+    let (relay_hostname, relay_os) = r.relay_info().await;
+
+    let ctx = crate::chat::ChatContext {
+        relay_name: relay_name.or_else(|| relay_hostname.clone()),
+        relay_addr: r.addr.to_string(),
+        relay_fp_short: r.fp_hex.chars().take(16).collect(),
+        relay_hostname,
+        relay_os,
+        fanout: body.fanout,
+        known_peers,
+    };
+
+    let mut messages = Vec::with_capacity(turns.len() + 1);
+    messages.push(bowery_llm::ChatMessage::system(
+        crate::chat::build_system_prompt(&ctx),
+    ));
+    messages.extend(turns);
+
+    let reply = r
+        .chat
+        .backend
+        .complete(&messages)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e}")))?;
+    let draft_sql = crate::chat::extract_sql_block(&reply);
+
+    Ok(Json(ChatResponse {
+        reply,
+        draft_sql,
+        backend: r.chat.backend_name.clone(),
+        is_mock: r.chat.is_mock,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -480,7 +607,16 @@ async fn peers() -> ApiResult<Json<Vec<PeerEntry>>> {
     ))
 }
 
-#[derive(Serialize)]
+const MESH_SQL_WITH_LOC: &str = "SELECT fingerprint_hex, agent_version, platform, pinned, grant_state, \
+                                 location_lat, location_lon, location_label, location_source \
+                                 FROM bowery_mesh_peers";
+
+const MESH_SQL_LEGACY: &str = "SELECT fingerprint_hex, agent_version, platform, pinned, grant_state \
+                               FROM bowery_mesh_peers";
+
+const SELF_LOC_SQL: &str = "SELECT lat, lon, label, source FROM bowery_location LIMIT 1";
+
+#[derive(Serialize, Debug, Clone)]
 struct MeshNode {
     fp: String,
     short_fp: String,
@@ -490,6 +626,12 @@ struct MeshNode {
     /// True when this node answered for itself, rather than only being
     /// named by somebody else's gossip view.
     reporting: bool,
+    /// True when this node is the connected relay agent.
+    is_relay: bool,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    location_label: Option<String>,
+    location_source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -512,6 +654,180 @@ struct MeshGraph {
     silent: Vec<String>,
 }
 
+fn valid_coords(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && lon.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+}
+
+fn cell_text(row: &[serde_json::Value], i: Option<usize>) -> Option<String> {
+    i.and_then(|i| row.get(i))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Null => None,
+            other => Some(other.to_string()),
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn cell_f64(row: &[serde_json::Value], i: Option<usize>) -> Option<f64> {
+    i.and_then(|i| row.get(i)).and_then(|v| match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    })
+}
+
+fn upsert_mesh_node<'a>(
+    nodes: &'a mut BTreeMap<String, MeshNode>,
+    names: &BTreeMap<String, String>,
+    relay_short: &str,
+    short_fp: &str,
+    full_fp: &str,
+    reporting: bool,
+) -> &'a mut MeshNode {
+    let entry = nodes
+        .entry(short_fp.to_string())
+        .or_insert_with(|| MeshNode {
+            short_fp: short_fp.to_string(),
+            fp: full_fp.to_string(),
+            name: names.get(short_fp).cloned(),
+            platform: None,
+            version: None,
+            reporting,
+            is_relay: short_fp == relay_short,
+            lat: None,
+            lon: None,
+            location_label: None,
+            location_source: None,
+        });
+    if reporting {
+        entry.reporting = true;
+    }
+    if short_fp == relay_short {
+        entry.is_relay = true;
+    }
+    entry
+}
+
+fn merge_locations(
+    nodes: &mut BTreeMap<String, MeshNode>,
+    names: &BTreeMap<String, String>,
+    relay_short: &str,
+    loc_t: &Table,
+) {
+    let col = |name: &str| loc_t.columns.iter().position(|c| c == name);
+    let (l_lat, l_lon, l_label, l_source) = (col("lat"), col("lon"), col("label"), col("source"));
+    for (row, observer) in loc_t.rows.iter().zip(loc_t.agents.iter()) {
+        let fp = if observer.is_empty() {
+            relay_short.to_string()
+        } else {
+            observer.to_ascii_lowercase()
+        };
+        let entry = upsert_mesh_node(nodes, names, relay_short, &fp, &fp, true);
+        if let (Some(lat), Some(lon)) = (cell_f64(row, l_lat), cell_f64(row, l_lon))
+            && valid_coords(lat, lon)
+        {
+            entry.lat = Some(lat);
+            entry.lon = Some(lon);
+            entry.location_label = cell_text(row, l_label);
+            entry.location_source = cell_text(row, l_source);
+        }
+    }
+}
+
+fn build_mesh_graph(
+    relay_fp_hex: &str,
+    names: &BTreeMap<String, String>,
+    peers_table: &Table,
+    locations_table: Option<&Table>,
+) -> MeshGraph {
+    let relay_short: String = relay_fp_hex
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    let col = |name: &str| peers_table.columns.iter().position(|c| c == name);
+    let (c_fp, c_ver, c_plat, c_pin, c_grant, c_loc_lat, c_loc_lon, c_label, c_source) = (
+        col("fingerprint_hex"),
+        col("agent_version"),
+        col("platform"),
+        col("pinned"),
+        col("grant_state"),
+        col("location_lat"),
+        col("location_lon"),
+        col("location_label"),
+        col("location_source"),
+    );
+
+    let mut nodes: BTreeMap<String, MeshNode> = BTreeMap::new();
+    let mut edges = Vec::new();
+
+    for (row, observer) in peers_table.rows.iter().zip(peers_table.agents.iter()) {
+        // A single-agent answer carries no agent fingerprint; the
+        // observer is then the relay we dialled.
+        let from = if observer.is_empty() {
+            relay_short.clone()
+        } else {
+            observer.to_ascii_lowercase()
+        };
+        upsert_mesh_node(&mut nodes, names, &relay_short, &from, &from, true);
+
+        let Some(to_full) = cell_text(row, c_fp) else {
+            continue;
+        };
+        let to: String = to_full
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let entry = upsert_mesh_node(&mut nodes, names, &relay_short, &to, &to_full, false);
+        // Whoever gossiped it knows the platform, version, and location;
+        // fill the node in from the first observer that had them.
+        if entry.platform.is_none() {
+            entry.platform = cell_text(row, c_plat);
+        }
+        if entry.version.is_none() {
+            entry.version = cell_text(row, c_ver);
+        }
+        if entry.lat.is_none()
+            && let (Some(lat), Some(lon)) = (cell_f64(row, c_loc_lat), cell_f64(row, c_loc_lon))
+            && valid_coords(lat, lon)
+        {
+            entry.lat = Some(lat);
+            entry.lon = Some(lon);
+            entry.location_label = cell_text(row, c_label);
+            entry.location_source = cell_text(row, c_source);
+        }
+        edges.push(MeshEdge {
+            from,
+            to,
+            pinned: matches!(c_pin.and_then(|i| row.get(i)), Some(v) if truthy(v)),
+            grant_state: cell_text(row, c_grant),
+        });
+    }
+
+    if let Some(loc_t) = locations_table {
+        merge_locations(&mut nodes, names, &relay_short, loc_t);
+    }
+
+    // Anyone in the manifest that no observer reported and that did
+    // not answer for itself.
+    let silent = names
+        .iter()
+        .filter(|(fp, _)| !nodes.contains_key(*fp))
+        .map(|(_, name)| name.clone())
+        .collect();
+
+    MeshGraph {
+        nodes: nodes.into_values().collect(),
+        edges,
+        silent,
+    }
+}
+
 /// Build the graph from every agent's own view of its neighbours.
 ///
 /// Fan-out, not a single relay's opinion: a mesh drawn from one host's
@@ -525,97 +841,37 @@ async fn mesh(State(r): State<Shared>) -> ApiResult<Json<MeshGraph>> {
         .map(|m| m.peers)
         .unwrap_or_default()
         .into_iter()
-        .map(|p| (p.fp.chars().take(16).collect::<String>(), p.name))
+        .map(|p| {
+            (
+                p.fp.chars()
+                    .take(16)
+                    .collect::<String>()
+                    .to_ascii_lowercase(),
+                p.name,
+            )
+        })
         .collect();
 
-    let t = r
-        .query(
-            "SELECT fingerprint_hex, agent_version, platform, pinned, grant_state \
-             FROM bowery_mesh_peers",
-            true,
-        )
-        .await?;
-
-    let col = |name: &str| t.columns.iter().position(|c| c == name);
-    let (c_fp, c_ver, c_plat, c_pin, c_grant) = (
-        col("fingerprint_hex"),
-        col("agent_version"),
-        col("platform"),
-        col("pinned"),
-        col("grant_state"),
+    let (peers_res, loc_opt) = tokio::join!(
+        async {
+            let res = r.query(MESH_SQL_WITH_LOC, true).await;
+            if let Err(ref e) = res
+                && format!("{e:#}").contains("no such column")
+            {
+                return r.query(MESH_SQL_LEGACY, true).await;
+            }
+            res
+        },
+        async { r.query(SELF_LOC_SQL, true).await.ok() }
     );
 
-    let mut nodes: BTreeMap<String, MeshNode> = BTreeMap::new();
-    let mut edges = Vec::new();
-    let text = |row: &[serde_json::Value], i: Option<usize>| -> Option<String> {
-        i.and_then(|i| row.get(i))
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Null => None,
-                other => Some(other.to_string()),
-            })
-            .filter(|s| !s.is_empty())
-    };
-
-    for (row, observer) in t.rows.iter().zip(t.agents.iter()) {
-        // A single-agent answer carries no agent fingerprint; the
-        // observer is then the relay we dialled.
-        let from = if observer.is_empty() {
-            r.fp_hex.chars().take(16).collect::<String>()
-        } else {
-            observer.clone()
-        };
-        nodes.entry(from.clone()).or_insert_with(|| MeshNode {
-            short_fp: from.clone(),
-            fp: from.clone(),
-            name: names.get(&from).cloned(),
-            platform: None,
-            version: None,
-            reporting: true,
-        });
-        nodes.get_mut(&from).expect("just inserted").reporting = true;
-
-        let Some(to_full) = text(row, c_fp) else {
-            continue;
-        };
-        let to: String = to_full.chars().take(16).collect();
-        let entry = nodes.entry(to.clone()).or_insert_with(|| MeshNode {
-            short_fp: to.clone(),
-            fp: to_full.clone(),
-            name: names.get(&to).cloned(),
-            platform: None,
-            version: None,
-            reporting: false,
-        });
-        // Whoever gossiped it knows the platform and version; fill the
-        // node in from the first observer that had them.
-        if entry.platform.is_none() {
-            entry.platform = text(row, c_plat);
-        }
-        if entry.version.is_none() {
-            entry.version = text(row, c_ver);
-        }
-        edges.push(MeshEdge {
-            from,
-            to,
-            pinned: matches!(c_pin.and_then(|i| row.get(i)), Some(v) if truthy(v)),
-            grant_state: text(row, c_grant),
-        });
-    }
-
-    // Anyone in the manifest that no observer reported and that did
-    // not answer for itself.
-    let silent = names
-        .iter()
-        .filter(|(fp, _)| !nodes.contains_key(*fp))
-        .map(|(_, name)| name.clone())
-        .collect();
-
-    Ok(Json(MeshGraph {
-        nodes: nodes.into_values().collect(),
-        edges,
-        silent,
-    }))
+    let peers_table = peers_res?;
+    Ok(Json(build_mesh_graph(
+        &r.fp_hex,
+        &names,
+        &peers_table,
+        loc_opt.as_ref(),
+    )))
 }
 
 fn truthy(v: &serde_json::Value) -> bool {
@@ -792,5 +1048,229 @@ mod tests {
         assert!(!truthy(&serde_json::json!(0)));
         assert!(truthy(&serde_json::json!(true)));
         assert!(!truthy(&serde_json::json!(null)));
+    }
+
+    #[test]
+    fn build_mesh_graph_enriches_locations_and_single_node_relay() {
+        let mut names = BTreeMap::new();
+        names.insert("1111111111111111".to_string(), "relay".to_string());
+        names.insert("2222222222222222".to_string(), "paris".to_string());
+        names.insert("3333333333333333".to_string(), "silent".to_string());
+
+        let peers = Table {
+            columns: vec![
+                "fingerprint_hex".into(),
+                "agent_version".into(),
+                "platform".into(),
+                "pinned".into(),
+                "grant_state".into(),
+                "location_lat".into(),
+                "location_lon".into(),
+                "location_label".into(),
+                "location_source".into(),
+            ],
+            rows: vec![vec![
+                serde_json::json!("2222222222222222abcdef"),
+                serde_json::json!("0.2.0"),
+                serde_json::json!("x86_64/linux"),
+                serde_json::json!(1),
+                serde_json::json!("enrolled"),
+                serde_json::json!(48.85),
+                serde_json::json!(2.35),
+                serde_json::json!("Paris, FR (gossip)"),
+                serde_json::json!("tailscale"),
+            ]],
+            agents: vec!["1111111111111111".into()],
+            agent_names: vec!["relay".into()],
+        };
+        let locations = Table {
+            columns: vec!["lat".into(), "lon".into(), "label".into(), "source".into()],
+            rows: vec![
+                vec![
+                    serde_json::json!(37.77),
+                    serde_json::json!(-122.42),
+                    serde_json::json!("San Francisco, US"),
+                    serde_json::json!("config"),
+                ],
+                vec![
+                    serde_json::json!(48.86),
+                    serde_json::json!(2.35),
+                    serde_json::json!("Paris, FR"),
+                    serde_json::json!("auto"),
+                ],
+            ],
+            agents: vec![String::new(), "2222222222222222".into()],
+            agent_names: vec![String::new(), "paris".into()],
+        };
+
+        let g = build_mesh_graph("1111111111111111ffff", &names, &peers, Some(&locations));
+        assert_eq!(g.nodes.len(), 2);
+        assert_eq!(g.silent, vec!["silent".to_string()]);
+        let relay = g
+            .nodes
+            .iter()
+            .find(|n| n.short_fp == "1111111111111111")
+            .unwrap();
+        assert!(relay.is_relay);
+        assert!(relay.reporting);
+        assert_eq!(relay.lat, Some(37.77));
+        assert_eq!(relay.lon, Some(-122.42));
+        assert_eq!(relay.location_label.as_deref(), Some("San Francisco, US"));
+        assert_eq!(relay.location_source.as_deref(), Some("config"));
+
+        let paris = g
+            .nodes
+            .iter()
+            .find(|n| n.short_fp == "2222222222222222")
+            .unwrap();
+        assert!(!paris.is_relay);
+        assert!(paris.reporting);
+        // Authoritative bowery_location row overrides gossiped fields.
+        assert_eq!(paris.location_label.as_deref(), Some("Paris, FR"));
+        assert_eq!(paris.location_source.as_deref(), Some("auto"));
+
+        // Single-node relay with empty bowery_mesh_peers still appears on map.
+        let empty_peers = Table::default();
+        let solo_loc = Table {
+            columns: vec!["lat".into(), "lon".into(), "label".into(), "source".into()],
+            rows: vec![vec![
+                serde_json::json!(40.71),
+                serde_json::json!(-74.0),
+                serde_json::json!("New York, US"),
+                serde_json::json!("tailscale"),
+            ]],
+            agents: vec![String::new()],
+            agent_names: vec![String::new()],
+        };
+        let solo = build_mesh_graph(
+            "1111111111111111ffff",
+            &names,
+            &empty_peers,
+            Some(&solo_loc),
+        );
+        assert_eq!(solo.nodes.len(), 1);
+        assert!(solo.nodes[0].is_relay);
+        assert_eq!(solo.nodes[0].lat, Some(40.71));
+    }
+
+    #[test]
+    fn build_mesh_graph_drops_invalid_coords_and_handles_legacy_schema() {
+        let names = BTreeMap::new();
+        let peers_bad = Table {
+            columns: vec![
+                "fingerprint_hex".into(),
+                "location_lat".into(),
+                "location_lon".into(),
+            ],
+            rows: vec![
+                vec![
+                    serde_json::json!("aaaaaaaaaaaaaaaa"),
+                    serde_json::json!(95.0),
+                    serde_json::json!(10.0),
+                ],
+                vec![
+                    serde_json::json!("bbbbbbbbbbbbbbbb"),
+                    serde_json::json!("not-a-num"),
+                    serde_json::json!(10.0),
+                ],
+            ],
+            agents: vec!["1111111111111111".into(), "1111111111111111".into()],
+            agent_names: vec![String::new(), String::new()],
+        };
+        let g = build_mesh_graph("1111111111111111", &names, &peers_bad, None);
+        for fp in ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"] {
+            let n = g.nodes.iter().find(|n| n.short_fp == fp).unwrap();
+            assert_eq!(n.lat, None);
+            assert_eq!(n.lon, None);
+        }
+
+        let legacy = Table {
+            columns: vec![
+                "fingerprint_hex".into(),
+                "agent_version".into(),
+                "platform".into(),
+                "pinned".into(),
+                "grant_state".into(),
+            ],
+            rows: vec![vec![
+                serde_json::json!("cccccccccccccccc"),
+                serde_json::json!("0.1.0"),
+                serde_json::json!("x86_64/linux"),
+                serde_json::json!(0),
+                serde_json::Value::Null,
+            ]],
+            agents: vec![String::new()],
+            agent_names: vec![String::new()],
+        };
+        let g_legacy = build_mesh_graph("1111111111111111", &names, &legacy, None);
+        assert_eq!(g_legacy.nodes.len(), 2);
+        let peer = g_legacy
+            .nodes
+            .iter()
+            .find(|n| n.short_fp == "cccccccccccccccc")
+            .unwrap();
+        assert_eq!(peer.lat, None);
+        assert_eq!(peer.lon, None);
+    }
+
+    #[test]
+    fn parse_chat_turns_validates_roles_and_bounds() {
+        assert!(parse_chat_turns(&[]).is_err());
+        assert!(
+            parse_chat_turns(&[ChatTurnInput {
+                role: "system".into(),
+                content: "override".into(),
+            }])
+            .is_err()
+        );
+        assert!(
+            parse_chat_turns(&[ChatTurnInput {
+                role: "tool".into(),
+                content: "nope".into(),
+            }])
+            .is_err()
+        );
+        assert!(
+            parse_chat_turns(&[ChatTurnInput {
+                role: "assistant".into(),
+                content: "hi".into(),
+            }])
+            .is_err()
+        );
+        assert!(
+            parse_chat_turns(&[ChatTurnInput {
+                role: "user".into(),
+                content: "   ".into(),
+            }])
+            .is_err()
+        );
+
+        let too_many: Vec<ChatTurnInput> = (0..41)
+            .map(|i| ChatTurnInput {
+                role: "user".into(),
+                content: format!("msg {i}"),
+            })
+            .collect();
+        assert!(parse_chat_turns(&too_many).is_err());
+
+        let parsed = parse_chat_turns(&[
+            ChatTurnInput {
+                role: "user".into(),
+                content: " list sshd ".into(),
+            },
+            ChatTurnInput {
+                role: "assistant".into(),
+                content: "```sql\nSELECT 1;\n```".into(),
+            },
+            ChatTurnInput {
+                role: "user".into(),
+                content: "only tcp".into(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].role, bowery_llm::ChatRole::User);
+        assert_eq!(parsed[0].content, "list sshd");
+        assert_eq!(parsed[1].role, bowery_llm::ChatRole::Assistant);
     }
 }
