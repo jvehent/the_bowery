@@ -32,7 +32,8 @@ use bowery_agent::config::{
 use bowery_agent::corroboration::net_inbound;
 use bowery_agent::{Agent, AgentEvent};
 use bowery_crypto::Identity;
-use bowery_events::source::{MockEventSource, NoopEventSource};
+use bowery_eventlog::EventLog;
+use bowery_events::source::{EventGate, MockEventSource, NoopEventSource};
 use bowery_events::{Event, NetDirection, NetFamily, NetworkConnect, ProcessExec};
 use bowery_proto::attribute;
 use tempfile::TempDir;
@@ -75,7 +76,7 @@ fn build_config(dir: &Path, mesh_addr: SocketAddr, seeds: Vec<String>, cluster: 
             },
             corroboration: CorroborationConfig {
                 enabled: true,
-                timeout: Duration::from_secs(3),
+                timeout: Duration::from_secs(10),
                 ..CorroborationConfig::default()
             },
         },
@@ -171,10 +172,11 @@ struct Pair {
     _dirs: (TempDir, TempDir),
 }
 
-/// Start alpha (which observes the inbound connection after a delay long
-/// enough for mesh discovery and mutual pinning) and beta (seeded with
-/// `beta_events`).
-async fn start_pair(cluster: &str, beta_events: Vec<Event>) -> Pair {
+/// Start alpha (holding its observation behind an [`EventGate`]) and beta
+/// (seeded with `beta_events`), waiting deterministically until both agents
+/// have mutually pinned each other in the mesh and beta's `events.db` has
+/// flushed all seeded rows.
+async fn start_pair(cluster: &str, beta_events: Vec<Event>) -> (Pair, EventGate) {
     let dir_alpha = TempDir::new().unwrap();
     let dir_beta = TempDir::new().unwrap();
     let mesh_alpha = reserve_udp_port();
@@ -193,29 +195,67 @@ async fn start_pair(cluster: &str, beta_events: Vec<Event>) -> Pair {
         cluster,
     );
 
-    // Alpha's observation lands after the mesh has converged, so the
-    // claim has a pinned peer to resolve to.
-    let alpha_source = Box::new(
-        MockEventSource::new(vec![inbound_from_beta()]).with_delay(Duration::from_secs(3)),
-    );
+    let expected_beta_rows = u64::try_from(beta_events.len()).unwrap_or(0);
+    let beta_log_path = dir_beta.path().join("events.db");
+
+    // Hold alpha's observation until mutual pinning and beta's eventlog flush
+    // complete so the claim never races startup under slow CI load.
+    let (alpha_source, gate) = MockEventSource::new(vec![inbound_from_beta()]).gated();
     let beta_source: Box<dyn bowery_events::source::EventSource> = if beta_events.is_empty() {
         Box::new(NoopEventSource)
     } else {
         Box::new(MockEventSource::new(beta_events))
     };
 
-    let alpha = Agent::start(cfg_alpha, Arc::new(Identity::generate()), alpha_source)
-        .await
-        .expect("start alpha");
+    let alpha = Agent::start(
+        cfg_alpha,
+        Arc::new(Identity::generate()),
+        Box::new(alpha_source),
+    )
+    .await
+    .expect("start alpha");
     let beta = Agent::start(cfg_beta, Arc::new(Identity::generate()), beta_source)
         .await
         .expect("start beta");
 
-    Pair {
-        alpha,
-        beta,
-        _dirs: (dir_alpha, dir_beta),
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let alpha_pinned = alpha.pinned_count();
+        let beta_pinned = beta.pinned_count();
+        let alpha_peers = alpha.mesh().peers().len();
+        let beta_peers = beta.mesh().peers().len();
+        let beta_rows = if expected_beta_rows == 0 {
+            0
+        } else {
+            EventLog::open(&beta_log_path)
+                .and_then(|l| l.stats())
+                .map_or(0, |s| s.rows)
+        };
+        if alpha_pinned >= 1
+            && beta_pinned >= 1
+            && alpha_peers >= 1
+            && beta_peers >= 1
+            && beta_rows >= expected_beta_rows
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pair readiness: alpha_pinned={alpha_pinned}, \
+             beta_pinned={beta_pinned}, alpha_peers={alpha_peers}, beta_peers={beta_peers}, \
+             beta_rows={beta_rows}/{expected_beta_rows}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+
+    (
+        Pair {
+            alpha,
+            beta,
+            _dirs: (dir_alpha, dir_beta),
+        },
+        gate,
+    )
 }
 
 /// Wait for alpha's corroboration round to finish and return its outcome.
@@ -240,13 +280,22 @@ async fn await_round(
 /// was spoofed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_denied_inbound_connection_raises_a_confirmed_alert() {
-    let pair = start_pair("bowery-test-corr-deny", vec![ancient_exec()]).await;
+    let (pair, gate) = start_pair("bowery-test-corr-deny", vec![ancient_exec()]).await;
     let mut events = pair.alpha.subscribe();
+    gate.open();
 
     let outcome = await_round(&mut events).await;
     assert_eq!(outcome.kind, net_inbound::KIND);
-    assert_eq!(outcome.tally.asked, 1, "beta is the only peer at that IP");
-    assert_eq!(outcome.tally.denied, 1, "beta has no record of connecting");
+    assert_eq!(
+        outcome.tally.asked, 1,
+        "beta is the only peer at that IP (tally={:?})",
+        outcome.tally
+    );
+    assert_eq!(
+        outcome.tally.denied, 1,
+        "beta has no record of connecting (tally={:?})",
+        outcome.tally
+    );
     assert_eq!(outcome.tally.corroborated, 0);
     assert!(outcome.confirmed, "a denial is the finding");
 
@@ -282,16 +331,25 @@ async fn a_denied_inbound_connection_raises_a_confirmed_alert() {
 /// the process attribution the accepting host can never see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_corroborated_connection_raises_no_alert_and_returns_attribution() {
-    let pair = start_pair(
+    let (pair, gate) = start_pair(
         "bowery-test-corr-ok",
         vec![ancient_exec(), outbound_to_alpha()],
     )
     .await;
     let mut events = pair.alpha.subscribe();
+    gate.open();
 
     let outcome = await_round(&mut events).await;
-    assert_eq!(outcome.tally.corroborated, 1);
-    assert_eq!(outcome.tally.denied, 0);
+    assert_eq!(
+        outcome.tally.corroborated, 1,
+        "expected corroboration (tally={:?})",
+        outcome.tally
+    );
+    assert_eq!(
+        outcome.tally.denied, 0,
+        "expected zero denials (tally={:?})",
+        outcome.tally
+    );
     assert!(!outcome.confirmed, "somebody owned up to it");
 
     // This is the payoff: alpha's own sensor recorded pid 0 and an empty
@@ -330,14 +388,20 @@ async fn a_peer_without_history_refuses_rather_than_denying() {
     // No `ancient_exec`: beta's log holds nothing older than its own
     // startup, so it cannot speak to a window that opens five minutes
     // before alpha's observation.
-    let pair = start_pair("bowery-test-corr-nohist", vec![]).await;
+    let (pair, gate) = start_pair("bowery-test-corr-nohist", vec![]).await;
     let mut events = pair.alpha.subscribe();
+    gate.open();
 
     let outcome = await_round(&mut events).await;
-    assert_eq!(outcome.tally.refused, 1);
+    assert_eq!(
+        outcome.tally.refused, 1,
+        "expected refusal without history (tally={:?})",
+        outcome.tally
+    );
     assert_eq!(
         outcome.tally.denied, 0,
-        "\"I wasn't recording then\" is not \"it didn't happen\""
+        "\"I wasn't recording then\" is not \"it didn't happen\" (tally={:?})",
+        outcome.tally
     );
     assert!(!outcome.confirmed);
 
