@@ -1247,7 +1247,7 @@ pub fn adjust_score(score: f32, provenance: Provenance) -> (f32, &'static str) {
             ),
             Provenance::PackagedModified => (
                 1.0,
-                "a signed binary failed Authenticode/catalog digest verification",
+                "a signed binary no longer matches its Authenticode/catalog signature",
             ),
             Provenance::Unpackaged => (
                 score,
